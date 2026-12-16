@@ -1,15 +1,15 @@
 # Havex — Roadmap & Spesifikasi Milestone (v0.1)
 
-Dokumen ini memecah ruang lingkup v0.1 dari `docs/PRD_ARCHITECTURE.md` menjadi 6 milestone bertahap berbasis *vertical slice* (M1–M6) dengan pendekatan **CLI-First**:
-- **M1–M3** merealisasikan Fase 1 PRD (*Headless Core & 3-Layer Verification Gate*).
-- **M4–M5** merealisasikan Fase 2 PRD (*Visualisasi 3D 60 FPS & Inspeksi Interaktif*).
-- **M6** merealisasikan Fase 3 PRD (*Produksi Harian, Persistence & Packaging*).
+Dokumen ini memecah ruang lingkup v0.1 dari `docs/PRD_ARCHITECTURE.md` menjadi 6 milestone bertahap berbasis *vertical slice* (M1–M6, dengan M3–M6 dipecah menjadi micro-milestone `M3.1`–`M6.3` agar setiap sesi implementasi & verifikasi tetap terukur) dengan pendekatan **CLI-First**:
+- **M1–M3 (`M3.1`–`M3.3`)** merealisasikan Fase 1 PRD (*Headless Core & 3-Layer Verification Gate*).
+- **M4–M5 (`M4.1`–`M5.3`)** merealisasikan Fase 2 PRD (*Visualisasi 3D 60 FPS & Inspeksi Interaktif*).
+- **M6 (`M6.1`–`M6.3`)** merealisasikan Fase 3 PRD (*Produksi Harian, Persistence & Packaging*).
 
-> **Aturan Disiplin:** Setiap milestone wajib memenuhi seluruh quality gate di `AGENTS.md` (`cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --workspace`) dan disetujui sebelum berpindah ke milestone berikutnya.
+> **Aturan Disiplin:** Setiap milestone/micro-milestone wajib memenuhi seluruh quality gate di `AGENTS.md` (`cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --workspace`) dan disetujui sebelum berpindah ke tahap berikutnya.
 
 ---
 
-## M1 — Fondasi Workspace, Parser I/O & Sanitasi Deterministik
+## M1 — Fondasi Workspace, Parser I/O & Sanitasi Deterministik (`DONE`)
 
 ### Tujuan & Scope
 Membangun fondasi Cargo workspace, primitif geometri `f64`, parser input terbuka, dan pipeline sanitasi deterministik yang dapat dieksekusi lewat CLI untuk menghasilkan *Diagnostic Report*.
@@ -44,34 +44,30 @@ Membangun fondasi Cargo workspace, primitif geometri `f64`, parser input terbuka
 - Kerangka kosong (`lib.rs`/`main.rs` minimal): `crates/havex-render`, `crates/havex-app`
 
 ### Kriteria Lolos
-- **Automated Test (`cargo`):**
-  - `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --workspace` lolos 100%.
-  - Unit test parsing DXF sintetik untuk tiap entitas (`POINT`, `LINE`, `LWPOLYLINE` + `BULGE` + `38`, `3DFACE` segitiga & quad, entitas tak didukung, file rusak/terpotong, Binary DXF).
-  - Unit test parsing CSV & `.dat` (multi-delimiter, BOM, komentar, baris kosong/malformed).
-  - Unit test sanitasi: duplikat XY pada koordinat UTM ($E \approx 500{,}000, N \approx 9{,}800{,}000$), konflik Z, remap breakline setelah snap, auto-split breakline bersilangan + *Hard Warning*, dan deteksi deterministik (output identik pada run berulang).
-- **Validasi Manual:**
-  - Jalankan `havex-cli inspect` pada sampel data DXF/CSV tambang di `test_data/` (read-only); verifikasi jumlah entitas, daftar layer, dan *Diagnostic Report* selaras dengan inspeksi manual di CAD/MineScape tanpa crash maupun *panic*.
+- **Automated Test (`cargo`):** `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --workspace` lolos 100%, mencakup seluruh unit test parsing DXF/CSV/`.dat` dan sanitasi UTM deterministik.
+- **Validasi Manual:** `havex-cli inspect` pada sampel data tambang di `test_data/` (read-only) selaras tanpa crash/panic.
 
 ---
 
-## M2 — Triangulasi 2.5D CDT, Spatial Index (BVH) & Manipulasi TIN
+## M2 — Triangulasi 2.5D CDT, Spatial Index (BVH) & Manipulasi TIN (`DONE` + Patch M2.1/M2.2)
 
 ### Tujuan & Scope
-Mengubah data survei ter-sanitasi menjadi mesh TIN `f64` yang valid secara geometris, membangun *spatial index* untuk query cepat, mendukung pemotongan/filter TIN, serta mengekspor TIN ke DXF `3DFACE` untuk verifikasi visual awal.
+Mengubah data survei ter-sanitasi menjadi mesh TIN `f64` yang valid secara geometris, membangun *spatial index* untuk query cepat, mendukung pemotongan/filter TIN (termasuk multi-poligon blok tambang & proteksi breakline), serta mengekspor TIN ke DXF `3DFACE` untuk verifikasi visual awal.
 
 - `havex-geom`:
-  - Struktur `TinMesh` datar (`vertices: Vec<[f64; 3]>`, `triangles: Vec<[u32; 3]>`, orientasi CCW konsisten di XY, `aabb`, `breakline_edges`).
-  - Triangulasi 2.5D *Constrained Delaunay Triangulation* (CDT) menggunakan predikat *robust* (Shewchuk) + *local origin shift* `f64` dengan dukungan *constraint edges* (*breaklines*).
-  - *Flat* BVH 2D/3D (array kontinu ramah cache) dengan query kandidat pasangan segitiga (*overlap query*) dan query titik/segmen.
+  - Struktur `TinMesh` datar (`vertices: Vec<[f64; 3]>`, `triangles: Vec<[u32; 3]>`, orientasi CCW konsisten di XY, `aabb`, `breakline_edges`) dan `TinMesh::from_raw_mesh`.
+  - Triangulasi 2.5D *Constrained Delaunay Triangulation* (CDT) custom berbasis predikat *robust* (`robust` / Shewchuk `orient2d` & `incircle`) + *local origin shift* `f64` + pengurutan Morton + *Sloan edge-swap constraint recovery* (`DEC-012`).
+  - *Flat* BVH 2D/3D (array kontinu ramah cache, traversal iteratif fixed-stack) dengan `query_aabb_2d`, `query_point_xy`, dan `query_segment_2d`.
   - Operasi manipulasi TIN v0.1:
-    - *Max Edge Length Filter* (2D/3D).
-    - *Exact Polygon Clipping* terhadap poligon batas tertutup (memecah segitiga di tepi poligon & retriangulasi lokal secara eksak).
+    - *Max Edge Length Filter* (2D/3D) + `filter_max_edge_length_with_options(..., preserve_breaklines)` untuk melindungi dinding bench lurus panjang (Patch M2.2).
+    - *Exact Polygon Clipping* tunggal & multi-poligon (`clip_tin_to_boundary`, `clip_tin_to_boundaries` yang melewati blok non-irisan), plus `BoundaryFeature` & `BoundaryPolygon::{aabb, area_2d, contains_point_2d}` (Patch M2.1).
 - `havex-io`:
-  - Writer DXF ASCII `3DFACE` (R12 kompatibel MineScape) dengan presisi koordinat UTM penuh.
+  - Writer DXF ASCII `3DFACE` (R12 kompatibel MineScape, presisi minimal 6 desimal) + opsional breakline `LINE`.
+  - Ekstraksi boundary otomatis `extract_boundary_features` / `extract_boundary_features_with_mode` dengan `BoundaryHoleMode::Independent` sebagai default tambang dan `AutoNestedHoles` sebagai opsi *opt-in* (Patch M2.1/M2.2, `DEC-013`).
 - `havex-domain`:
-  - Penambahan `SurfaceLayer` dan `BoundaryLayer`, serta pencatatan parameter TIN (`max_edge_length`, `clip_boundary_id`) ke *recipe*.
+  - `SurfaceLayer`, `BoundaryLayer`, `BoundarySelection` (`none`/`all_in_layer`/`selected_features`), `TinBuildConfig`, dan `TinBuildRecipe`.
 - `havex-cli`:
-  - Subcommand `build-tin` (input titik/breakline → sanitasi → CDT → filter/clip → ekspor DXF `3DFACE` + statistik mesh).
+  - Subcommand `build-tin` (termasuk `--layers`, `--from-3dface`, `--max-edge-length`, `--edge-mode`, `--preserve-breaklines`, `--clip-boundary`, `--clip-layer`, `--clip-ids`, `--clip-labels`, `--close-tolerance`, `--detect-holes`, `--out-dxf`) dan ekstensi `inspect` (`--list-boundaries`, `--close-tolerance`, `--detect-holes`).
 
 ### Batasan Eksplisit (DILARANG di M2)
 - DILARANG mengimplementasikan kalkulasi volume, Multi-Seam SR, atau *overdig/underdig*.
@@ -79,173 +75,329 @@ Mengubah data survei ter-sanitasi menjadi mesh TIN `f64` yang valid secara geome
 - DILARANG mengimplementasikan ekstraksi kontur, *cross-section*, atau rendering GPU/`egui`.
 
 ### Struktur Crate / Modul yang Disentuh
-- `crates/havex-geom/src/{tin.rs, cdt.rs, bvh.rs, clip.rs, predicates.rs}`
+- `crates/havex-geom/src/{tin.rs, cdt.rs, bvh.rs, clip.rs, predicates.rs, primitives.rs}`
 - `crates/havex-io/src/{dxf_writer.rs}`
 - `crates/havex-domain/src/{layer.rs, recipe.rs}`
-- `crates/havex-cli/src/{main.rs, cmd_tin.rs}`
+- `crates/havex-cli/src/{main.rs, cmd_inspect.rs, cmd_tin.rs}`
 
 ### Kriteria Lolos
-- **Automated Test (`cargo`):**
-  - `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --workspace` lolos 100%.
-  - Test analitik & edge case: grid teratur, titik kolinear, *breaklines* berbentuk L/T/silang (pasca-sanitasi), koordinat UTM $+500{,}000\text{ E}, +9{,}800{,}000\text{ N}$ (invariansi topologi & orientasi CCW), *max edge length* membuang segitiga tepi cekung, serta *polygon clipping* menghasilkan luas 2D persis sama dengan luas poligon klip (error $< 10^{-9}$ relatif).
-  - Test BVH: hasil query overlap & ray/point identik 100% dengan *brute-force* pada mesh sintetik.
-  - Test round-trip DXF `3DFACE` (tulis → baca ulang → jumlah segitiga & koordinat terjaga dalam presisi target).
-- **Validasi Manual:**
-  - Jalankan `havex-cli build-tin` pada data survei di `test_data/` (read-only), buka file DXF `3DFACE` hasil ekspor di MineScape/CAD: pastikan *breaklines* crest/toe terkunci utuh sebagai sisi segitiga, tidak ada *bridge triangle* liar setelah *max edge length*, dan batas *clipping* rapi.
+- **Automated Test (`cargo`):** `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --workspace` lolos 100%, mencakup CDT grid/collinear/L-T-cross/UTM invariance, max edge length + `preserve_breaklines`, BVH vs brute-force, exact clipping (rect/L/hole/multi-polygon $< 10^{-9}$), `BoundaryHoleMode`, dan DXF `3DFACE` round-trip ($< 10^{-6}\text{ m}$).
+- **Validasi Manual:** `havex-cli build-tin` dan `inspect --list-boundaries` pada data tambang `test_data/` (read-only) lulus tanpa panic/regresi.
 
 ---
 
 ## M3 — Engine Volume Analitik, Multi-Seam SR & 3-Layer Verification Gate
 
-### Tujuan & Scope
-Menyelesaikan seluruh kalkulasi rekayasa tambang di core engine dan menutup Fase 1 PRD dengan kelulusan penuh *3-Layer Verification Suite* via `havex-cli`.
+### M3.1 — Stack-Allocated Clipping, Exact Cut/Fill Volume & Grid Sanity Check
+
+#### Tujuan & Scope
+Membangun inti *Exact TIN-to-TIN Analytical Volume* untuk *Cut & Fill* antar-surface (beserta *footprint intersection* & *uncovered area*), evaluator grid sekunder sebagai *sanity check*, trait batas modul, ekspor CSV volume, dan subcommand CLI `volume`.
 
 - `havex-geom`:
-  - **Exact TIN-to-TIN Analytical Volume:** BVH candidate pair lookup + *stack-allocated* 2D convex triangle clipping (Sutherland-Hodgman di ruang lokal `f64`), *sliver cleanup* ($< 10^{-10}\text{ m}^2$), penanganan eksplisit *coplanar* (`0.0` tanpa NaN), pemotongan analitik garis *zero-cut* ($\Delta z = 0$), dan integrasi prisma segitiga eksak (diparalelkan dengan `rayon` tanpa alokasi heap di *inner loop*).
-  - **Footprint Intersection & Uncovered Area:** Memisahkan dan melaporkan *uncovered area* ($\text{m}^2$) untuk **global pit** (`Topo` vs `Pit Base`) dan **per-seam** (`Roof`/`Floor` terhadap *footprint* galian).
-  - **Multi-Seam Clamping & Cut-off Thickness (CoT):** Clamping `Roof`/`Floor` terhadap `Topo` & `Pit Base`; *inverted seam* ($z_{\text{floor}} > z_{\text{roof}}$) di-*clamp* tebal `0` + *warning* (beserta luas terdampak); *overlap* vertikal antar-seam divalidasi sesuai urutan stratigrafi atas ke bawah dan di-*clamp* terhadap seam di atasnya + **Hard Warning**; pemotongan analitik bidang $\Delta z = \text{CoT}$; $V_{\text{total galian}}$ murni volume *cut* ($Z_{\text{topo}} > Z_{\text{base}}$); perhitungan $V_{\text{coal}, i}$, $V_{\text{waste}}$, $T_{\text{coal}}$ (dengan $\text{SG}_i$ & *recovery* $r_i$), dan **SR (BCM/ton)** (`Option<f64>` / `"N/A"` saat $T_{\text{coal}} == 0$).
-  - **Overdig / Underdig:** Evaluasi $\Delta z = Z_{\text{actual}} - Z_{\text{design}}$ terhadap toleransi vertikal $\pm\tau$, menghasilkan volume & luas zona *Overdig* ($\Delta z < -\tau$, negatif), *On-Grade* ($|\Delta z| \le \tau$), dan *Underdig* ($\Delta z > +\tau$, positif).
-  - **Mode Grid (Sekunder):** Evaluator grid opsional untuk *sanity check* cepat dan data peta deviasi.
+  - `convex_clip.rs`: *2D Sutherland-Hodgman convex triangle clipping* menggunakan buffer stack (`[Vec2; 12]`, nol alokasi heap di *inner loop*) di ruang lokal `f64`, *sliver cleanup* ($< 10^{-10}\text{ m}^2$), representasi bidang linear `PlaneZ`, pemotongan eksak poligon cembung sepanjang ambang linear (`split_convex_by_linear_threshold`, dipakai untuk garis *zero-cut* $\Delta z = 0$ dan nantinya $\Delta z = \text{CoT}$), serta integral volume prisma segitiga eksak (`integrate_linear_prism_volume`).
+  - `volume.rs`: **Exact TIN-to-TIN Cut/Fill Volume** memakai BVH candidate pair lookup + *early-reject* AABB 2D + paralelisasi `rayon` dengan reduksi deterministik; penanganan eksplisit kasus *coplanar* (`0.0` tanpa `NaN`, tetap terhitung sebagai *covered area*); dukungan clipping evaluasi terhadap `BoundaryPolygon` tunggal/multi-poligon (`BoundaryFeature`); perhitungan *footprint intersection* dan `uncovered_area` ($\text{m}^2$) secara eksplisit.
+  - `grid_check.rs`: Mode grid sekunder (opsional) sebagai *sanity check* cepat terhadap hasil analitik.
 - `havex-domain`:
-  - Model konfigurasi Multi-Seam SR, Overdig/Underdig, hasil laporan terstruktur, dan trait batas modul (`ElevationField`, `Sliceable`, `SpatialLayer` — hanya pada batas modul, bukan di *hot loop*).
+  - `traits.rs`: trait batas modul (`ElevationField`, `Sliceable`, `SpatialLayer` — **hanya** pada batas modul/orkestrasi, dilarang di *hot loop*).
+  - `reports.rs` & `recipe.rs`: model laporan hasil *Cut/Fill Volume* (termasuk *covered/uncovered area*, per-boundary breakdown) dan parameter *recipe* volume.
 - `havex-io`:
-  - Ekspor laporan volume *Cut/Fill*, Multi-Seam SR + *uncovered area*, dan *Overdig/Underdig* ke CSV.
+  - `csv_writer.rs`: writer CSV untuk laporan *Cut/Fill Volume* (tunggal maupun per-boundary).
 - `havex-cli`:
-  - Subcommand `volume`, `sr`, `overdig`, dan `verify-benchmark` untuk menjalankan validasi *Golden Benchmark*.
+  - `cmd_volume.rs`: subcommand `havex-cli volume` (surface atas vs bawah, opsi `--boundary`, `--per-boundary`, `--grid-check`, `--out-csv`, `--json`).
 
-### Batasan Eksplisit (DILARANG di M3)
-- DILARANG mulai menulis kode `wgpu`, shader, atau GUI `egui` sebelum seluruh Gate M3 lolos.
+#### Batasan Eksplisit (DILARANG di M3.1)
+- DILARANG menulis kode Multi-Seam SR (`multi_seam.rs`), Overdig/Underdig (`overdig.rs`), atau `verify-benchmark` (`cmd_benchmark.rs`).
+- DILARANG menulis kode `wgpu`, shader, atau GUI `egui`.
 - DILARANG menggunakan `dyn Trait` di dalam *hot loop* clipping atau integral volume.
-- DILARANG menambahkan fitur geologi/stratmodel atau optimasi pit.
 
-### Struktur Crate / Modul yang Disentuh
-- `crates/havex-geom/src/{volume.rs, multi_seam.rs, overdig.rs, grid_check.rs, convex_clip.rs}`
-- `crates/havex-domain/src/{traits.rs, reports.rs, multi_seam.rs, recipe.rs}`
+#### Struktur Crate / Modul yang Disentuh
+- `crates/havex-geom/src/{convex_clip.rs, volume.rs, grid_check.rs}`
+- `crates/havex-domain/src/{traits.rs, reports.rs, recipe.rs}`
 - `crates/havex-io/src/{csv_writer.rs}`
-- `crates/havex-cli/src/{main.rs, cmd_volume.rs, cmd_benchmark.rs}`
+- `crates/havex-cli/src/{main.rs, cmd_volume.rs}`
 - `crates/havex-geom/tests/{layer1_analytical.rs, layer2_invariants.rs}`
 
-### Kriteria Lolos (GATE WAJIB FASE 1)
-- **Automated Test (`cargo`):**
-  - `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --workspace` lolos 100%.
-  - **Layer 1 (Analytical Ground Truth):** Prisma, limas terpancung, dua bidang miring saling potong (*zero-cut*), pemotongan bidang **CoT** ($\Delta z = \text{CoT}$), dan kasus *coplanar* → error relatif $< 10^{-6}\%$ dan tepat `0.0` pada *coplanar* tanpa `NaN`.
-  - **Layer 2 (Property & Invariant Tests):** Simetri $V(A, B) = -V(B, A)$, *UTM Translation Invariance* ($+500{,}000\text{ E}, +9{,}000{,}000\text{ N}$), aditivitas sub-poligon $V(P_1 \cup P_2) = V(P_1) + V(P_2)$, dan stabilitas *sliver* ($< 10^{-10}\text{ m}^2$) → deviasi $< 10^{-9}$ relatif.
-- **Validasi Manual (Golden Benchmark MineScape via `havex-cli`):**
+#### Kriteria Lolos
+- **Automated Test (`cargo`):** `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --workspace` lolos 100%.
+- **Layer 1 (Analytical Ground Truth — Cut/Fill):** Prisma, frustum/limas terpancung, dua bidang miring saling potong (*zero-cut daylight line*), dan kasus *coplanar* → error relatif $< 10^{-6}\%$ dan tepat `0.0` pada *coplanar* tanpa `NaN`.
+- **Layer 2 (Property & Invariant Tests — Cut/Fill):** Simetri $V(A, B) = -V(B, A)$, *UTM Translation Invariance* ($+500{,}000\text{ E}, +9{,}000{,}000\text{ N}$), aditivitas sub-poligon $V(P_1 \cup P_2) = V(P_1) + V(P_2)$, dan stabilitas *sliver* ($< 10^{-10}\text{ m}^2$) → deviasi $< 10^{-9}$ relatif.
+- **Validasi Manual:** Jalankan `havex-cli volume --grid-check` pada data sintetis/lokal dan verifikasi konsistensi hasil analitik vs grid serta akurasi `uncovered_area` saat poligon melampaui tepi surface.
+
+---
+
+### M3.2 — Multi-Seam SR (Clamping, Analitik CoT) & Overdig/Underdig
+
+#### Tujuan & Scope
+Menyelesaikan kalkulasi rekayasa tambang batubara di atas fondasi `convex_clip.rs` & `volume.rs`: **Multi-Seam Stripping Ratio (`BCM/ton`)** dengan *clamping* otomatis, pemotongan analitik **Cut-off Thickness (CoT)**, serta evaluasi **Overdig / Underdig** ($\pm\tau$).
+
+- `havex-geom`:
+  - `multi_seam.rs`: *Hierarchical overlay* + *early-reject* AABB 2D untuk daftar pasangan `Roof`/`Floor` terurut dari atas ke bawah secara stratigrafi; *clamping* otomatis terhadap rentang `[Pit Base, Topo]`; penanganan *inverted seam* ($z_{\text{floor}} > z_{\text{roof}}$ → tebal di-*clamp* `0` + warning + luas terdampak); deteksi *vertical overlap* antar-seam (validasi urutan stratigrafi + *clamp* terhadap seam di atasnya + **Hard Warning** agar tidak *double-counting* dan $V_{\text{waste}} \ge 0$); pemotongan analitik bidang $\Delta z = \text{CoT}$ (hanya sub-poligon $\Delta z \ge \text{CoT}$ masuk *recoverable coal*, sisanya masuk *waste*); $V_{\text{total galian}}$ murni volume *cut* ($Z_{\text{topo}} > Z_{\text{base}}$); $V_{\text{waste}}$, $T_{\text{coal}}$ ($\text{SG}_i$ & *recovery* $r_i$), **SR (`Option<f64>`, `None` → `"N/A"` saat $T_{\text{coal}} == 0$)**; serta pemisahan `uncovered_area` ($\text{m}^2$) global pit dan per-seam (`DEC-007`, `DEC-008`).
+  - `overdig.rs`: Evaluasi $\Delta z = Z_{\text{actual}} - Z_{\text{design}}$ terhadap toleransi vertikal $\pm\tau$ (meter), memotong zona *Overdig* ($\Delta z < -\tau$, negatif), *On-Grade / In-Tolerance* ($|\Delta z| \le \tau$), dan *Underdig* ($\Delta z > +\tau$, positif) lengkap dengan volume & luas masing-masing zona (serta data deviasi untuk peta warna M4).
+- `havex-domain`:
+  - `multi_seam.rs`, `reports.rs`, `recipe.rs`: konfigurasi Multi-Seam SR (`SeamSpec`, SG, recovery, CoT), konfigurasi Overdig/Underdig ($\pm\tau$), struktur laporan lengkap, dan *audit recipe*.
+- `havex-io`:
+  - `csv_writer.rs`: ekspor CSV untuk tabel Multi-Seam SR (+ *uncovered area* global & per-seam, `"N/A"` untuk `SR = None`) dan laporan *Overdig/Underdig*.
+- `havex-cli`:
+  - `cmd_volume.rs`: subcommand `havex-cli sr` dan `havex-cli overdig` (lengkap dengan `--boundary`, `--out-csv`, `--json`).
+
+#### Batasan Eksplisit (DILARANG di M3.2)
+- DILARANG menulis `verify-benchmark` (`cmd_benchmark.rs`) sebelum M3.2 lulus seluruh test Layer 1 & Layer 2.
+- DILARANG menulis kode `wgpu`, shader, atau GUI `egui`.
+- DILARANG menggunakan `dyn Trait` di dalam *hot loop* overlay/clipping/integral.
+
+#### Struktur Crate / Modul yang Disentuh
+- `crates/havex-geom/src/{multi_seam.rs, overdig.rs}`
+- `crates/havex-domain/src/{multi_seam.rs, reports.rs, recipe.rs}`
+- `crates/havex-io/src/{csv_writer.rs}`
+- `crates/havex-cli/src/{main.rs, cmd_volume.rs}`
+- `crates/havex-geom/tests/{layer1_analytical.rs, layer2_invariants.rs}`
+
+#### Kriteria Lolos
+- **Automated Test (`cargo`):** `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --workspace` lolos 100%.
+- **Layer 1 & Layer 2 (Multi-Seam & Overdig):**
+  - Pemotongan bidang **CoT** ($\Delta z = \text{CoT}$) pada baji (*wedge*) miring analitik → error relatif $< 10^{-6}\%$.
+  - Konservasi Multi-Seam: $V_{\text{waste}} + \sum V_{\text{coal}, i} = V_{\text{total galian}}$, $V_{\text{waste}} \ge 0$, *inverted seam* menghasilkan warning + tebal `0`, *vertical overlap* memicu **Hard Warning** tanpa *double-counting*, dan $T_{\text{coal}} == 0$ menghasilkan `SR = None` (`"N/A"` di CSV).
+  - *Overdig / On-Grade / Underdig* analitik pada bidang miring melintasi $-\tau$ dan $+\tau$ (konvensi tanda $\Delta z = Z_{\text{actual}} - Z_{\text{design}}$) + *UTM Translation Invariance* ($< 10^{-9}$ relatif).
+
+---
+
+### M3.3 — Golden Benchmark Harness & Gate Fase 1
+
+#### Tujuan & Scope
+Menyediakan *headless benchmark runner* untuk menjalankan **Layer 3A** dan **Layer 3B** terhadap dataset referensi MineScape secara terotomatisasi dan menutup **Gate Wajib Fase 1** sebelum memasuki lapisan visualisasi 3D (`wgpu`/`egui`).
+
+- `havex-cli`:
+  - `cmd_benchmark.rs`: subcommand `havex-cli verify-benchmark <MANIFEST_JSON>` untuk memuat manifest benchmark lokal (daftar kasus uji Layer 3A `3DFACE` jadi & Layer 3B *raw survey*, path file input di `test_data/` secara *read-only*, parameter sanitasi/TIN/volume/SR, nilai referensi MineScape, serta ambang toleransi deviasi).
+  - Mencetak tabel perbandingan (nilai Havex vs referensi MineScape, deviasi absolut & persen, status `PASS`/`FAIL`, durasi ms) serta mendukung output `--json` / `--report-out`.
+
+#### Batasan Eksplisit (DILARANG di M3.3)
+- DILARANG memodifikasi, menyalin, atau melakukan commit file data tambang di `test_data/`.
+- DILARANG mulai menulis kode `wgpu`, shader, atau GUI `egui` sebelum Gate Fase 1 dinyatakan lulus.
+
+#### Struktur Crate / Modul yang Disentuh
+- `crates/havex-cli/src/{main.rs, cmd_benchmark.rs}`
+
+#### Kriteria Lolos (GATE WAJIB FASE 1)
+- **Automated Test (`cargo`):** `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --workspace` lolos 100% (termasuk unit test harness manifest benchmark dengan data sintetik).
+- **Validasi Manual (Golden Benchmark MineScape via `havex-cli verify-benchmark`):**
   - **Layer 3A (Mesh `3DFACE` jadi dari `test_data/`):** Deviasi volume **$< 0.01\%$** terhadap hasil MineScape.
   - **Layer 3B (Raw survey titik + breakline dari `test_data/`):** Deviasi volume **$< 0.5\%$** terhadap hasil MineScape.
-  - Verifikasi bahwa *uncovered area* terlaporkan akurat pada poligon uji yang sengaja melampaui tepi surface.
+  - Verifikasi bahwa `uncovered_area` terlaporkan akurat pada poligon uji yang sengaja melampaui tepi surface.
 
 ---
 
 ## M4 — Kontur, Raycast Picking & Viewport 3D 60 FPS
 
-### Tujuan & Scope
-Membangun ekstraksi kontur, *CPU raycast picking* `f64`, dan aplikasi desktop `egui` + `wgpu` dengan viewport 3D 60 FPS yang bebas *UTM jitter*.
+### M4.1 — Kontur Isoline & CPU Raycast/Boundary Picking `f64`
+
+#### Tujuan & Scope
+Menyelesaikan modul geometri inspeksi di `havex-geom` (`contour.rs` dan `raycast.rs`) sehingga ekstraksi kontur dan *CPU raycast picking* `f64` tervalidasi penuh sebelum membangun pipeline GPU.
 
 - `havex-geom`:
-  - Ekstraksi kontur (*isoline*) mayor/minor dari `TinMesh` dengan orientasi/stitching polyline konsisten.
-  - *CPU raycast picking* `f64` terhadap *flat* BVH (mengembalikan koordinat `(E, N, Z)`, ID segitiga, dan layer).
+  - `contour.rs`: ekstraksi kontur (*isoline*) elevasi mayor/minor dari `TinMesh` berdasarkan interval konfigurabel, dengan *stitching* segmen menjadi polyline terurut dan konsisten di ruang lokal `f64`.
+  - `raycast.rs`: *CPU raycast picking* `f64` terhadap *flat* BVH (mengembalikan koordinat UTM `(E, N, Z)`, indeks segitiga, jarak ray, serta dukungan *hit* terdekat pada multi-surface dan *picking* `BoundaryFeature` berbasis `contains_point_2d`).
+
+#### Batasan Eksplisit (DILARANG di M4.1)
+- DILARANG menulis kode `wgpu`, shader, atau `egui` pada tahap ini.
+- DILARANG mengimplementasikan *cross-section slicer* (masuk M5.1).
+
+#### Struktur Crate / Modul yang Disentuh
+- `crates/havex-geom/src/{contour.rs, raycast.rs, lib.rs}`
+
+#### Kriteria Lolos
+- **Automated Test (`cargo`):** `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --workspace` lolos 100%.
+- Unit test kontur pada bidang miring & kerucut analitik (elevasi setiap titik kontur persis pada interval target, panjang total sesuai analitik, lolos pada koordinat UTM besar).
+- Unit test *CPU raycast* `f64` ke BVH (hit tepat pada segitiga miring di koordinat UTM, miss di luar mesh, hit terdekat saat multi-surface bertumpuk, dan *picking* `BoundaryFeature` dengan/tanpa hole).
+
+---
+
+### M4.2 — Pipeline Renderer `wgpu` RTC 60 FPS
+
+#### Tujuan & Scope
+Membangun engine rendering 3D `havex-render` berbasis `wgpu` (DX12/Vulkan) yang stabil **60 FPS** pada 5–15 layer hingga 2M segitiga/surface di NVIDIA RTX A2000 (8 GB VRAM) tanpa *UTM jitter*.
+
 - `havex-render`:
-  - Pipeline `wgpu` (DX12/Vulkan) dengan *Relative-to-Center* (RTC) `f32` (pengurangan `project_origin: [f64; 3]` di CPU) dan *reverse-Z* depth buffer untuk mencegah *Z-fighting*.
-  - *Spatial chunking* (32k–64k segitiga/chunk) + CPU *frustum culling*.
-  - *Lazy GPU upload* & *eviction* untuk layer non-aktif.
-  - Pemisahan buffer *filled mesh* (shader elevasi hypsometric, *flat/smooth shading*, peta warna deviasi *overdig/underdig*) vs buffer garis (*wireframe*, *breaklines*, kontur).
-  - Kamera orbit, pan, zoom dalam ruang RTC `f64` (konversi ke matriks `f32` saat upload uniform).
-- `havex-app`:
-  - Kerangka aplikasi desktop `eframe`/`egui` + `egui_dock`.
-  - Panel daftar layer (*visibility toggle*, warna, mode tampilan mesh/wireframe/kontur/deviasi).
-  - Viewport 3D interaktif + *status bar* menampilkan koordinat UTM `(E, N, Z)` presisi milimeter dari *CPU raycast* + alat ukur jarak 3D antar dua titik.
-  - Import cepat DXF/CSV/`.dat` ke viewport untuk inspeksi.
+  - `context.rs`: inisialisasi device/queue/pipeline `wgpu` (DX12/Vulkan) + *reverse-Z* depth buffer untuk mencegah *Z-fighting*.
+  - `chunk.rs`: konversi `f64` → *Relative-to-Center* (RTC) `f32` (pengurangan `project_origin: [f64; 3]` di CPU), *spatial chunking* (32k–64k segitiga/chunk) dengan AABB lokal masing-masing, serta CPU *frustum culling*.
+  - `mesh_gpu.rs` & `line_gpu.rs`: *lazy GPU upload* & *eviction* untuk layer non-aktif; pemisahan *indexed buffer* mesh (+ *flat normal* di *fragment shader* `dpdx`/`dpdy`) dari buffer garis (*wireframe*, *breaklines*, kontur, boundary).
+  - `shaders/`: shader pewarnaan elevasi hypsometric, *flat/smooth shading*, dan peta warna deviasi *overdig/underdig*.
+  - `camera.rs`: kamera orbit, pan, zoom penuh dalam ruang RTC `f64` (konversi matriks ke `f32` hanya saat upload uniform) + pembentuk *ray* `f64` untuk *CPU raycast picking*.
 
-### Batasan Eksplisit (DILARANG di M4)
-- DILARANG mengimplementasikan panel *Cross-Section* 2D atau *batch section* (masuk M5 & M6).
-- DILARANG mengimplementasikan format simpan/muat proyek `.havex/` atau `.hvxbin` (masuk M6).
+#### Batasan Eksplisit (DILARANG di M4.2)
 - DILARANG membaca koordinat *picking* dari *depth buffer* `f32` GPU.
+- DILARANG menulis panel *Cross-Section* 2D (M5.2) atau persistence `.havex/` (M6.1).
 
-### Struktur Crate / Modul yang Disentuh
-- `crates/havex-geom/src/{contour.rs, raycast.rs}`
+#### Struktur Crate / Modul yang Disentuh
 - `crates/havex-render/src/{lib.rs, context.rs, camera.rs, chunk.rs, mesh_gpu.rs, line_gpu.rs, shaders/}`
+
+#### Kriteria Lolos
+- **Automated Test (`cargo`):** `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --workspace` lolos 100%.
+- Unit test *frustum culling* chunk, konversi RTC `f64` → `f32`, dan akurasi pembentukan *ray* kamera `f64` pada koordinat UTM besar.
+
+---
+
+### M4.3 — Aplikasi Desktop `egui` + Layer Tree + Interactive Crop Boundary
+
+#### Tujuan & Scope
+Menyatukan `havex-render`, `havex-io`, `havex-domain`, dan `havex-geom` dalam aplikasi desktop `havex-app` (`eframe`/`egui` + `egui_dock`) untuk inspeksi 3D interaktif dan *crop boundary* non-destruktif.
+
+- `havex-app`:
+  - Kerangka aplikasi desktop `eframe`/`egui` + `egui_dock` (versi terkunci sesuai `DEC-011`).
+  - `panels/layer_tree.rs`: daftar layer (*visibility toggle*, warna, mode tampilan mesh/wireframe/breakline/kontur/peta deviasi), serta kontrol **Crop to Boundary ON/OFF + Pick Boundary** non-destruktif terhadap *Base TIN* memakai kontrak `BoundarySelection`.
+  - `panels/viewport3d.rs`: viewport 3D interaktif (orbit/pan/zoom) terhubung ke `havex-render` + *status bar* readout koordinat UTM `(E, N, Z)` presisi milimeter dari *CPU raycast* `f64` + alat ukur jarak 3D antar dua titik.
+  - Import cepat DXF/CSV/`.dat` langsung ke viewport untuk inspeksi.
+
+#### Batasan Eksplisit (DILARANG di M4.3)
+- DILARANG mengimplementasikan panel *Cross-Section* 2D atau *batch section* (M5 & M6).
+- DILARANG mengimplementasikan save/load `.havex/` atau `.hvxbin` (M6.1).
+
+#### Struktur Crate / Modul yang Disentuh
 - `crates/havex-app/src/{main.rs, app.rs, state.rs, panels/viewport3d.rs, panels/layer_tree.rs}`
 
-### Kriteria Lolos
-- **Automated Test (`cargo`):**
-  - `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --workspace` lolos 100%.
-  - Unit test kontur pada bidang miring & kerucut analitik (elevasi setiap titik kontur persis pada interval target, panjang total sesuai analitik, lolos pada koordinat UTM besar).
-  - Unit test *CPU raycast* `f64` ke BVH (hit tepat pada segitiga miring di koordinat UTM, miss di luar mesh, hit terdekat saat ada multi-surface bertumpuk).
-  - Unit test *frustum culling* chunk & konversi RTC `f64` → `f32`.
+#### Kriteria Lolos
+- **Automated Test (`cargo`):** `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --workspace` lolos 100%.
 - **Validasi Manual:**
-  - Load 5–10 layer TIN (total hingga 2M segitiga per surface) pada NVIDIA RTX A2000: verifikasi viewport stabil **60 FPS** saat orbit/pan/zoom tanpa *floating-point jitter* pada koordinat UTM.
-  - Klik titik yang diketahui koordinatnya di viewport: bandingkan readout `(E, N, Z)` dengan koordinat asli file sumber (deviasi $< 1\text{ mm}$).
-  - Verifikasi visual kontur & peta warna deviasi *overdig/underdig* sesuai zona toleransi $\pm\tau$.
+  - Load 5–10 layer TIN (hingga 2M segitiga/surface) pada NVIDIA RTX A2000: viewport stabil **60 FPS** tanpa *UTM floating-point jitter*.
+  - Klik titik yang diketahui koordinatnya di viewport: readout `(E, N, Z)` menyimpang $< 1\text{ mm}$ dari file sumber.
+  - Uji visual kontur, peta warna deviasi *overdig/underdig*, dan toggle **Crop to Boundary ON/OFF + Pick Boundary** (non-destruktif).
 
 ---
 
 ## M5 — Panel Cross-Section 2D Interaktif & Concurrency UI
 
-### Tujuan & Scope
-Menambahkan pemotongan *cross-section* 2D/3D (garis tunggal & polyline), panel visualisasi *cross-section* berbasis *custom `egui::Painter`*, antarmuka kalkulasi volume/SR di GUI, serta eksekusi *background worker* agar UI tidak pernah *freeze*.
+### M5.1 — Engine Cross-Section Slicer `f64`
+
+#### Tujuan & Scope
+Membangun pemotong *cross-section* presisi `f64` di `havex-geom` untuk garis lurus tunggal dan polyline multi-segmen melintasi banyak surface/seam secara simultan.
 
 - `havex-geom`:
-  - *Cross-section slicer* untuk garis tunggal dan polyline multi-segmen (memotong banyak surface/seam secara simultan via BVH, menghitung *chainage* kumulatif vs `Z`, dan menghitung ketebalan seam pada garis potong).
+  - `section.rs`: *cross-section slicer* berbasis `FlatBvh::query_segment_2d` untuk garis tunggal & polyline multi-segmen; menghitung *chainage* kumulatif vs elevasi `Z` presisi `f64`, menjaga celah/gap saat melintasi area kosong (tidak menyambung semu), serta menghitung ketebalan seam (`Roof`/`Floor`) pada garis potong.
+
+#### Batasan Eksplisit (DILARANG di M5.1)
+- DILARANG mengimplementasikan *batch auto-generate cross-section* per interval (masuk M6.2).
+- DILARANG menulis kode UI `egui` pada tahap ini.
+
+#### Struktur Crate / Modul yang Disentuh
+- `crates/havex-geom/src/{section.rs, lib.rs}`
+
+#### Kriteria Lolos
+- **Automated Test (`cargo`):** `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --workspace` lolos 100%.
+- Unit test *cross-section slicer*: garis potong melintasi prisma/bidang miring & multi-seam (verifikasi nilai *chainage*, elevasi `Z` interpolasi, ketebalan seam, celah/gap pada area kosong, serta *UTM Translation Invariance*).
+
+---
+
+### M5.2 — Custom `egui::Painter` Cross-Section 2D
+
+#### Tujuan & Scope
+Membangun panel visualisasi *Cross-Section* 2D rekayasa di `havex-app` langsung di atas `egui::Painter` (bukan `egui_plot`) dan interaksi gambar garis/polyline sayatan di viewport 3D.
+
 - `havex-app`:
-  - **Custom 2D Painter Cross-Section** (langsung di `egui::Painter`, bukan `egui_plot`):
-    - Aspek rasio terkunci `1:1` serta *vertical exaggeration* eksplisit (`1x`, `2x`, `5x`, kustom).
-    - Grid *chainage* & elevasi presisi dengan label dinamis, pan/zoom 2D, dan crosshair inspeksi `(chainage, E, N, Z)`.
-    - Arsiran zona *cut/fill*, poligon antar `Roof`/`Floor` seam, serta anotasi ketebalan seam.
-  - Interaksi gambar garis/polyline section langsung di viewport 3D.
-  - Panel konfigurasi & hasil kalkulasi Volume *Cut/Fill*, Multi-Seam SR, dan *Overdig/Underdig* di GUI.
-  - Infrastruktur *background worker* (`rayon` + channel status progres + `AtomicBool` *cancel token*) untuk semua tugas berat (import DXF >10 MB, sanitasi, CDT, volume, section).
+  - `panels/cross_section.rs`: **Custom 2D Painter Cross-Section** dengan aspek rasio terkunci `1:1` + *vertical exaggeration* eksplisit (`1x`, `2x`, `5x`, kustom); grid *chainage* & elevasi presisi dengan label dinamis; pan/zoom 2D; crosshair inspeksi `(chainage, E, N, Z)`; arsiran zona *cut/fill*, poligon antar `Roof`/`Floor` seam, dan anotasi ketebalan seam.
+  - `panels/viewport3d.rs`: interaksi menggambar garis tunggal / polyline section langsung di viewport 3D.
 
-### Batasan Eksplisit (DILARANG di M5)
-- DILARANG mengimplementasikan *batch auto-generate cross-section* per interval (masuk M6).
-- DILARANG mengimplementasikan save/load `.havex/` & `.hvxbin` atau ekspor DXF kontur/section lengkap (masuk M6).
+#### Batasan Eksplisit (DILARANG di M5.2)
 - DILARANG menggunakan `egui_plot` untuk panel *cross-section*.
+- DILARANG mengimplementasikan *batch section* per interval (M6.2) atau save/load proyek `.havex/` (M6.1).
 
-### Struktur Crate / Modul yang Disentuh
-- `crates/havex-geom/src/{section.rs}`
-- `crates/havex-app/src/{worker.rs, panels/cross_section.rs, panels/volume_panel.rs, panels/viewport3d.rs}`
+#### Struktur Crate / Modul yang Disentuh
+- `crates/havex-app/src/{panels/cross_section.rs, panels/viewport3d.rs}`
 
-### Kriteria Lolos
-- **Automated Test (`cargo`):**
-  - `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --workspace` lolos 100%.
-  - Unit test *cross-section slicer*: garis potong melintasi prisma/bidang miring & multi-seam (verifikasi nilai *chainage*, elevasi `Z` interpolasi, ketebalan seam, celah/gap saat melintasi area kosong, dan invariansi koordinat UTM).
-  - Unit test pembatalan (*cancel token*) *background job* memastikan proses berhenti bersih tanpa *panic* atau *deadlock*.
-- **Validasi Manual:**
-  - Tarik garis/polyline melintasi pit di viewport 3D: verifikasi profil *cross-section* 2D pada rasio `1:1` dan `5x` cocok dengan profil dari MineScape untuk koordinat garis potong yang sama.
-  - Jalankan import DXF >20 MB dan kalkulasi volume Multi-Seam dari GUI: pastikan UI tetap responsif (bisa orbit/klik *Cancel*) dan progress bar berjalan mulus.
+#### Kriteria Lolos
+- **Automated Test (`cargo`):** `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --workspace` lolos 100%.
+- **Validasi Manual:** Tarik garis/polyline melintasi pit di viewport 3D: verifikasi profil *cross-section* 2D pada rasio `1:1` dan `5x` cocok dengan profil dari MineScape untuk koordinat garis potong yang sama.
+
+---
+
+### M5.3 — Panel Volume/SR/Overdig GUI & Background Worker
+
+#### Tujuan & Scope
+Menyediakan antarmuka kalkulasi Volume *Cut/Fill*, Multi-Seam SR, dan *Overdig/Underdig* di GUI serta memindahkan seluruh beban komputasi berat ke *background thread pool* agar UI tidak pernah *freeze*.
+
+- `havex-app`:
+  - `worker.rs`: infrastruktur *background worker* (`rayon` + channel status progres + `AtomicBool` *cancel token*) untuk seluruh tugas berat (import DXF >10 MB, sanitasi, CDT, volume/SR/overdig, section).
+  - `panels/volume_panel.rs`: panel konfigurasi & hasil kalkulasi Volume *Cut/Fill*, Multi-Seam SR (dengan daftar pasangan `Roof`/`Floor`, SG, *recovery*, CoT, *uncovered area*, `"N/A"`), dan *Overdig/Underdig* ($\pm\tau$).
+
+#### Batasan Eksplisit (DILARANG di M5.3)
+- DILARANG mengimplementasikan save/load `.havex/` & `.hvxbin` atau ekspor DXF kontur/section lengkap (masuk M6).
+
+#### Struktur Crate / Modul yang Disentuh
+- `crates/havex-app/src/{worker.rs, panels/volume_panel.rs, app.rs}`
+
+#### Kriteria Lolos
+- **Automated Test (`cargo`):** `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --workspace` lolos 100%.
+- Unit test pembatalan (*cancel token*) *background job* memastikan proses berhenti bersih tanpa *panic* atau *deadlock*.
+- **Validasi Manual:** Jalankan import DXF >20 MB dan kalkulasi volume Multi-Seam dari GUI: UI tetap responsif 60 FPS (bisa orbit & klik *Cancel*) dengan progress bar mulus.
 
 ---
 
 ## M6 — Produksi Harian: Persistence `.havex/`, Batch Section, Ekspor Lengkap & Packaging
 
-### Tujuan & Scope
-Menyelesaikan fitur operasional harian v0.1: penyimpanan proyek lokal biner terkompresi + jejak audit, *batch cross-section*, seluruh ekspor DXF/CSV, panel *Diagnostic Report* interaktif, serta *packaging* Windows portable offline.
+### M6.1 — Persistence `.havex/` & `.hvxbin` (`zstd`)
+
+#### Tujuan & Scope
+Menyediakan penyimpanan dan pemuatan folder proyek lokal `.havex/` yang cepat, kompak, tahan *catastrophic cancellation*, dan menyimpan seluruh jejak audit (*recipe*).
 
 - `havex-io` & `havex-domain`:
-  - Save/Load folder proyek `.havex/`: `project.json` (dengan `schema_version`, metadata CRS, daftar layer, *audit recipe* lengkap, konfigurasi SR & section), `diagnostics/last_import_report.json`, dan `layers/*.hvxbin`.
-  - Implementasi format biner `.hvxbin` (`HVXGEOM\0` header + payload `zstd`, `part_offsets` untuk `StringSet`/`BoundaryPolygon`, dan koordinat `vertices` disimpan relatif `f64` terhadap `origin_offset`) lengkap untuk semua `geometry_kind`.
-  - Ekspor DXF lengkap (presisi desimal `f64` minimal 6 angka di belakang koma): kontur (`LWPOLYLINE` group code `38` / `3D POLYLINE`) dan *cross-section* (2D sheet *chainage-elevation* & 3D UTM). *(Format khusus Havvr ditunda ke v0.2.)*
-  - Ekspor CSV lengkap: titik *cross-section* (tunggal & batch) melengkapi CSV volume/SR/overdig dari M3.
-- `havex-geom` & `havex-app` & `havex-cli`:
-  - *Batch auto-generate cross-section* berdasarkan *baseline* + interval jarak (mis. 25 m / 50 m) + lebar koridor.
-  - Panel *Diagnostic Report* interaktif di UI (filter *Hard Warning* / outlier / entitas tak didukung, *zoom-to-issue* di viewport 3D).
-  - *Packaging* rilis Windows desktop portable offline (`havex-app.exe` + `havex-cli.exe` + konfigurasi minimal tanpa installer/internet).
+  - `hvxbin.rs`: format biner `.hvxbin` (`magic = b"HVXGEOM\0"`, `schema_version`, `geometry_kind`, `flags`, `origin_offset: [f64; 3]`, counts + payload `zstd` berisi vertex `f64` relatif terhadap `origin_offset`, `indices`, `part_offsets`, dan opsional `breaklines`) lengkap untuk semua `geometry_kind` (`TinMesh`, `PointCloud`, `StringSet`, `BoundaryPolygon`) sesuai `DEC-010`.
+  - `project_io.rs`: save/load folder proyek `.havex/` (`project.json` dengan `schema_version`, metadata CRS, daftar layer, *audit recipe* lengkap, konfigurasi SR & section; `diagnostics/last_import_report.json`; `layers/*.hvxbin`).
 
-### Batasan Eksplisit (DILARANG di M6)
-- DILARANG masuk ke fitur v0.2 (edit manual TIN, offset crest/toe, bench/ramp design).
-- DILARANG masuk ke fitur Fase 2 (stratmodel, drillhole, block model, geostatistik).
+#### Batasan Eksplisit (DILARANG di M6.1)
+- DILARANG masuk ke fitur v0.2 (edit manual TIN, format khusus Havvr, offset crest/toe, bench/ramp design) atau Fase 2 (stratmodel/block model).
 
-### Struktur Crate / Modul yang Disentuh
-- `crates/havex-io/src/{hvxbin.rs, project_io.rs, dxf_writer.rs, csv_writer.rs}`
-- `crates/havex-geom/src/{section.rs}` (batch generator)
+#### Struktur Crate / Modul yang Disentuh
+- `crates/havex-io/src/{hvxbin.rs, project_io.rs, lib.rs}`
+- `crates/havex-domain/src/{project.rs, layer.rs, recipe.rs}`
+
+#### Kriteria Lolos
+- **Automated Test (`cargo`):** `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --workspace` lolos 100%.
+- Test round-trip `.havex/` + `.hvxbin` untuk semua `geometry_kind` (bit-exact `f64` untuk vertex & indeks, penanganan error terstruktur untuk file korup, `magic` salah, dan `schema_version` tak dikenal).
+
+---
+
+### M6.2 — Batch Cross-Section & Ekspor DXF/CSV Lengkap
+
+#### Tujuan & Scope
+Menambahkan generator *batch cross-section* per interval, melengkapi seluruh ekspor DXF & CSV v0.1, serta menyediakan subcommand CLI `section` dan `export`.
+
+- `havex-geom`:
+  - `section.rs`: *batch auto-generate cross-section* berdasarkan *baseline* + interval jarak (mis. 25 m / 50 m) + lebar koridor/panjang sayatan tegak lurus *baseline*.
+- `havex-io`:
+  - `dxf_writer.rs`: ekspor DXF kontur (`LWPOLYLINE` dengan group code `38` / `3D POLYLINE`) dan *cross-section* (2D sheet *chainage-elevation* & 3D UTM), seluruh koordinat `f64` presisi minimal 6 angka di belakang koma (`DEC-005`).
+  - `csv_writer.rs`: ekspor CSV titik *cross-section* (tunggal & batch) melengkapi CSV volume/SR/overdig dari M3.
+- `havex-cli`:
+  - `cmd_section.rs` & `cmd_export.rs`: subcommand `section` (tunggal & batch) dan `export` (DXF kontur/section, CSV).
+
+#### Batasan Eksplisit (DILARANG di M6.2)
+- DILARANG masuk ke fitur v0.2 (format khusus Havvr, desain pit) atau Fase 2.
+
+#### Struktur Crate / Modul yang Disentuh
+- `crates/havex-geom/src/{section.rs}`
+- `crates/havex-io/src/{dxf_writer.rs, csv_writer.rs}`
+- `crates/havex-cli/src/{main.rs, cmd_section.rs, cmd_export.rs}`
+
+#### Kriteria Lolos
+- **Automated Test (`cargo`):** `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --workspace` lolos 100%.
+- Test *batch cross-section* (jumlah sayatan, orientasi tegak lurus *baseline*, dan *chainage* sesuai interval) serta test ekspor DXF kontur/section (2D/3D) dan CSV section.
+
+---
+
+### M6.3 — Panel Diagnostic Report Interaktif & Packaging Windows Portable
+
+#### Tujuan & Scope
+Menyelesaikan antarmuka operasional harian di `havex-app` (panel *Diagnostic Report* interaktif & *batch section* UI) serta mempaketkan rilis portable offline Windows v0.1.
+
+- `havex-app`:
+  - `panels/diagnostics.rs`: panel *Diagnostic Report* interaktif (filter *Hard Warning* / outlier / entitas tak didukung + *zoom-to-issue* di viewport 3D).
+  - `panels/batch_section.rs`: UI *batch cross-section* (input baseline, interval, lebar koridor, preview, ekspor DXF/CSV) dan menu *Save/Load* proyek `.havex/`.
+- *Packaging*:
+  - Build & bundling rilis Windows desktop portable offline (`havex-app.exe` + `havex-cli.exe` + konfigurasi minimal tanpa installer/internet).
+
+#### Batasan Eksplisit (DILARANG di M6.3)
+- DILARANG masuk ke fitur v0.2 (edit manual TIN, offset crest/toe, bench/ramp design) atau Fase 2 (stratmodel, drillhole, block model, geostatistik).
+
+#### Struktur Crate / Modul yang Disentuh
 - `crates/havex-app/src/{panels/diagnostics.rs, panels/batch_section.rs, app.rs}`
-- `crates/havex-cli/src/{cmd_section.rs, cmd_export.rs}`
 
-### Kriteria Lolos
-- **Automated Test (`cargo`):**
-  - `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --workspace` lolos 100%.
-  - Test round-trip `.havex/` + `.hvxbin` untuk semua `geometry_kind` (bit-exact `f64` untuk vertex & indeks, cek penanganan file korup / `magic` salah / `schema_version` tak dikenal).
-  - Test *batch cross-section* (jumlah sayatan, orientasi tegak lurus *baseline*, dan *chainage* sesuai interval).
-  - Test ekspor DXF kontur & section (2D/3D) serta CSV section.
-- **Validasi Manual:**
-  - Uji alur kerja lengkap end-to-end pada mesin Windows offline bersih (tanpa Rust toolchain): jalankan executable portable → import data `test_data/` → cek *Diagnostic Report* & *zoom-to-issue* → build TIN → hitung Multi-Seam SR & *Overdig/Underdig* → buat *batch cross-section* 50 m → simpan `.havex/` → tutup & buka ulang proyek → ekspor DXF & CSV → buka hasil DXF di MineScape/CAD untuk validasi akhir.
+#### Kriteria Lolos
+- **Automated Test (`cargo`):** `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --workspace` lolos 100%.
+- **Validasi Manual (End-to-End Offline):** Uji pada mesin Windows offline bersih (tanpa Rust toolchain): jalankan executable portable → import data `test_data/` → cek *Diagnostic Report* & *zoom-to-issue* → build TIN → hitung Multi-Seam SR & *Overdig/Underdig* → buat *batch cross-section* 50 m → simpan `.havex/` → tutup & buka ulang proyek → ekspor DXF & CSV → buka hasil DXF di MineScape/CAD untuk validasi akhir.

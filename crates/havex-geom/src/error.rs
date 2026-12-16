@@ -5,8 +5,34 @@ use thiserror::Error;
 pub enum GeomError {
     #[error("non-finite coordinate encountered: ({0}, {1}, {2})")]
     NonFiniteCoordinate(f64, f64, f64),
+
     #[error("empty geometry input")]
     EmptyInput,
+
     #[error("invalid tolerance value: {0}")]
     InvalidTolerance(f64),
+
+    #[error("insufficient points for triangulation: got {count}, need at least 3")]
+    InsufficientPoints { count: usize },
+
+    #[error("all input points are collinear in XY projection")]
+    CollinearPoints,
+
+    #[error("invalid breakline vertex index [{u}, {v}] for {vertex_count} vertices")]
+    InvalidBreaklineIndex { u: u32, v: u32, vertex_count: usize },
+
+    #[error("failed to recover constraint breakline [{u}, {v}]: {reason}")]
+    ConstraintRecoveryFailed { u: u32, v: u32, reason: String },
+
+    #[error("invalid boundary polygon: {0}")]
+    InvalidBoundaryPolygon(String),
+
+    #[error("degenerate mesh: {0}")]
+    DegenerateMesh(String),
+
+    #[error("invalid parameter: {0}")]
+    InvalidParameter(String),
+
+    #[error("invalid grid cell size: {0} (must be finite and > 0)")]
+    InvalidGridCellSize(f64),
 }

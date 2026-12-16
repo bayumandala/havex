@@ -1,4 +1,5 @@
-use crate::recipe::SanitizeRecipe;
+use crate::recipe::{SanitizeRecipe, TinBuildRecipe};
+use havex_geom::Aabb3;
 use serde::{Deserialize, Serialize};
 
 /// Geometry kind of a project layer.
@@ -20,4 +21,24 @@ pub struct LayerMeta {
     pub kind: LayerKind,
     pub visible: bool,
     pub recipe: Option<SanitizeRecipe>,
+}
+
+/// Domain metadata for a triangulated 2.5D TIN surface layer.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SurfaceLayer {
+    pub layer_meta: LayerMeta,
+    pub vertex_count: usize,
+    pub triangle_count: usize,
+    pub area_2d: f64,
+    pub aabb: Aabb3,
+    pub tin_recipe: Option<TinBuildRecipe>,
+}
+
+/// Domain metadata for a closed 2D clipping/evaluation boundary polygon layer.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BoundaryLayer {
+    pub layer_meta: LayerMeta,
+    pub feature_count: usize,
+    pub hole_count: usize,
+    pub area_2d: f64,
 }

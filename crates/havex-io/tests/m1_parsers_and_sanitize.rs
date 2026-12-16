@@ -3,8 +3,8 @@
 use havex_domain::{SanitizeConfig, ZAggregationRule};
 use havex_geom::{Polyline3D, RawTriangleMesh, Vec3};
 use havex_io::{
-    read_ascii_reader, read_dxf_reader, sanitize_raw_data, AsciiFormatConfig, DiagnosticReport,
-    DxfReadOptions, IoError, RawImportData, Severity,
+    read_ascii_reader, read_dxf_reader, sanitize_raw_data, AsciiFormatConfig, Delimiter,
+    DiagnosticReport, DxfReadOptions, IoError, RawImportData, Severity,
 };
 use std::io::Cursor;
 
@@ -246,4 +246,292 @@ fn sanitize_3dface_removes_degenerate_and_flags_non_manifold() {
     assert_eq!(report.degenerate_triangles_removed, 1);
     assert_eq!(report.non_manifold_edges, 1);
     assert_eq!(res.mesh.triangle_count(), 3);
+}
+
+#[test]
+fn sanitize_t_junction_and_collinear_overlap_at_utm() {
+    let ox = 500_000.0;
+    let oy = 9_800_000.0;
+
+    // --- T-junction with Z mismatch ---
+    let mut raw_t = RawImportData::default();
+    raw_t.strings.polylines.push(Polyline3D {
+        vertices: vec![Vec3::new(ox, oy, 100.0), Vec3::new(ox + 10.0, oy, 100.0)],
+        closed: false,
+        layer: "CREST".to_string(),
+        string_id: None,
+    });
+    // Endpoint (ox + 5.0, oy + 0.0004) falls within snap_tolerance (0.001 m) of the horizontal segment
+    raw_t.strings.polylines.push(Polyline3D {
+        vertices: vec![
+            Vec3::new(ox + 5.0, oy + 0.0004, 103.0),
+            Vec3::new(ox + 5.0, oy + 10.0, 103.0),
+        ],
+        closed: false,
+        layer: "TOE".to_string(),
+        string_id: None,
+    });
+
+    let cfg = SanitizeConfig {
+        snap_tolerance: 0.001,
+        breakline_z_warning_threshold: 0.10,
+        ..SanitizeConfig::default()
+    };
+    let mut rep_t = DiagnosticReport::new("TEST");
+    let res_t = sanitize_raw_data(&raw_t, &cfg, &mut rep_t).unwrap();
+
+    assert_eq!(res_t.breaklines.len(), 3);
+    assert_eq!(res_t.breakline_layers.len(), res_t.breaklines.len());
+    assert_eq!(rep_t.breakline_hard_warnings, 1);
+    assert!(rep_t
+        .issues
+        .iter()
+        .any(|i| i.severity == Severity::HardWarning && i.code == "BREAKLINE_Z_MISMATCH"));
+
+    // --- Collinear overlapping segments ---
+    let mut raw_col = RawImportData::default();
+    raw_col.strings.polylines.push(Polyline3D {
+        vertices: vec![Vec3::new(ox, oy, 50.0), Vec3::new(ox + 10.0, oy, 50.0)],
+        closed: false,
+        layer: "ROAD".to_string(),
+        string_id: None,
+    });
+    raw_col.strings.polylines.push(Polyline3D {
+        vertices: vec![
+            Vec3::new(ox + 4.0, oy + 0.0003, 50.0),
+            Vec3::new(ox + 14.0, oy + 0.0003, 50.0),
+        ],
+        closed: false,
+        layer: "ROAD".to_string(),
+        string_id: None,
+    });
+
+    let mut rep_col = DiagnosticReport::new("TEST");
+    let res_col = sanitize_raw_data(&raw_col, &cfg, &mut rep_col).unwrap();
+
+    // Split into 3 non-overlapping collinear segments: (0..4), (4..10), (10..14)
+    assert_eq!(res_col.breaklines.len(), 3);
+    assert_eq!(res_col.breakline_layers.len(), 3);
+    assert!(rep_col.duplicate_segments_removed >= 1);
+    assert!(res_col.breaklines.iter().all(|&[u, v]| u != v));
+}
+
+#[test]
+fn sanitize_triple_intersection_deduplicates_split_vertex_deterministically() {
+    let ox = 500_000.0;
+    let oy = 9_800_000.0;
+    let mut raw = RawImportData::default();
+
+    // 3 breaklines intersecting at exact center (ox + 5, oy + 5)
+    raw.strings.polylines.push(Polyline3D {
+        vertices: vec![
+            Vec3::new(ox, oy + 5.0, 100.0),
+            Vec3::new(ox + 10.0, oy + 5.0, 100.0),
+        ],
+        closed: false,
+        layer: "L1".to_string(),
+        string_id: None,
+    });
+    raw.strings.polylines.push(Polyline3D {
+        vertices: vec![
+            Vec3::new(ox + 5.0, oy, 100.0),
+            Vec3::new(ox + 5.0, oy + 10.0, 100.0),
+        ],
+        closed: false,
+        layer: "L2".to_string(),
+        string_id: None,
+    });
+    raw.strings.polylines.push(Polyline3D {
+        vertices: vec![
+            Vec3::new(ox, oy, 100.0),
+            Vec3::new(ox + 10.0, oy + 10.0, 100.0),
+        ],
+        closed: false,
+        layer: "L3".to_string(),
+        string_id: None,
+    });
+
+    let cfg = SanitizeConfig::default();
+    let mut rep1 = DiagnosticReport::new("TEST");
+    let res1 = sanitize_raw_data(&raw, &cfg, &mut rep1).unwrap();
+    let mut rep2 = DiagnosticReport::new("TEST");
+    let res2 = sanitize_raw_data(&raw, &cfg, &mut rep2).unwrap();
+
+    // 6 original endpoints + exactly 1 shared center intersection vertex = 7 vertices
+    assert_eq!(res1.vertices.len(), 7);
+    // 3 lines split at 1 shared vertex = 6 segments, zero zero-length segments
+    assert_eq!(res1.breaklines.len(), 6);
+    assert_eq!(res1.breakline_layers.len(), 6);
+    assert!(res1.breaklines.iter().all(|&[u, v]| u != v));
+
+    // Bit-exact determinism across runs
+    assert_eq!(res1.vertices, res2.vertices);
+    assert_eq!(res1.breaklines, res2.breaklines);
+    assert_eq!(res1.breakline_layers, res2.breakline_layers);
+    assert_eq!(rep1, rep2);
+}
+
+#[test]
+fn sanitize_preserves_breakline_layer_when_vertex_snaps_to_point_layer() {
+    let ox = 500_000.0;
+    let oy = 9_800_000.0;
+    let mut raw = RawImportData::default();
+
+    // Standalone survey POINT at the exact start of the breakline on a DIFFERENT layer
+    raw.points
+        .push(Vec3::new(ox, oy + 5.0, 100.0), "SURVEY_PTS");
+
+    raw.strings.polylines.push(Polyline3D {
+        vertices: vec![
+            Vec3::new(ox, oy + 5.0, 100.0),
+            Vec3::new(ox + 10.0, oy + 5.0, 100.0),
+        ],
+        closed: false,
+        layer: "CREST_LINE".to_string(),
+        string_id: None,
+    });
+    raw.strings.polylines.push(Polyline3D {
+        vertices: vec![
+            Vec3::new(ox + 5.0, oy, 105.0),
+            Vec3::new(ox + 5.0, oy + 10.0, 105.0),
+        ],
+        closed: false,
+        layer: "TOE_LINE".to_string(),
+        string_id: None,
+    });
+
+    let mut report = DiagnosticReport::new("TEST");
+    let res = sanitize_raw_data(&raw, &SanitizeConfig::default(), &mut report).unwrap();
+
+    assert_eq!(res.breaklines.len(), res.breakline_layers.len());
+    assert!(res.breakline_layers.iter().any(|l| l == "CREST_LINE"));
+    assert!(res.breakline_layers.iter().any(|l| l == "TOE_LINE"));
+    assert!(!res.breakline_layers.iter().any(|l| l == "SURVEY_PTS"));
+
+    let hw = report
+        .issues
+        .iter()
+        .find(|i| i.code == "BREAKLINE_Z_MISMATCH")
+        .expect("expected BREAKLINE_Z_MISMATCH issue");
+    assert_eq!(hw.layer.as_deref(), Some("CREST_LINE"));
+    assert_eq!(report.quarantined_points[0].layer.as_str(), "CREST_LINE");
+}
+
+#[test]
+fn dxf_binary_non_utf8_and_legacy_2d_polyline_and_closed_bulge() {
+    // Raw binary with invalid UTF-8 bytes (0xFF, 0xFE) and NUL before any newline
+    let raw_bin: &[u8] = b"\xFF\xFE\x00\x01\x80non-utf8-binary-dxf";
+    let err = read_dxf_reader(Cursor::new(raw_bin), &DxfReadOptions::default()).unwrap_err();
+    assert!(matches!(err, IoError::BinaryDxfUnsupported));
+
+    // Legacy 2D POLYLINE with non-default extrusion, BULGE, and spline control point (flags_70 = 16)
+    let legacy_dxf = "0\nSECTION\n2\nENTITIES\n\
+        0\nPOLYLINE\n8\nOLD_ARC\n70\n0\n30\n55.0\n210\n0.0\n220\n0.0\n230\n-1.0\n\
+        0\nVERTEX\n10\n500000.0\n20\n9800000.0\n42\n1.0\n\
+        0\nVERTEX\n70\n16\n10\n999999.0\n20\n9999999.0\n\
+        0\nVERTEX\n10\n500020.0\n20\n9800000.0\n\
+        0\nSEQEND\n\
+        0\nLWPOLYLINE\n8\nCLOSED_BULGE\n70\n1\n38\n70.0\n\
+        10\n500000.0\n20\n9800000.0\n\
+        10\n500020.0\n20\n9800000.0\n42\n1.0\n\
+        0\nENDSEC\n0\nEOF\n";
+
+    let (data, report) =
+        read_dxf_reader(Cursor::new(legacy_dxf), &DxfReadOptions::default()).unwrap();
+    assert_eq!(report.non_default_extrusion_count, 1);
+    assert_eq!(data.strings.polylines.len(), 2);
+
+    // Spline control point (999999, 9999999) must be skipped and bulge arc tessellated
+    let old_arc = &data.strings.polylines[0];
+    assert!(old_arc.vertices.len() > 10);
+    assert!(old_arc.vertices.iter().all(|v| v.x < 600_000.0));
+    assert!(old_arc.vertices.iter().all(|v| (v.z - 55.0).abs() < 1e-12));
+
+    // Closed LWPOLYLINE with BULGE on the closing segment (last -> first) must tessellate the return arc
+    let closed_bulge = &data.strings.polylines[1];
+    assert!(closed_bulge.closed);
+    assert!(closed_bulge.vertices.len() > 10);
+    assert!(closed_bulge
+        .vertices
+        .iter()
+        .all(|v| (v.z - 70.0).abs() < 1e-12));
+}
+
+#[test]
+fn sanitize_z_aggregation_rules_and_ascii_delimiters() {
+    let ox = 500_000.0;
+    let oy = 9_800_000.0;
+    let mut raw = RawImportData::default();
+    raw.points.push(Vec3::new(ox, oy, 102.0), "P");
+    raw.points.push(Vec3::new(ox + 0.0002, oy, 98.0), "P");
+    raw.points.push(Vec3::new(ox - 0.0002, oy, 105.0), "P");
+
+    for (rule, expected_z) in [
+        (ZAggregationRule::Min, 98.0),
+        (ZAggregationRule::Max, 105.0),
+        (ZAggregationRule::Flag, 102.0),
+    ] {
+        let cfg = SanitizeConfig {
+            z_aggregation: rule,
+            ..SanitizeConfig::default()
+        };
+        let mut rep = DiagnosticReport::new("TEST");
+        let res = sanitize_raw_data(&raw, &cfg, &mut rep).unwrap();
+        assert_eq!(res.vertices.len(), 1);
+        assert!((res.vertices[0].z - expected_z).abs() < 1e-12);
+    }
+
+    // Semicolon-delimited ASCII
+    let semi = "X;Y;Z\n500001.0;9800001.0;10.5\n500002.0;9800002.0;11.5\n";
+    let mut cfg_semi = AsciiFormatConfig::csv_xyz();
+    cfg_semi.delimiter = Delimiter::Semicolon;
+    let (d_semi, _) = read_ascii_reader(Cursor::new(semi), &cfg_semi).unwrap();
+    assert_eq!(d_semi.points.len(), 2);
+
+    // Tab-delimited ASCII
+    let tab = "500001.0\t9800001.0\t10.5\n500002.0\t9800002.0\t11.5\n";
+    let mut cfg_tab = AsciiFormatConfig::csv_xyz();
+    cfg_tab.delimiter = Delimiter::Tab;
+    let (d_tab, _) = read_ascii_reader(Cursor::new(tab), &cfg_tab).unwrap();
+    assert_eq!(d_tab.points.len(), 2);
+}
+
+#[test]
+fn sanitize_invalid_config_and_extreme_xy_quarantine() {
+    let raw = RawImportData::default();
+    let mut rep = DiagnosticReport::new("TEST");
+
+    let bad_configs = [
+        SanitizeConfig {
+            min_z: 100.0,
+            max_z: 50.0,
+            ..SanitizeConfig::default()
+        },
+        SanitizeConfig {
+            z_conflict_threshold: -0.1,
+            ..SanitizeConfig::default()
+        },
+        SanitizeConfig {
+            breakline_z_warning_threshold: f64::NAN,
+            ..SanitizeConfig::default()
+        },
+    ];
+    for bad in bad_configs {
+        let err = sanitize_raw_data(&raw, &bad, &mut rep).unwrap_err();
+        assert!(matches!(err, IoError::InvalidConfig(_)));
+    }
+
+    // Extreme XY coordinate quarantined as xy_out_of_range (prevents i64 grid cast overflow)
+    let mut raw_xy = RawImportData::default();
+    raw_xy
+        .points
+        .push(Vec3::new(1e20, 9_800_000.0, 100.0), "BAD");
+    raw_xy
+        .points
+        .push(Vec3::new(500_000.0, 9_800_000.0, 100.0), "OK");
+    let mut rep_xy = DiagnosticReport::new("TEST");
+    let res_xy = sanitize_raw_data(&raw_xy, &SanitizeConfig::default(), &mut rep_xy).unwrap();
+    assert_eq!(res_xy.vertices.len(), 1);
+    assert_eq!(rep_xy.quarantined_points.len(), 1);
+    assert_eq!(rep_xy.quarantined_points[0].reason, "xy_out_of_range");
 }

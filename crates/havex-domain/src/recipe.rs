@@ -1,3 +1,4 @@
+pub use havex_geom::EdgeLengthMode;
 use serde::{Deserialize, Serialize};
 
 /// Z aggregation policy when duplicate XY points fall within the snap tolerance.
@@ -57,4 +58,79 @@ pub struct SanitizeRecipe {
     pub source_path: String,
     pub imported_at_unix: u64,
     pub config: SanitizeConfig,
+}
+
+/// Selection contract for applying boundary polygons across layers/features
+/// (used by TIN clipping, M3 block volume evaluation, and M4/M5 click-to-pick UI).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum BoundarySelection {
+    #[default]
+    None,
+    AllInLayer {
+        layer_id: String,
+    },
+    SelectedFeatures {
+        layer_id: String,
+        feature_ids: Vec<u32>,
+    },
+}
+
+/// Deterministic parameters for building and manipulating a 2.5D TIN surface.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TinBuildConfig {
+    /// Optional maximum edge length filter (meters).
+    pub max_edge_length: Option<f64>,
+    /// Distance metric used when `max_edge_length` is set (`plan2_d` or `slope3_d`).
+    pub edge_length_mode: EdgeLengthMode,
+    /// Optional reference ID/path of the boundary polygon used to clip the TIN.
+    pub clip_boundary_id: Option<String>,
+    /// Active boundary selection mode (`none`, `all_in_layer`, or `selected_features`).
+    #[serde(default)]
+    pub boundary_selection: BoundarySelection,
+    /// Minimum valid 2D triangle area (m^2), default `1e-10`.
+    pub min_triangle_area: f64,
+    /// Optional list of source layer names included in the TIN build (empty = all layers).
+    pub layer_filter: Vec<String>,
+}
+
+impl Default for TinBuildConfig {
+    fn default() -> Self {
+        Self {
+            max_edge_length: None,
+            edge_length_mode: EdgeLengthMode::Plan2D,
+            clip_boundary_id: None,
+            boundary_selection: BoundarySelection::None,
+            min_triangle_area: 1e-10,
+            layer_filter: Vec::new(),
+        }
+    }
+}
+
+/// Audit recipe tracking how a `SurfaceLayer` TIN was generated and manipulated.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TinBuildRecipe {
+    pub source_path: String,
+    pub built_at_unix: u64,
+    pub sanitize: Option<SanitizeConfig>,
+    pub config: TinBuildConfig,
+}
+
+/// Deterministic parameters for an Exact TIN-to-TIN Cut/Fill volume calculation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VolumeConfig {
+    pub top_source: String,
+    pub bottom_source: String,
+    pub boundary_source: Option<String>,
+    #[serde(default)]
+    pub boundary_selection: BoundarySelection,
+    pub per_boundary: bool,
+    pub grid_check_cell_size: Option<f64>,
+}
+
+/// Audit recipe tracking how a Cut/Fill `VolumeReport` was produced.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VolumeRecipe {
+    pub computed_at_unix: u64,
+    pub config: VolumeConfig,
 }

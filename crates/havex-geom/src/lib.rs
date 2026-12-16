@@ -1,11 +1,38 @@
-//! Core `f64` spatial geometry primitives and utilities for Havex.
+//! Core `f64` spatial geometry primitives, robust predicates, 2.5D CDT, BVH, TIN clipping, and exact volume.
 
 pub mod aabb;
+pub mod bvh;
+pub mod cdt;
+pub mod clip;
+pub mod convex_clip;
 pub mod error;
+pub mod grid_check;
 pub mod math;
+pub mod predicates;
 pub mod primitives;
+pub mod tin;
+pub mod volume;
 
 pub use aabb::{Aabb2, Aabb3};
+pub use bvh::{segment_intersects_aabb_2d_local, BvhNode, FlatBvh};
+pub use cdt::{
+    build_cdt, filter_max_edge_length, filter_max_edge_length_with_options, EdgeLengthMode,
+};
+pub use clip::{clip_tin_to_boundaries, clip_tin_to_boundary};
+pub use convex_clip::{
+    clean_convex_poly_local, clip_convex_by_convex_local, integrate_linear_prism_volume,
+    polygon_area_2d_local, split_convex_by_linear_threshold, PlaneZ, StackPoly2D, SLIVER_AREA_EPS,
+    STACK_POLY_CAP,
+};
 pub use error::GeomError;
+pub use grid_check::{evaluate_grid_diff, GridDiffResult};
 pub use math::{triangle_area_2d_local, triangle_area_3d_local, LocalFrame, Vec2, Vec3};
-pub use primitives::{BoundaryPolygon, PointCloud, Polyline3D, RawTriangleMesh, StringSet};
+pub use predicates::{
+    barycentric_z, incircle_local, is_ccw_2d, orient2d_local, point_in_triangle_2d,
+    segment_intersects_strict_2d,
+};
+pub use primitives::{
+    BoundaryFeature, BoundaryPolygon, PointCloud, Polyline3D, RawTriangleMesh, StringSet,
+};
+pub use tin::{canonical_edge, TinMesh};
+pub use volume::{compute_tin_volume, TinVolumeResult, COPLANAR_DZ_EPS};

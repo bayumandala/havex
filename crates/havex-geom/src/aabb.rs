@@ -63,6 +63,11 @@ impl Aabb2 {
     }
 
     #[inline]
+    pub fn contains_point(self, p: Vec2) -> bool {
+        p.x >= self.min.x && p.x <= self.max.x && p.y >= self.min.y && p.y <= self.max.y
+    }
+
+    #[inline]
     pub fn center(self) -> Vec2 {
         Vec2::new(
             0.5 * (self.min.x + self.max.x),
@@ -102,6 +107,12 @@ impl Aabb3 {
         self.max.x = self.max.x.max(p.x);
         self.max.y = self.max.y.max(p.y);
         self.max.z = self.max.z.max(p.z);
+    }
+
+    #[inline]
+    pub fn expand_aabb(&mut self, other: Self) {
+        self.expand_point(other.min);
+        self.expand_point(other.max);
     }
 
     #[inline]

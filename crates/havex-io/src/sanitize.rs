@@ -3,7 +3,11 @@ use crate::dxf_reader::RawImportData;
 use crate::error::IoError;
 use havex_domain::{SanitizeConfig, ZAggregationRule};
 use havex_geom::{triangle_area_2d_local, Aabb2, RawTriangleMesh, Vec2, Vec3};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, HashMap};
+
+/// Maximum allowed absolute XY coordinate (meters) to keep spatial grid indexing safe from overflow.
+const MAX_SAFE_XY: f64 = 1e11;
 
 /// Sanitized geometry output ready for Milestone 2 CDT triangulation.
 #[derive(Debug, Clone, Default)]
@@ -12,6 +16,8 @@ pub struct SanitizedData {
     pub vertex_layers: Vec<String>,
     /// Deduplicated, non-crossing, remapped undirected breakline segments.
     pub breaklines: Vec<[u32; 2]>,
+    /// Original polyline layer per breakline segment, synchronized 1:1 with `breaklines`.
+    pub breakline_layers: Vec<String>,
     /// Validated `3DFACE` mesh with degenerate triangles removed.
     pub mesh: RawTriangleMesh,
 }
@@ -22,22 +28,11 @@ pub fn sanitize_raw_data(
     config: &SanitizeConfig,
     report: &mut DiagnosticReport,
 ) -> Result<SanitizedData, IoError> {
-    if !config.snap_tolerance.is_finite() || config.snap_tolerance <= 0.0 {
-        return Err(IoError::InvalidConfig(format!(
-            "snap_tolerance must be positive and finite, got {}",
-            config.snap_tolerance
-        )));
-    }
-    if !config.min_triangle_area.is_finite() || config.min_triangle_area < 0.0 {
-        return Err(IoError::InvalidConfig(format!(
-            "min_triangle_area must be non-negative and finite, got {}",
-            config.min_triangle_area
-        )));
-    }
+    validate_config(config)?;
 
-    // Step 1: Filter NaN/Inf & Z outliers, collecting valid points and raw breakline segments.
+    // Step 1: Filter NaN/Inf, extreme XY, & Z outliers, collecting valid points and raw breaklines.
     let mut valid_points: Vec<(Vec3, String)> = Vec::new();
-    let mut raw_segments: Vec<(usize, usize)> = Vec::new();
+    let mut raw_segments: Vec<(usize, usize, String)> = Vec::new();
 
     for (idx, &pt) in raw.points.points.iter().enumerate() {
         let layer = raw
@@ -98,7 +93,7 @@ pub fn sanitize_raw_data(
             let a = mapped_indices[i];
             let b = mapped_indices[(i + 1) % mapped_indices.len()];
             if let (Some(u), Some(v)) = (a, b) {
-                raw_segments.push((u, v));
+                raw_segments.push((u, v, poly.layer.clone()));
             }
         }
     }
@@ -106,9 +101,9 @@ pub fn sanitize_raw_data(
     // Step 2: Spatial snap & XY deduplication with deterministic spatial hash grid.
     let (mut vertices, mut vertex_layers, remap) = spatial_snap_xy(&valid_points, config, report);
 
-    // Remap breaklines, drop zero-length and duplicate segments deterministically.
-    let mut unique_edges: BTreeSet<[u32; 2]> = BTreeSet::new();
-    for (u_raw, v_raw) in raw_segments {
+    // Remap breaklines, preserving original polyline layer, dropping zero-length and duplicate edges.
+    let mut unique_edges: BTreeMap<[u32; 2], String> = BTreeMap::new();
+    for (u_raw, v_raw, layer) in raw_segments {
         let u = remap[u_raw];
         let v = remap[v_raw];
         if u == v {
@@ -116,14 +111,19 @@ pub fn sanitize_raw_data(
             continue;
         }
         let edge = if u < v { [u, v] } else { [v, u] };
-        if !unique_edges.insert(edge) {
-            report.duplicate_segments_removed += 1;
+        match unique_edges.entry(edge) {
+            Entry::Vacant(slot) => {
+                slot.insert(layer);
+            }
+            Entry::Occupied(_) => {
+                report.duplicate_segments_removed += 1;
+            }
         }
     }
-    let remapped_edges: Vec<[u32; 2]> = unique_edges.into_iter().collect();
+    let remapped_edges: Vec<([u32; 2], String)> = unique_edges.into_iter().collect();
 
-    // Step 3: O(N log N) breakline crossing detection & auto-split via 2D flat BVH.
-    let breaklines = split_crossing_breaklines(
+    // Step 3: O(N log N) breakline crossing, T-junction, and collinear overlap auto-split via 2D BVH.
+    let (breaklines, breakline_layers) = split_crossing_breaklines(
         &mut vertices,
         &mut vertex_layers,
         &remapped_edges,
@@ -138,13 +138,53 @@ pub fn sanitize_raw_data(
         vertices,
         vertex_layers,
         breaklines,
+        breakline_layers,
         mesh,
     })
+}
+
+fn validate_config(config: &SanitizeConfig) -> Result<(), IoError> {
+    if !config.snap_tolerance.is_finite() || config.snap_tolerance <= 0.0 {
+        return Err(IoError::InvalidConfig(format!(
+            "snap_tolerance must be positive and finite, got {}",
+            config.snap_tolerance
+        )));
+    }
+    if !config.min_triangle_area.is_finite() || config.min_triangle_area < 0.0 {
+        return Err(IoError::InvalidConfig(format!(
+            "min_triangle_area must be non-negative and finite, got {}",
+            config.min_triangle_area
+        )));
+    }
+    if !config.z_conflict_threshold.is_finite() || config.z_conflict_threshold < 0.0 {
+        return Err(IoError::InvalidConfig(format!(
+            "z_conflict_threshold must be non-negative and finite, got {}",
+            config.z_conflict_threshold
+        )));
+    }
+    if !config.breakline_z_warning_threshold.is_finite()
+        || config.breakline_z_warning_threshold < 0.0
+    {
+        return Err(IoError::InvalidConfig(format!(
+            "breakline_z_warning_threshold must be non-negative and finite, got {}",
+            config.breakline_z_warning_threshold
+        )));
+    }
+    if !config.min_z.is_finite() || !config.max_z.is_finite() || config.min_z > config.max_z {
+        return Err(IoError::InvalidConfig(format!(
+            "min_z ({}) and max_z ({}) must be finite with min_z <= max_z",
+            config.min_z, config.max_z
+        )));
+    }
+    Ok(())
 }
 
 fn check_outlier(pt: Vec3, config: &SanitizeConfig) -> Option<&'static str> {
     if !pt.is_finite() {
         return Some("non_finite_coordinate");
+    }
+    if pt.x.abs() > MAX_SAFE_XY || pt.y.abs() > MAX_SAFE_XY {
+        return Some("xy_out_of_range");
     }
     if config.reject_zero_z && pt.z == 0.0 {
         return Some("zero_elevation_rejected");
@@ -264,6 +304,76 @@ fn spatial_snap_xy(
     (vertices, layers, remap)
 }
 
+/// Spatial hash index for deduplicating split vertices against existing and newly created vertices.
+struct VertexSpatialIndex {
+    origin: Vec2,
+    tol_sq: f64,
+    inv_cell: f64,
+    grid: HashMap<(i64, i64), Vec<u32>>,
+}
+
+impl VertexSpatialIndex {
+    fn from_vertices(vertices: &[Vec3], tol: f64) -> Self {
+        let origin = vertices.first().map(|v| v.xy()).unwrap_or(Vec2::ZERO);
+        let inv_cell = 1.0 / tol;
+        let mut grid: HashMap<(i64, i64), Vec<u32>> = HashMap::with_capacity(vertices.len());
+        for (idx, v) in vertices.iter().enumerate() {
+            let local = v.xy() - origin;
+            let cx = (local.x * inv_cell).floor() as i64;
+            let cy = (local.y * inv_cell).floor() as i64;
+            grid.entry((cx, cy)).or_default().push(idx as u32);
+        }
+        Self {
+            origin,
+            tol_sq: tol * tol,
+            inv_cell,
+            grid,
+        }
+    }
+
+    fn find_or_insert(
+        &mut self,
+        vertices: &mut Vec<Vec3>,
+        vertex_layers: &mut Vec<String>,
+        pt: Vec3,
+        layer: &str,
+    ) -> u32 {
+        let local = pt.xy() - self.origin;
+        let cx = (local.x * self.inv_cell).floor() as i64;
+        let cy = (local.y * self.inv_cell).floor() as i64;
+
+        let mut matched: Option<u32> = None;
+        let mut best_dist_sq = f64::INFINITY;
+
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                if let Some(bucket) = self.grid.get(&(cx + dx, cy + dy)) {
+                    for &vid in bucket {
+                        let d_sq = pt.xy().distance_sq(vertices[vid as usize].xy());
+                        if d_sq <= self.tol_sq
+                            && (d_sq < best_dist_sq
+                                || (d_sq == best_dist_sq && matched.is_none_or(|m| vid < m)))
+                        {
+                            best_dist_sq = d_sq;
+                            matched = Some(vid);
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(vid) = matched {
+            return vid;
+        }
+
+        let new_vid = vertices.len() as u32;
+        vertices.push(pt);
+        vertex_layers.push(layer.to_string());
+        self.grid.entry((cx, cy)).or_default().push(new_vid);
+        new_vid
+    }
+}
+
 /// Lightweight 2D flat BVH over breakline segments for O(N log N) crossing queries.
 struct SegBvhNode {
     aabb: Aabb2,
@@ -365,26 +475,32 @@ impl SegBvh2D {
 fn split_crossing_breaklines(
     vertices: &mut Vec<Vec3>,
     vertex_layers: &mut Vec<String>,
-    edges: &[[u32; 2]],
+    edges: &[([u32; 2], String)],
     config: &SanitizeConfig,
     report: &mut DiagnosticReport,
-) -> Vec<[u32; 2]> {
+) -> (Vec<[u32; 2]>, Vec<String>) {
     if edges.len() < 2 {
-        return edges.to_vec();
+        let out_edges = edges.iter().map(|(e, _)| *e).collect();
+        let out_layers = edges.iter().map(|(_, l)| l.clone()).collect();
+        return (out_edges, out_layers);
     }
 
+    let tol = config.snap_tolerance;
+    let pad = tol.max(1e-9);
     let aabbs: Vec<Aabb2> = edges
         .iter()
-        .map(|&[u, v]| {
-            Aabb2::from_two_points(vertices[u as usize].xy(), vertices[v as usize].xy()).pad(1e-9)
+        .map(|([u, v], _)| {
+            Aabb2::from_two_points(vertices[*u as usize].xy(), vertices[*v as usize].xy()).pad(pad)
         })
         .collect();
 
     let bvh = SegBvh2D::build(&aabbs);
+    let mut vertex_index = VertexSpatialIndex::from_vertices(vertices, tol);
     let mut candidates = Vec::new();
     let mut splits_per_edge: BTreeMap<usize, Vec<(f64, u32)>> = BTreeMap::new();
 
-    for (i, &[u1, v1]) in edges.iter().enumerate() {
+    for (i, ([u1, v1], layer1)) in edges.iter().enumerate() {
+        let (u1, v1) = (*u1, *v1);
         bvh.query(aabbs[i], &mut candidates);
         // Sort candidate indices for deterministic intersection vertex creation order.
         candidates.sort_unstable();
@@ -393,91 +509,205 @@ fn split_crossing_breaklines(
             if j <= i {
                 continue;
             }
-            let [u2, v2] = edges[j];
-            // Skip segments sharing an endpoint.
-            if u1 == u2 || u1 == v2 || v1 == u2 || v1 == v2 {
-                continue;
-            }
+            let ([u2, v2], layer2) = &edges[j];
+            let (u2, v2) = (*u2, *v2);
 
             let a1 = vertices[u1 as usize];
             let b1 = vertices[v1 as usize];
             let a2 = vertices[u2 as usize];
             let b2 = vertices[v2 as usize];
 
+            // 1. Check endpoint-on-interior projections (handles T-junctions & collinear overlaps).
+            let mut had_endpoint_hit = false;
+
+            if u2 != u1 && u2 != v1 {
+                if let Some((t1, z_on_1)) = project_point_onto_segment_interior(a2, a1, b1, tol) {
+                    had_endpoint_hit = true;
+                    record_z_mismatch_if_needed(a2, a2.z, z_on_1, layer1, config, report);
+                    splits_per_edge.entry(i).or_default().push((t1, u2));
+                    report.breakline_splits += 1;
+                }
+            }
+            if v2 != u1 && v2 != v1 {
+                if let Some((t1, z_on_1)) = project_point_onto_segment_interior(b2, a1, b1, tol) {
+                    had_endpoint_hit = true;
+                    record_z_mismatch_if_needed(b2, b2.z, z_on_1, layer1, config, report);
+                    splits_per_edge.entry(i).or_default().push((t1, v2));
+                    report.breakline_splits += 1;
+                }
+            }
+            if u1 != u2 && u1 != v2 {
+                if let Some((t2, z_on_2)) = project_point_onto_segment_interior(a1, a2, b2, tol) {
+                    had_endpoint_hit = true;
+                    record_z_mismatch_if_needed(a1, a1.z, z_on_2, layer2, config, report);
+                    splits_per_edge.entry(j).or_default().push((t2, u1));
+                    report.breakline_splits += 1;
+                }
+            }
+            if v1 != u2 && v1 != v2 {
+                if let Some((t2, z_on_2)) = project_point_onto_segment_interior(b1, a2, b2, tol) {
+                    had_endpoint_hit = true;
+                    record_z_mismatch_if_needed(b1, b1.z, z_on_2, layer2, config, report);
+                    splits_per_edge.entry(j).or_default().push((t2, v1));
+                    report.breakline_splits += 1;
+                }
+            }
+
+            if had_endpoint_hit {
+                continue;
+            }
+
+            // Skip proper interior intersection test if segments already share an endpoint.
+            if u1 == u2 || u1 == v2 || v1 == u2 || v1 == v2 {
+                continue;
+            }
+
+            // 2. Proper interior intersection in local `f64` coordinates.
             if let Some((t1, t2, ix_xy)) =
                 segment_proper_intersection_2d(a1.xy(), b1.xy(), a2.xy(), b2.xy())
             {
                 let z1 = a1.z + t1 * (b1.z - a1.z);
                 let z2 = a2.z + t2 * (b2.z - a2.z);
                 let z_avg = 0.5 * (z1 + z2);
-                let z_diff = (z1 - z2).abs();
                 let new_pt = Vec3::new(ix_xy.x, ix_xy.y, z_avg);
-                let layer = vertex_layers
-                    .get(u1 as usize)
-                    .cloned()
-                    .unwrap_or_else(|| "BREAKLINE".to_string());
 
-                if z_diff > config.breakline_z_warning_threshold {
-                    report.breakline_hard_warnings += 1;
-                    report.quarantined_points.push(QuarantinedPoint {
-                        point: Some(new_pt),
-                        layer: layer.clone(),
-                        reason: "breakline_crossing_z_mismatch".to_string(),
-                    });
-                    report.push_issue(
-                        Severity::HardWarning,
-                        "BREAKLINE_Z_MISMATCH",
-                        format!(
-                            "crossing breaklines differ in elevation by {:.4} m (z1={:.3}, z2={:.3}); averaged to {:.3}",
-                            z_diff, z1, z2, z_avg
-                        ),
-                        Some(new_pt),
-                        Some(layer.clone()),
-                    );
-                }
+                record_z_mismatch_if_needed(new_pt, z1, z2, layer1, config, report);
 
-                let new_vid = vertices.len() as u32;
-                vertices.push(new_pt);
-                vertex_layers.push(layer);
+                let mid_vid = vertex_index.find_or_insert(vertices, vertex_layers, new_pt, layer1);
                 report.breakline_splits += 1;
 
-                splits_per_edge.entry(i).or_default().push((t1, new_vid));
-                splits_per_edge.entry(j).or_default().push((t2, new_vid));
+                if mid_vid != u1 && mid_vid != v1 {
+                    splits_per_edge.entry(i).or_default().push((t1, mid_vid));
+                }
+                if mid_vid != u2 && mid_vid != v2 {
+                    splits_per_edge.entry(j).or_default().push((t2, mid_vid));
+                }
             }
         }
     }
 
     if splits_per_edge.is_empty() {
-        return edges.to_vec();
+        let out_edges = edges.iter().map(|(e, _)| *e).collect();
+        let out_layers = edges.iter().map(|(_, l)| l.clone()).collect();
+        return (out_edges, out_layers);
     }
 
-    let mut final_edges: BTreeSet<[u32; 2]> = BTreeSet::new();
-    for (idx, &[u, v]) in edges.iter().enumerate() {
+    let mut final_map: BTreeMap<[u32; 2], String> = BTreeMap::new();
+    for (idx, ([u, v], layer)) in edges.iter().enumerate() {
+        let (u, v) = (*u, *v);
         if let Some(splits) = splits_per_edge.get_mut(&idx) {
             splits.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
             let mut prev = u;
             for &(_, mid_v) in splits.iter() {
-                if prev != mid_v {
-                    let e = if prev < mid_v {
-                        [prev, mid_v]
-                    } else {
-                        [mid_v, prev]
-                    };
-                    final_edges.insert(e);
+                if prev == mid_v {
+                    continue;
+                }
+                let e = if prev < mid_v {
+                    [prev, mid_v]
+                } else {
+                    [mid_v, prev]
+                };
+                match final_map.entry(e) {
+                    Entry::Vacant(slot) => {
+                        slot.insert(layer.clone());
+                    }
+                    Entry::Occupied(_) => {
+                        report.duplicate_segments_removed += 1;
+                    }
                 }
                 prev = mid_v;
             }
             if prev != v {
                 let e = if prev < v { [prev, v] } else { [v, prev] };
-                final_edges.insert(e);
+                match final_map.entry(e) {
+                    Entry::Vacant(slot) => {
+                        slot.insert(layer.clone());
+                    }
+                    Entry::Occupied(_) => {
+                        report.duplicate_segments_removed += 1;
+                    }
+                }
             }
-        } else {
+        } else if u != v {
             let e = if u < v { [u, v] } else { [v, u] };
-            final_edges.insert(e);
+            match final_map.entry(e) {
+                Entry::Vacant(slot) => {
+                    slot.insert(layer.clone());
+                }
+                Entry::Occupied(_) => {
+                    report.duplicate_segments_removed += 1;
+                }
+            }
         }
     }
 
-    final_edges.into_iter().collect()
+    let mut out_edges = Vec::with_capacity(final_map.len());
+    let mut out_layers = Vec::with_capacity(final_map.len());
+    for (e, l) in final_map {
+        out_edges.push(e);
+        out_layers.push(l);
+    }
+    (out_edges, out_layers)
+}
+
+fn record_z_mismatch_if_needed(
+    pt: Vec3,
+    z1: f64,
+    z2: f64,
+    layer: &str,
+    config: &SanitizeConfig,
+    report: &mut DiagnosticReport,
+) {
+    let z_diff = (z1 - z2).abs();
+    if z_diff > config.breakline_z_warning_threshold {
+        report.breakline_hard_warnings += 1;
+        report.quarantined_points.push(QuarantinedPoint {
+            point: Some(pt),
+            layer: layer.to_string(),
+            reason: "breakline_crossing_z_mismatch".to_string(),
+        });
+        report.push_issue(
+            Severity::HardWarning,
+            "BREAKLINE_Z_MISMATCH",
+            format!(
+                "crossing breaklines differ in elevation by {:.4} m (z1={:.3}, z2={:.3}); averaged/resolved at {:.3}",
+                z_diff, z1, z2, pt.z
+            ),
+            Some(pt),
+            Some(layer.to_string()),
+        );
+    }
+}
+
+/// Project point `p` onto the interior of segment `(a, b)` in local `f64` XY coordinates.
+/// Returns `Some((t, z_interpolated))` if `p` is within `tol` of the segment interior and
+/// strictly away from endpoints `a` and `b`.
+fn project_point_onto_segment_interior(p: Vec3, a: Vec3, b: Vec3, tol: f64) -> Option<(f64, f64)> {
+    let tol_sq = tol * tol;
+    if p.xy().distance_sq(a.xy()) <= tol_sq || p.xy().distance_sq(b.xy()) <= tol_sq {
+        return None;
+    }
+
+    let d = b.xy() - a.xy();
+    let len_sq = d.length_sq();
+    if len_sq <= 1e-24 {
+        return None;
+    }
+
+    let ap = p.xy() - a.xy();
+    let t = ap.dot(d) / len_sq;
+    const EPS: f64 = 1e-9;
+    if t <= EPS || t >= 1.0 - EPS {
+        return None;
+    }
+
+    let proj_xy = Vec2::new(a.x + t * d.x, a.y + t * d.y);
+    if p.xy().distance_sq(proj_xy) <= tol_sq {
+        let z_interp = a.z + t * (b.z - a.z);
+        Some((t, z_interp))
+    } else {
+        None
+    }
 }
 
 /// Compute proper 2D segment-segment intersection in local `f64` coordinates relative to `a1`.

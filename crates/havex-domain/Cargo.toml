@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+havex-geom.workspace = true
 serde.workspace = true
 
 [lints]

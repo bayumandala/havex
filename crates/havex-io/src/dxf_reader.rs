@@ -51,6 +51,15 @@ pub fn read_dxf_reader<R: BufRead>(
         )));
     }
 
+    // Detect Binary DXF from raw initial bytes BEFORE any UTF-8 `read_line`.
+    {
+        let initial = reader.fill_buf()?;
+        let check_len = initial.len().min(64);
+        if initial.starts_with(b"AutoCAD Binary DXF") || initial[..check_len].contains(&0) {
+            return Err(IoError::BinaryDxfUnsupported);
+        }
+    }
+
     let mut data = RawImportData::default();
     let mut report = DiagnosticReport::new("DXF ASCII");
     let mut unsupported: BTreeMap<(String, String), usize> = BTreeMap::new();
@@ -77,9 +86,6 @@ pub fn read_dxf_reader<R: BufRead>(
         line_num += 1;
 
         if line_num == 1 {
-            if code_buf.starts_with("AutoCAD Binary DXF") || code_buf.as_bytes().contains(&0) {
-                return Err(IoError::BinaryDxfUnsupported);
-            }
             // Strip UTF-8 BOM if present on the first line.
             if let Some(stripped) = code_buf.strip_prefix('\u{FEFF}') {
                 let owned = stripped.to_owned();
@@ -417,6 +423,22 @@ fn flush_entity(
             }
             let closed = (builder.flags_70 & 1) != 0;
             let is_3d = (builder.flags_70 & 8) != 0;
+            if !is_3d && builder.has_non_default_extrusion() {
+                report.non_default_extrusion_count += 1;
+                report.push_issue(
+                    Severity::Warning,
+                    "DXF_NON_DEFAULT_EXTRUSION",
+                    format!(
+                        "2D POLYLINE on layer '{}' has non-default extrusion vector ({:.4}, {:.4}, {:.4}); coordinates read in ECS",
+                        builder.layer,
+                        builder.extrusion[0],
+                        builder.extrusion[1],
+                        builder.extrusion[2]
+                    ),
+                    None,
+                    Some(builder.layer.clone()),
+                );
+            }
             *active_polyline = Some(LegacyPolylineState {
                 layer: builder.layer,
                 closed,
@@ -426,6 +448,10 @@ fn flush_entity(
             });
         }
         "VERTEX" => {
+            // Skip spline frame control points (flag bit 16).
+            if (builder.flags_70 & 16) != 0 {
+                return;
+            }
             if let Some(poly) = active_polyline.as_mut() {
                 let z = if builder.has_z30 {
                     builder.p0[2]

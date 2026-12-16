@@ -17,4 +17,7 @@ pub enum IoError {
 
     #[error("Invalid configuration: {0}")]
     InvalidConfig(String),
+
+    #[error("Invalid boundary polygon: {0}")]
+    InvalidBoundary(String),
 }
