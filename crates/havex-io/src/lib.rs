@@ -1,6 +1,7 @@
 //! Input/output parsers (DXF ASCII, CSV/`.dat`), deterministic sanitization, and diagnostics.
 
 pub mod ascii_reader;
+pub mod benchmark_io;
 pub mod csv_writer;
 pub mod diagnostics;
 pub mod dxf_reader;
@@ -10,6 +11,11 @@ pub mod sanitize;
 
 pub use ascii_reader::{
     read_ascii_file, read_ascii_reader, AsciiColumnMap, AsciiFormatConfig, Delimiter,
+};
+pub use benchmark_io::{
+    load_benchmark_manifest, resolve_manifest_path, write_benchmark_report_csv,
+    write_benchmark_report_csv_writer, write_benchmark_report_markdown,
+    write_benchmark_report_markdown_writer,
 };
 pub use csv_writer::{
     write_multi_seam_sr_csv, write_multi_seam_sr_csv_writer, write_overdig_report_csv,

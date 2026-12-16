@@ -1,0 +1,142 @@
+{
+  "suite_name": "Havex Phase 1 Golden Benchmark (Minescape Reference Template)",
+  "reference_software": "Minescape",
+  "default_rel_tol_pct": 0.01,
+  "default_abs_tol": 0.001,
+  "cases": [
+    {
+      "id": "layer3a_volume_3dface_pit",
+      "description": "Layer 3A: Pre-built 3DFACE mesh Cut/Fill volume against Minescape (< 0.01% relative deviation). Copy this template locally and fill exact Minescape reference numbers.",
+      "kind": "volume",
+      "optional_if_missing": true,
+      "rel_tol_pct": 0.01,
+      "abs_tol": 0.001,
+      "inputs": {
+        "top": {
+          "path": "../test_data/golden_3a_topo_3dface.dxf",
+          "layers": [],
+          "from_3dface": true
+        },
+        "bottom": {
+          "path": "../test_data/golden_3a_pitbase_3dface.dxf",
+          "layers": [],
+          "from_3dface": true
+        },
+        "boundary": {
+          "path": "../test_data/golden_pit_boundary.dxf",
+          "close_tolerance": 0.001,
+          "detect_holes": false
+        }
+      },
+      "expected": {
+        "cut_volume_bcm": 1000000.0,
+        "fill_volume_bcm": 0.0,
+        "net_volume_bcm": 1000000.0,
+        "covered_area_m2": 50000.0,
+        "uncovered_area_m2": 0.0
+      }
+    },
+    {
+      "id": "layer3b_volume_raw_survey",
+      "description": "Layer 3B: Raw survey points + breaklines (sanitize + CDT + Exact TIN volume) against Minescape (< 0.5% relative deviation).",
+      "kind": "volume",
+      "optional_if_missing": true,
+      "rel_tol_pct": 0.5,
+      "abs_tol": 0.01,
+      "inputs": {
+        "top": {
+          "path": "../test_data/golden_3b_topo_raw.dxf",
+          "layers": [],
+          "from_3dface": false
+        },
+        "bottom": {
+          "path": "../test_data/golden_3b_pitbase_raw.dxf",
+          "layers": [],
+          "from_3dface": false
+        },
+        "max_edge_length": 100.0,
+        "edge_length_mode": "plan2_d",
+        "preserve_breaklines": true
+      },
+      "expected": {
+        "cut_volume_bcm": 1000000.0,
+        "uncovered_area_m2": 0.0
+      }
+    },
+    {
+      "id": "layer3a_multi_seam_sr_cot",
+      "description": "Layer 3A: Multi-Seam Stripping Ratio (BCM/ton) with clamping and analytical Cut-off Thickness (CoT).",
+      "kind": "multi_seam_sr",
+      "optional_if_missing": true,
+      "rel_tol_pct": 0.01,
+      "abs_tol": 0.001,
+      "inputs": {
+        "topo": {
+          "path": "../test_data/golden_sr_topo.dxf",
+          "from_3dface": true
+        },
+        "pit_base": {
+          "path": "../test_data/golden_sr_pitbase.dxf",
+          "from_3dface": true
+        },
+        "seams": [
+          {
+            "name": "SEAM_A",
+            "roof_source": "../test_data/golden_sr_seam_a_roof.dxf",
+            "floor_source": "../test_data/golden_sr_seam_a_floor.dxf",
+            "roof_from_3dface": true,
+            "floor_from_3dface": true,
+            "sg": 1.3,
+            "recovery": 0.95,
+            "cot": 0.3
+          }
+        ],
+        "boundary": {
+          "path": "../test_data/golden_pit_boundary.dxf",
+          "close_tolerance": 0.001,
+          "detect_holes": false
+        }
+      },
+      "expected": {
+        "total_excavation_bcm": 1000000.0,
+        "total_coal_bcm": 120000.0,
+        "total_coal_ton": 148200.0,
+        "waste_bcm": 880000.0,
+        "stripping_ratio": 5.937922,
+        "global_uncovered_area_m2": 0.0
+      }
+    },
+    {
+      "id": "layer3a_overdig_underdig",
+      "description": "Layer 3A: Actual vs Design Overdig / On-Grade / Underdig evaluation against vertical tolerance +/- 0.15 m.",
+      "kind": "overdig",
+      "optional_if_missing": true,
+      "rel_tol_pct": 0.01,
+      "abs_tol": 0.001,
+      "inputs": {
+        "actual": {
+          "path": "../test_data/golden_overdig_actual.dxf",
+          "from_3dface": true
+        },
+        "design": {
+          "path": "../test_data/golden_overdig_design.dxf",
+          "from_3dface": true
+        },
+        "tolerance_m": 0.15,
+        "boundary": {
+          "path": "../test_data/golden_pit_boundary.dxf",
+          "close_tolerance": 0.001,
+          "detect_holes": false
+        }
+      },
+      "expected": {
+        "overdig_area_m2": 1000.0,
+        "overdig_volume_bcm": 350.0,
+        "on_grade_area_m2": 8000.0,
+        "underdig_area_m2": 1000.0,
+        "underdig_volume_bcm": 300.0,
+        "uncovered_area_m2": 0.0
+      }
+    }
+  ]
+}

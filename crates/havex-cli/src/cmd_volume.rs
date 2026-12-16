@@ -14,7 +14,7 @@ use havex_geom::{
 };
 use havex_io::{
     extract_boundary_features_with_mode, sanitize_raw_data, write_multi_seam_sr_csv,
-    write_overdig_report_csv, write_volume_report_csv, BoundaryHoleMode,
+    write_overdig_report_csv, write_volume_report_csv, BoundaryHoleMode, DiagnosticReport,
 };
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -293,7 +293,7 @@ pub fn run_volume(args: &VolumeArgs) -> Result<(), String> {
     Ok(())
 }
 
-fn load_surface_tin(
+pub(crate) fn load_surface_tin_with_diagnostics(
     path: &Path,
     layers: &[String],
     force_3dface: bool,
@@ -301,7 +301,7 @@ fn load_surface_tin(
     max_edge_length: Option<f64>,
     edge_mode: EdgeLengthMode,
     preserve_breaklines: bool,
-) -> Result<TinMesh, String> {
+) -> Result<(TinMesh, DiagnosticReport), String> {
     let (raw_full, mut report) = load_input(
         path,
         InputFormat::Auto,
@@ -345,7 +345,28 @@ fn load_surface_tin(
             .map_err(|e| e.to_string())?;
     }
 
-    Ok(mesh)
+    Ok((mesh, report))
+}
+
+fn load_surface_tin(
+    path: &Path,
+    layers: &[String],
+    force_3dface: bool,
+    sanitize_cfg: &SanitizeConfig,
+    max_edge_length: Option<f64>,
+    edge_mode: EdgeLengthMode,
+    preserve_breaklines: bool,
+) -> Result<TinMesh, String> {
+    load_surface_tin_with_diagnostics(
+        path,
+        layers,
+        force_3dface,
+        sanitize_cfg,
+        max_edge_length,
+        edge_mode,
+        preserve_breaklines,
+    )
+    .map(|(mesh, _)| mesh)
 }
 
 fn print_volume_report_text(report: &VolumeReport, out_csv: Option<&Path>) {
@@ -592,7 +613,7 @@ pub struct OverdigArgs {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn load_selected_boundaries(
+pub(crate) fn load_selected_boundaries(
     boundary_path: &Path,
     clip_layer: Option<&str>,
     clip_ids: &[u32],

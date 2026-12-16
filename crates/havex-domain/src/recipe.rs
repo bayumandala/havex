@@ -149,3 +149,13 @@ pub struct OverdigRecipe {
     pub computed_at_unix: u64,
     pub config: OverdigConfig,
 }
+
+/// Audit recipe tracking how a `BenchmarkSuiteReport` was executed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BenchmarkRecipe {
+    pub manifest_path: String,
+    pub executed_at_unix: u64,
+    pub filter: Option<String>,
+    pub check_determinism: bool,
+    pub strict: bool,
+}

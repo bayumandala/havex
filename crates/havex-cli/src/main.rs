@@ -1,8 +1,10 @@
+mod cmd_benchmark;
 mod cmd_inspect;
 mod cmd_tin;
 mod cmd_volume;
 
 use clap::{Parser, Subcommand};
+use cmd_benchmark::{run_verify_benchmark, VerifyBenchmarkArgs};
 use cmd_inspect::{run_inspect, run_sanitize, InspectArgs, SanitizeArgs};
 use cmd_tin::{run_build_tin, BuildTinArgs};
 use cmd_volume::{run_overdig, run_sr, run_volume, OverdigArgs, SrArgs, VolumeArgs};
@@ -33,20 +35,24 @@ enum Commands {
     Sr(Box<SrArgs>),
     /// Compute analytical Overdig / On-Grade / Underdig volumes and areas against vertical tolerance.
     Overdig(Box<OverdigArgs>),
+    /// Run a golden benchmark suite manifest and emit Phase 1 Gate verification reports.
+    VerifyBenchmark(VerifyBenchmarkArgs),
 }
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    let result: Result<(), String> = match &cli.command {
-        Commands::Inspect(args) => run_inspect(args).map_err(|e| e.to_string()),
-        Commands::Sanitize(args) => run_sanitize(args).map_err(|e| e.to_string()),
-        Commands::BuildTin(args) => run_build_tin(args),
-        Commands::Volume(args) => run_volume(args),
-        Commands::Sr(args) => run_sr(args),
-        Commands::Overdig(args) => run_overdig(args),
+    let result: Result<bool, String> = match &cli.command {
+        Commands::Inspect(args) => run_inspect(args).map(|()| true).map_err(|e| e.to_string()),
+        Commands::Sanitize(args) => run_sanitize(args).map(|()| true).map_err(|e| e.to_string()),
+        Commands::BuildTin(args) => run_build_tin(args).map(|()| true),
+        Commands::Volume(args) => run_volume(args).map(|()| true),
+        Commands::Sr(args) => run_sr(args).map(|()| true),
+        Commands::Overdig(args) => run_overdig(args).map(|()| true),
+        Commands::VerifyBenchmark(args) => run_verify_benchmark(args),
     };
     match result {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::FAILURE,
         Err(err) => {
             eprintln!("error: {err}");
             ExitCode::FAILURE
