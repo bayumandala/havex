@@ -66,14 +66,16 @@ struct TriAccum {
     coplanar_area: f64,
 }
 
-struct BoundaryMask {
-    triangles: Vec<[Vec2; 3]>,
-    bvh: FlatBvh,
-    aabb: Aabb2,
-    total_area_m2: f64,
+pub(crate) struct BoundaryMask {
+    pub(crate) triangles: Vec<[Vec2; 3]>,
+    pub(crate) bvh: FlatBvh,
+    pub(crate) aabb: Aabb2,
+    pub(crate) total_area_m2: f64,
 }
 
-fn build_boundary_mask(boundaries: &[BoundaryPolygon]) -> Result<BoundaryMask, GeomError> {
+pub(crate) fn build_boundary_mask(
+    boundaries: &[BoundaryPolygon],
+) -> Result<BoundaryMask, GeomError> {
     if boundaries.is_empty() {
         return Err(GeomError::InvalidBoundaryPolygon(
             "at least one boundary polygon is required".to_string(),
@@ -162,14 +164,14 @@ fn build_boundary_mask(boundaries: &[BoundaryPolygon]) -> Result<BoundaryMask, G
 }
 
 #[inline]
-fn triangle_aabb2(a: Vec2, b: Vec2, c: Vec2) -> Aabb2 {
+pub(crate) fn triangle_aabb2(a: Vec2, b: Vec2, c: Vec2) -> Aabb2 {
     let mut bb = Aabb2::from_two_points(a, b);
     bb.expand_point(c);
     bb
 }
 
 #[inline]
-fn aabb2_intersection(a: Aabb2, b: Aabb2) -> Option<Aabb2> {
+pub(crate) fn aabb2_intersection(a: Aabb2, b: Aabb2) -> Option<Aabb2> {
     let min_x = a.min.x.max(b.min.x);
     let min_y = a.min.y.max(b.min.y);
     let max_x = a.max.x.min(b.max.x);

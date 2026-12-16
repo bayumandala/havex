@@ -1,3 +1,4 @@
+use crate::multi_seam::{MultiSeamConfig, OverdigConfig};
 pub use havex_geom::EdgeLengthMode;
 use serde::{Deserialize, Serialize};
 
@@ -133,4 +134,18 @@ pub struct VolumeConfig {
 pub struct VolumeRecipe {
     pub computed_at_unix: u64,
     pub config: VolumeConfig,
+}
+
+/// Audit recipe tracking how a `MultiSeamSrReport` was produced.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MultiSeamSrRecipe {
+    pub computed_at_unix: u64,
+    pub config: MultiSeamConfig,
+}
+
+/// Audit recipe tracking how an `OverdigReport` was produced.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OverdigRecipe {
+    pub computed_at_unix: u64,
+    pub config: OverdigConfig,
 }

@@ -1,10 +1,16 @@
 use crate::error::IoError;
-use havex_domain::{VolumeReport, VolumeRowReport};
+use havex_domain::{
+    format_sr, MultiSeamSrBlockReport, MultiSeamSrReport, OverdigReport, OverdigRowReport,
+    SeamReport, VolumeReport, VolumeRowReport,
+};
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
 
 const VOLUME_CSV_HEADER: &str = "label,cut_volume_bcm,fill_volume_bcm,net_volume_bcm,cut_area_m2,fill_area_m2,coplanar_area_m2,covered_area_m2,boundary_area_m2,uncovered_area_m2";
+const SR_SUMMARY_CSV_HEADER: &str = "label,total_excavation_bcm,total_coal_bcm,total_coal_ton,waste_bcm,stripping_ratio,global_covered_area_m2,cut_footprint_area_m2,boundary_area_m2,global_uncovered_area_m2";
+const SR_SEAM_CSV_HEADER: &str = "label,seam_name,sg,recovery,cot_m,coal_volume_bcm,coal_tonnage_mt,below_cot_bcm,seam_covered_area_m2,seam_uncovered_area_m2,inverted_area_m2,overlap_clamped_area_m2";
+const OVERDIG_CSV_HEADER: &str = "label,tolerance_m,overdig_area_m2,overdig_volume_bcm,overdig_excess_beyond_tol_bcm,on_grade_area_m2,on_grade_net_volume_bcm,underdig_area_m2,underdig_volume_bcm,underdig_excess_beyond_tol_bcm,covered_area_m2,boundary_area_m2,uncovered_area_m2,min_dz_m,max_dz_m,mean_dz_m";
 
 /// Write a [`VolumeReport`] (single-row or multi-row `--per-boundary` + `TOTAL`) to a CSV file.
 pub fn write_volume_report_csv(
@@ -57,6 +63,157 @@ fn write_volume_row<W: Write>(out: &mut W, row: &VolumeRowReport) -> Result<(), 
         row.covered_area_m2,
         boundary_area,
         row.uncovered_area_m2
+    )?;
+    Ok(())
+}
+
+fn format_opt_f64(value: Option<f64>) -> String {
+    match value {
+        Some(v) if v.is_finite() => format!("{v:.6}"),
+        _ => String::new(),
+    }
+}
+
+/// Write a [`MultiSeamSrReport`] (global summary + per-seam breakdown) to a CSV file.
+pub fn write_multi_seam_sr_csv(
+    path: impl AsRef<Path>,
+    report: &MultiSeamSrReport,
+) -> Result<(), IoError> {
+    let file = File::create(path)?;
+    write_multi_seam_sr_csv_writer(file, report)
+}
+
+/// Write a [`MultiSeamSrReport`] as deterministic CSV into any `Write` sink using buffered I/O.
+pub fn write_multi_seam_sr_csv_writer<W: Write>(
+    writer: W,
+    report: &MultiSeamSrReport,
+) -> Result<(), IoError> {
+    let mut out = BufWriter::new(writer);
+
+    writeln!(out, "{SR_SUMMARY_CSV_HEADER}")?;
+    let active_blocks: Vec<&MultiSeamSrBlockReport> = if report.rows.is_empty() {
+        vec![&report.total]
+    } else if report.rows.len() == 1 {
+        vec![&report.rows[0]]
+    } else {
+        let mut blocks: Vec<&MultiSeamSrBlockReport> = report.rows.iter().collect();
+        blocks.push(&report.total);
+        blocks
+    };
+
+    for block in &active_blocks {
+        write_sr_summary_row(&mut out, block)?;
+    }
+
+    writeln!(out)?;
+    writeln!(out, "{SR_SEAM_CSV_HEADER}")?;
+    for block in &active_blocks {
+        for seam in &block.seams {
+            write_sr_seam_row(&mut out, &block.label, seam)?;
+        }
+    }
+
+    out.flush()?;
+    Ok(())
+}
+
+fn write_sr_summary_row<W: Write>(
+    out: &mut W,
+    block: &MultiSeamSrBlockReport,
+) -> Result<(), IoError> {
+    writeln!(
+        out,
+        "{},{:.6},{:.6},{:.6},{:.6},{},{:.6},{:.6},{},{:.6}",
+        escape_csv_field(&block.label),
+        block.total_excavation_bcm,
+        block.total_coal_bcm,
+        block.total_coal_ton,
+        block.waste_bcm,
+        format_sr(block.stripping_ratio),
+        block.global_covered_area_m2,
+        block.cut_footprint_area_m2,
+        format_opt_f64(block.boundary_area_m2),
+        block.global_uncovered_area_m2
+    )?;
+    Ok(())
+}
+
+fn write_sr_seam_row<W: Write>(
+    out: &mut W,
+    block_label: &str,
+    seam: &SeamReport,
+) -> Result<(), IoError> {
+    writeln!(
+        out,
+        "{},{},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6}",
+        escape_csv_field(block_label),
+        escape_csv_field(&seam.seam_name),
+        seam.sg,
+        seam.recovery,
+        seam.cot_m,
+        seam.coal_volume_bcm,
+        seam.coal_tonnage_mt,
+        seam.below_cot_bcm,
+        seam.seam_covered_area_m2,
+        seam.seam_uncovered_area_m2,
+        seam.inverted_area_m2,
+        seam.overlap_clamped_area_m2
+    )?;
+    Ok(())
+}
+
+/// Write an [`OverdigReport`] (single-row or `--per-boundary` + `TOTAL`) to a CSV file.
+pub fn write_overdig_report_csv(
+    path: impl AsRef<Path>,
+    report: &OverdigReport,
+) -> Result<(), IoError> {
+    let file = File::create(path)?;
+    write_overdig_report_csv_writer(file, report)
+}
+
+/// Write an [`OverdigReport`] as deterministic CSV into any `Write` sink using buffered I/O.
+pub fn write_overdig_report_csv_writer<W: Write>(
+    writer: W,
+    report: &OverdigReport,
+) -> Result<(), IoError> {
+    let mut out = BufWriter::new(writer);
+    writeln!(out, "{OVERDIG_CSV_HEADER}")?;
+
+    if report.rows.is_empty() {
+        write_overdig_row(&mut out, &report.total)?;
+    } else if report.rows.len() == 1 {
+        write_overdig_row(&mut out, &report.rows[0])?;
+    } else {
+        for row in &report.rows {
+            write_overdig_row(&mut out, row)?;
+        }
+        write_overdig_row(&mut out, &report.total)?;
+    }
+
+    out.flush()?;
+    Ok(())
+}
+
+fn write_overdig_row<W: Write>(out: &mut W, row: &OverdigRowReport) -> Result<(), IoError> {
+    writeln!(
+        out,
+        "{},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{},{:.6},{},{},{}",
+        escape_csv_field(&row.label),
+        row.tolerance_m,
+        row.overdig_area_m2,
+        row.overdig_volume_bcm,
+        row.overdig_excess_beyond_tol_bcm,
+        row.on_grade_area_m2,
+        row.on_grade_net_volume_bcm,
+        row.underdig_area_m2,
+        row.underdig_volume_bcm,
+        row.underdig_excess_beyond_tol_bcm,
+        row.covered_area_m2,
+        format_opt_f64(row.boundary_area_m2),
+        row.uncovered_area_m2,
+        format_opt_f64(row.min_dz_m),
+        format_opt_f64(row.max_dz_m),
+        format_opt_f64(row.mean_dz_m)
     )?;
     Ok(())
 }
@@ -177,5 +334,169 @@ mod tests {
         assert!(lines[1].starts_with("\"BLK, \"\"A\"\"\",400.000000,"));
         assert!(lines[2].starts_with("BLK_B,600.000000,"));
         assert!(lines[3].starts_with("TOTAL,1000.000000,100.000000,900.000000,"));
+    }
+
+    #[test]
+    fn write_multi_seam_sr_csv_handles_na_and_seams() {
+        use havex_domain::{MultiSeamConfig, MultiSeamSrRecipe};
+
+        let zero_coal_block = MultiSeamSrBlockReport {
+            label: "GLOBAL".to_string(),
+            total_excavation_bcm: 5000.0,
+            total_coal_bcm: 0.0,
+            total_coal_ton: 0.0,
+            waste_bcm: 5000.0,
+            stripping_ratio: None,
+            global_covered_area_m2: 200.0,
+            cut_footprint_area_m2: 200.0,
+            boundary_area_m2: None,
+            global_uncovered_area_m2: 0.0,
+            seams: vec![SeamReport {
+                seam_name: "SEAM_A".to_string(),
+                sg: 1.3,
+                recovery: 0.95,
+                cot_m: 0.5,
+                coal_volume_bcm: 0.0,
+                coal_tonnage_mt: 0.0,
+                coal_area_m2: 0.0,
+                below_cot_bcm: 12.5,
+                below_cot_area_m2: 50.0,
+                seam_covered_area_m2: 150.0,
+                seam_uncovered_area_m2: 50.0,
+                inverted_area_m2: 10.0,
+                overlap_clamped_area_m2: 0.0,
+            }],
+            warnings: Vec::new(),
+        };
+
+        let report = MultiSeamSrReport {
+            recipe: MultiSeamSrRecipe {
+                computed_at_unix: 0,
+                config: MultiSeamConfig {
+                    topo_source: "topo.dxf".to_string(),
+                    pit_base_source: "pit.dxf".to_string(),
+                    topo_layers: Vec::new(),
+                    pit_base_layers: Vec::new(),
+                    topo_from_3dface: false,
+                    pit_base_from_3dface: false,
+                    seams: Vec::new(),
+                    boundary_source: None,
+                    boundary_selection: BoundarySelection::None,
+                    per_boundary: false,
+                },
+            },
+            rows: vec![zero_coal_block.clone()],
+            total: zero_coal_block,
+            elapsed_ms: 3.2,
+        };
+
+        let mut buf1 = Vec::new();
+        let mut buf2 = Vec::new();
+        write_multi_seam_sr_csv_writer(&mut buf1, &report).unwrap();
+        write_multi_seam_sr_csv_writer(&mut buf2, &report).unwrap();
+        assert_eq!(buf1, buf2, "CSV output must be deterministic");
+
+        let text = String::from_utf8(buf1).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[0], SR_SUMMARY_CSV_HEADER);
+        assert_eq!(
+            lines[1],
+            "GLOBAL,5000.000000,0.000000,0.000000,5000.000000,N/A,200.000000,200.000000,,0.000000"
+        );
+        assert_eq!(lines[2], "");
+        assert_eq!(lines[3], SR_SEAM_CSV_HEADER);
+        assert_eq!(
+            lines[4],
+            "GLOBAL,SEAM_A,1.300000,0.950000,0.500000,0.000000,0.000000,12.500000,150.000000,50.000000,10.000000,0.000000"
+        );
+    }
+
+    #[test]
+    fn write_overdig_csv_single_and_per_boundary() {
+        use havex_domain::{OverdigConfig, OverdigRecipe};
+
+        let r1 = OverdigRowReport {
+            label: "PIT_N".to_string(),
+            tolerance_m: 0.2,
+            overdig_area_m2: 40.0,
+            overdig_volume_bcm: 24.0,
+            overdig_excess_beyond_tol_bcm: 16.0,
+            on_grade_area_m2: 20.0,
+            on_grade_net_volume_bcm: 0.0,
+            underdig_area_m2: 40.0,
+            underdig_volume_bcm: 24.0,
+            underdig_excess_beyond_tol_bcm: 16.0,
+            covered_area_m2: 100.0,
+            boundary_area_m2: Some(110.0),
+            uncovered_area_m2: 10.0,
+            min_dz_m: Some(-1.0),
+            max_dz_m: Some(1.0),
+            mean_dz_m: Some(0.0),
+        };
+        let r2 = OverdigRowReport {
+            label: "PIT_S".to_string(),
+            tolerance_m: 0.2,
+            overdig_area_m2: 0.0,
+            overdig_volume_bcm: 0.0,
+            overdig_excess_beyond_tol_bcm: 0.0,
+            on_grade_area_m2: 50.0,
+            on_grade_net_volume_bcm: 2.5,
+            underdig_area_m2: 0.0,
+            underdig_volume_bcm: 0.0,
+            underdig_excess_beyond_tol_bcm: 0.0,
+            covered_area_m2: 50.0,
+            boundary_area_m2: Some(50.0),
+            uncovered_area_m2: 0.0,
+            min_dz_m: Some(0.0),
+            max_dz_m: Some(0.1),
+            mean_dz_m: Some(0.05),
+        };
+        let total = OverdigRowReport {
+            label: "TOTAL".to_string(),
+            tolerance_m: 0.2,
+            overdig_area_m2: 40.0,
+            overdig_volume_bcm: 24.0,
+            overdig_excess_beyond_tol_bcm: 16.0,
+            on_grade_area_m2: 70.0,
+            on_grade_net_volume_bcm: 2.5,
+            underdig_area_m2: 40.0,
+            underdig_volume_bcm: 24.0,
+            underdig_excess_beyond_tol_bcm: 16.0,
+            covered_area_m2: 150.0,
+            boundary_area_m2: Some(160.0),
+            uncovered_area_m2: 10.0,
+            min_dz_m: Some(-1.0),
+            max_dz_m: Some(1.0),
+            mean_dz_m: Some(2.5 / 150.0),
+        };
+
+        let report = OverdigReport {
+            recipe: OverdigRecipe {
+                computed_at_unix: 0,
+                config: OverdigConfig {
+                    actual_source: "actual.dxf".to_string(),
+                    design_source: "design.dxf".to_string(),
+                    tolerance_m: 0.2,
+                    boundary_source: None,
+                    boundary_selection: BoundarySelection::None,
+                    per_boundary: true,
+                    grid_check_cell_size: None,
+                },
+            },
+            rows: vec![r1, r2],
+            total,
+            grid_sanity: None,
+            elapsed_ms: 1.8,
+        };
+
+        let mut buf = Vec::new();
+        write_overdig_report_csv_writer(&mut buf, &report).unwrap();
+        let text = String::from_utf8(buf).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 4);
+        assert_eq!(lines[0], OVERDIG_CSV_HEADER);
+        assert!(lines[1].starts_with("PIT_N,0.200000,40.000000,24.000000,16.000000,"));
+        assert!(lines[2].starts_with("PIT_S,0.200000,0.000000,0.000000,0.000000,50.000000,"));
+        assert!(lines[3].starts_with("TOTAL,0.200000,40.000000,24.000000,16.000000,70.000000,"));
     }
 }

@@ -35,4 +35,13 @@ pub enum GeomError {
 
     #[error("invalid grid cell size: {0} (must be finite and > 0)")]
     InvalidGridCellSize(f64),
+
+    #[error("invalid coal density (SG): {0} (must be finite and > 0)")]
+    InvalidDensity(f64),
+
+    #[error("invalid coal recovery factor: {0} (must be finite and in (0, 1])")]
+    InvalidRecovery(f64),
+
+    #[error("invalid cut-off thickness (CoT): {0} (must be finite and >= 0)")]
+    InvalidCutOffThickness(f64),
 }

@@ -8,6 +8,8 @@ pub mod convex_clip;
 pub mod error;
 pub mod grid_check;
 pub mod math;
+pub mod multi_seam;
+pub mod overdig;
 pub mod predicates;
 pub mod primitives;
 pub mod tin;
@@ -27,6 +29,11 @@ pub use convex_clip::{
 pub use error::GeomError;
 pub use grid_check::{evaluate_grid_diff, GridDiffResult};
 pub use math::{triangle_area_2d_local, triangle_area_3d_local, LocalFrame, Vec2, Vec3};
+pub use multi_seam::{
+    compute_multi_seam_sr, MultiSeamGeomResult, SeamGeomResult, SeamInput, SeamWarning,
+    SeamWarningSeverity, SEAM_ANOMALY_EPS, SR_MIN_COAL_TON,
+};
+pub use overdig::{compute_overdig_underdig, OverdigGeomResult};
 pub use predicates::{
     barycentric_z, incircle_local, is_ccw_2d, orient2d_local, point_in_triangle_2d,
     segment_intersects_strict_2d,

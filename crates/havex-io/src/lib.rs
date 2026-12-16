@@ -11,7 +11,10 @@ pub mod sanitize;
 pub use ascii_reader::{
     read_ascii_file, read_ascii_reader, AsciiColumnMap, AsciiFormatConfig, Delimiter,
 };
-pub use csv_writer::{write_volume_report_csv, write_volume_report_csv_writer};
+pub use csv_writer::{
+    write_multi_seam_sr_csv, write_multi_seam_sr_csv_writer, write_overdig_report_csv,
+    write_overdig_report_csv_writer, write_volume_report_csv, write_volume_report_csv_writer,
+};
 pub use diagnostics::{
     DiagnosticIssue, DiagnosticReport, LayerStats, QuarantinedPoint, Severity,
     UnsupportedEntityCount,

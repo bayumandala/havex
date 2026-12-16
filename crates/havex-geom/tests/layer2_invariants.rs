@@ -1,8 +1,9 @@
 #![allow(clippy::unwrap_used)]
 
 use havex_geom::{
-    build_cdt, compute_tin_volume, evaluate_grid_diff, BoundaryPolygon, GeomError, RawTriangleMesh,
-    TinMesh, Vec2, Vec3,
+    build_cdt, compute_multi_seam_sr, compute_overdig_underdig, compute_tin_volume,
+    evaluate_grid_diff, BoundaryPolygon, GeomError, RawTriangleMesh, SeamInput, TinMesh, Vec2,
+    Vec3,
 };
 
 const INVARIANT_REL_TOL: f64 = 1e-9;
@@ -244,4 +245,352 @@ fn layer2_grid_diff_convergence_and_validation() {
         exact.cut_volume_bcm
     );
     assert_eq!(fine.dz_samples.len(), fine.nx * fine.ny);
+}
+
+#[test]
+fn layer2_multi_seam_and_overdig_utm_invariance() {
+    let shift = Vec3::new(500_000.0, 9_000_000.0, 150.0);
+
+    let build_scene = |origin: Vec3| {
+        let topo = make_shifted_surface(origin, 5, 5, 4.0, |x, y| 35.0 + 0.2 * x - 0.1 * y);
+        let base = make_shifted_surface(origin, 4, 4, 5.0, |x, y| 12.0 + 0.1 * x + 0.05 * y);
+        let r1 = make_shifted_surface(origin, 4, 4, 5.0, |x, _| 25.0 + 0.12 * x);
+        let f1 = make_shifted_surface(origin, 4, 4, 5.0, |x, _| 23.0 + 0.05 * x);
+        let actual = make_shifted_surface(origin, 5, 5, 4.0, |x, y| 11.2 + 0.18 * x + 0.04 * y);
+        let bnd = make_rect_boundary(
+            origin.x + 2.0,
+            origin.y + 2.0,
+            origin.x + 18.0,
+            origin.y + 18.0,
+        );
+        (topo, base, r1, f1, actual, bnd)
+    };
+
+    let (t_l, b_l, r_l, f_l, a_l, bnd_l) = build_scene(Vec3::ZERO);
+    let (t_u, b_u, r_u, f_u, a_u, bnd_u) = build_scene(shift);
+
+    let sr_local = compute_multi_seam_sr(
+        &t_l,
+        &b_l,
+        &[SeamInput {
+            name: "S1",
+            roof: &r_l,
+            floor: &f_l,
+            sg: 1.32,
+            recovery: 0.95,
+            cot: 0.4,
+        }],
+        Some(std::slice::from_ref(&bnd_l)),
+    )
+    .unwrap();
+    let sr_utm = compute_multi_seam_sr(
+        &t_u,
+        &b_u,
+        &[SeamInput {
+            name: "S1",
+            roof: &r_u,
+            floor: &f_u,
+            sg: 1.32,
+            recovery: 0.95,
+            cot: 0.4,
+        }],
+        Some(std::slice::from_ref(&bnd_u)),
+    )
+    .unwrap();
+
+    assert_rel_invariant(
+        sr_utm.total_excavation_bcm,
+        sr_local.total_excavation_bcm,
+        "UTM SR excav",
+    );
+    assert_rel_invariant(
+        sr_utm.total_coal_bcm,
+        sr_local.total_coal_bcm,
+        "UTM SR coal",
+    );
+    assert_rel_invariant(sr_utm.waste_bcm, sr_local.waste_bcm, "UTM SR waste");
+    assert_rel_invariant(
+        sr_utm.stripping_ratio.unwrap(),
+        sr_local.stripping_ratio.unwrap(),
+        "UTM SR ratio",
+    );
+
+    let od_local = compute_overdig_underdig(&a_l, &b_l, 0.25, Some(&[bnd_l])).unwrap();
+    let od_utm = compute_overdig_underdig(&a_u, &b_u, 0.25, Some(&[bnd_u])).unwrap();
+    assert_rel_invariant(
+        od_utm.overdig_volume_bcm,
+        od_local.overdig_volume_bcm,
+        "UTM overdig vol",
+    );
+    assert_rel_invariant(
+        od_utm.underdig_volume_bcm,
+        od_local.underdig_volume_bcm,
+        "UTM underdig vol",
+    );
+    assert_rel_invariant(
+        od_utm.on_grade_area_m2,
+        od_local.on_grade_area_m2,
+        "UTM on-grade area",
+    );
+}
+
+#[test]
+fn layer2_multi_seam_and_overdig_subpolygon_additivity() {
+    let origin = Vec3::new(500_000.0, 9_000_000.0, 0.0);
+    let topo = make_shifted_surface(origin, 6, 6, 5.0, |x, y| 40.0 + 0.15 * x - 0.1 * y);
+    let base = make_shifted_surface(origin, 5, 5, 6.0, |x, y| 15.0 + 0.08 * x + 0.05 * y);
+    let roof = make_shifted_surface(origin, 5, 5, 6.0, |x, _| 26.0 + 0.12 * x);
+    let floor = make_shifted_surface(origin, 5, 5, 6.0, |x, _| 25.0 + 0.04 * x);
+    let actual = make_shifted_surface(origin, 6, 6, 5.0, |x, y| 14.0 + 0.15 * x + 0.05 * y);
+
+    let p1 = make_rect_boundary(
+        origin.x + 2.0,
+        origin.y + 2.0,
+        origin.x + 15.0,
+        origin.y + 26.0,
+    );
+    let p2 = make_rect_boundary(
+        origin.x + 15.0,
+        origin.y + 2.0,
+        origin.x + 28.0,
+        origin.y + 26.0,
+    );
+    let p_union = make_rect_boundary(
+        origin.x + 2.0,
+        origin.y + 2.0,
+        origin.x + 28.0,
+        origin.y + 26.0,
+    );
+
+    let seam = [SeamInput {
+        name: "S_ADD",
+        roof: &roof,
+        floor: &floor,
+        sg: 1.3,
+        recovery: 1.0,
+        cot: 0.5,
+    }];
+
+    let sr1 = compute_multi_seam_sr(&topo, &base, &seam, Some(std::slice::from_ref(&p1))).unwrap();
+    let sr2 = compute_multi_seam_sr(&topo, &base, &seam, Some(std::slice::from_ref(&p2))).unwrap();
+    let sr_u =
+        compute_multi_seam_sr(&topo, &base, &seam, Some(std::slice::from_ref(&p_union))).unwrap();
+
+    assert_rel_invariant(
+        sr1.total_coal_bcm + sr2.total_coal_bcm,
+        sr_u.total_coal_bcm,
+        "additivity coal",
+    );
+    assert_rel_invariant(
+        sr1.waste_bcm + sr2.waste_bcm,
+        sr_u.waste_bcm,
+        "additivity waste",
+    );
+
+    let od1 =
+        compute_overdig_underdig(&actual, &base, 0.2, Some(std::slice::from_ref(&p1))).unwrap();
+    let od2 =
+        compute_overdig_underdig(&actual, &base, 0.2, Some(std::slice::from_ref(&p2))).unwrap();
+    let od_u = compute_overdig_underdig(&actual, &base, 0.2, Some(std::slice::from_ref(&p_union)))
+        .unwrap();
+
+    assert_rel_invariant(
+        od1.overdig_volume_bcm + od2.overdig_volume_bcm,
+        od_u.overdig_volume_bcm,
+        "additivity overdig",
+    );
+    assert_rel_invariant(
+        od1.underdig_volume_bcm + od2.underdig_volume_bcm,
+        od_u.underdig_volume_bcm,
+        "additivity underdig",
+    );
+    assert_rel_invariant(
+        od1.on_grade_area_m2 + od2.on_grade_area_m2,
+        od_u.on_grade_area_m2,
+        "additivity on-grade",
+    );
+}
+
+#[test]
+fn layer2_multi_seam_conservation_and_non_negative_waste() {
+    let topo = make_shifted_surface(Vec3::ZERO, 5, 5, 4.0, |x, _| 30.0 + 0.2 * x);
+    let base = make_shifted_surface(Vec3::ZERO, 4, 4, 5.0, |x, _| 10.0 - 0.1 * x);
+
+    // Upper seam (partial XY coverage [0, 12]x[0, 20]), middle overlapping seam, lower inverted/tilted seam.
+    let s1_roof = make_shifted_surface(Vec3::ZERO, 3, 5, 4.0, |_, _| 25.0);
+    let s1_floor = make_shifted_surface(Vec3::ZERO, 3, 5, 4.0, |_, _| 18.0);
+    let s2_roof = make_shifted_surface(Vec3::ZERO, 4, 4, 5.0, |x, _| 22.0 - 0.15 * x);
+    let s2_floor = make_shifted_surface(Vec3::ZERO, 4, 4, 5.0, |x, _| 13.0 + 0.05 * x);
+    let s3_roof = make_shifted_surface(Vec3::ZERO, 4, 4, 5.0, |x, _| 11.0 + 0.1 * x);
+    let s3_floor = make_shifted_surface(Vec3::ZERO, 4, 4, 5.0, |x, _| 12.5 - 0.1 * x);
+
+    let res = compute_multi_seam_sr(
+        &topo,
+        &base,
+        &[
+            SeamInput {
+                name: "S1",
+                roof: &s1_roof,
+                floor: &s1_floor,
+                sg: 1.3,
+                recovery: 0.95,
+                cot: 0.3,
+            },
+            SeamInput {
+                name: "S2",
+                roof: &s2_roof,
+                floor: &s2_floor,
+                sg: 1.35,
+                recovery: 0.9,
+                cot: 0.5,
+            },
+            SeamInput {
+                name: "S3",
+                roof: &s3_roof,
+                floor: &s3_floor,
+                sg: 1.28,
+                recovery: 1.0,
+                cot: 0.2,
+            },
+        ],
+        None,
+    )
+    .unwrap();
+
+    let seam_sum: f64 = res.seams.iter().map(|s| s.coal_volume_bcm).sum();
+    assert_rel_invariant(seam_sum, res.total_coal_bcm, "seam sum == total coal");
+    assert!(res.waste_bcm >= 0.0, "waste must never be negative");
+    assert_rel_invariant(
+        res.waste_bcm + res.total_coal_bcm,
+        res.total_excavation_bcm,
+        "conservation: waste + coal == total cut",
+    );
+    assert!(res
+        .warnings
+        .iter()
+        .any(|w| w.code == "SEAM_VERTICAL_OVERLAP"));
+    assert!(res.warnings.iter().any(|w| w.code == "INVERTED_SEAM"));
+}
+
+#[test]
+fn layer2_multi_seam_and_overdig_rayon_bit_exact_determinism() {
+    let origin = Vec3::new(500_000.0, 9_000_000.0, 0.0);
+    let topo = make_shifted_surface(origin, 12, 12, 3.0, |x, y| 45.0 + 0.2 * x - 0.12 * y);
+    let base = make_shifted_surface(origin, 11, 11, 3.2, |x, y| 18.0 - 0.05 * x + 0.15 * y);
+    let r1 = make_shifted_surface(origin, 10, 10, 3.5, |x, _| 32.0 + 0.08 * x);
+    let f1 = make_shifted_surface(origin, 10, 10, 3.5, |x, _| 29.0 + 0.03 * x);
+    let r2 = make_shifted_surface(origin, 9, 9, 3.8, |_, y| 24.0 + 0.06 * y);
+    let f2 = make_shifted_surface(origin, 9, 9, 3.8, |_, y| 21.5 + 0.02 * y);
+    let actual = make_shifted_surface(origin, 12, 12, 3.0, |x, y| 17.5 + 0.04 * x + 0.11 * y);
+
+    let seams = [
+        SeamInput {
+            name: "U",
+            roof: &r1,
+            floor: &f1,
+            sg: 1.3,
+            recovery: 0.95,
+            cot: 0.4,
+        },
+        SeamInput {
+            name: "L",
+            roof: &r2,
+            floor: &f2,
+            sg: 1.32,
+            recovery: 0.92,
+            cot: 0.3,
+        },
+    ];
+
+    let sr_base = compute_multi_seam_sr(&topo, &base, &seams, None).unwrap();
+    let od_base = compute_overdig_underdig(&actual, &base, 0.2, None).unwrap();
+
+    for _ in 0..8 {
+        let sr = compute_multi_seam_sr(&topo, &base, &seams, None).unwrap();
+        assert_eq!(
+            sr.total_excavation_bcm.to_bits(),
+            sr_base.total_excavation_bcm.to_bits()
+        );
+        assert_eq!(
+            sr.total_coal_bcm.to_bits(),
+            sr_base.total_coal_bcm.to_bits()
+        );
+        assert_eq!(sr.waste_bcm.to_bits(), sr_base.waste_bcm.to_bits());
+        assert_eq!(
+            sr.stripping_ratio.map(f64::to_bits),
+            sr_base.stripping_ratio.map(f64::to_bits)
+        );
+
+        let od = compute_overdig_underdig(&actual, &base, 0.2, None).unwrap();
+        assert_eq!(
+            od.overdig_volume_bcm.to_bits(),
+            od_base.overdig_volume_bcm.to_bits()
+        );
+        assert_eq!(
+            od.underdig_volume_bcm.to_bits(),
+            od_base.underdig_volume_bcm.to_bits()
+        );
+        assert_eq!(
+            od.on_grade_net_volume_bcm.to_bits(),
+            od_base.on_grade_net_volume_bcm.to_bits()
+        );
+        assert_eq!(
+            od.mean_dz_m.map(f64::to_bits),
+            od_base.mean_dz_m.map(f64::to_bits)
+        );
+    }
+
+    // Parameter validation errors.
+    assert!(matches!(
+        compute_overdig_underdig(&actual, &base, -0.1, None),
+        Err(GeomError::InvalidTolerance(_))
+    ));
+    assert!(matches!(
+        compute_multi_seam_sr(
+            &topo,
+            &base,
+            &[SeamInput {
+                name: "BAD_SG",
+                roof: &r1,
+                floor: &f1,
+                sg: 0.0,
+                recovery: 1.0,
+                cot: 0.0,
+            }],
+            None
+        ),
+        Err(GeomError::InvalidDensity(_))
+    ));
+    assert!(matches!(
+        compute_multi_seam_sr(
+            &topo,
+            &base,
+            &[SeamInput {
+                name: "BAD_REC",
+                roof: &r1,
+                floor: &f1,
+                sg: 1.3,
+                recovery: 1.5,
+                cot: 0.0,
+            }],
+            None
+        ),
+        Err(GeomError::InvalidRecovery(_))
+    ));
+    assert!(matches!(
+        compute_multi_seam_sr(
+            &topo,
+            &base,
+            &[SeamInput {
+                name: "BAD_COT",
+                roof: &r1,
+                floor: &f1,
+                sg: 1.3,
+                recovery: 1.0,
+                cot: -0.2,
+            }],
+            None
+        ),
+        Err(GeomError::InvalidCutOffThickness(_))
+    ));
 }

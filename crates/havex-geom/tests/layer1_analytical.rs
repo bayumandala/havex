@@ -1,7 +1,8 @@
 #![allow(clippy::unwrap_used)]
 
 use havex_geom::{
-    build_cdt, compute_tin_volume, BoundaryPolygon, RawTriangleMesh, TinMesh, Vec2, Vec3,
+    build_cdt, compute_multi_seam_sr, compute_overdig_underdig, compute_tin_volume,
+    BoundaryPolygon, RawTriangleMesh, SeamInput, SeamWarningSeverity, TinMesh, Vec2, Vec3,
 };
 
 const REL_ERR_LIMIT: f64 = 1e-8; // < 1e-6 %
@@ -209,4 +210,241 @@ fn layer1_uncovered_area_oversized_concave_hole_and_disjoint() {
     assert_eq!(res_d.covered_area_m2, 0.0);
     assert_rel_close(res_d.boundary_area_m2.unwrap(), 150.0, "disjoint boundary");
     assert_rel_close(res_d.uncovered_area_m2, 150.0, "disjoint uncovered");
+}
+
+#[test]
+fn layer1_multi_seam_cot_wedge_exact() {
+    // 20m x 10m pit: topo=100, pit_base=80 => V_cut = 4000 BCM.
+    // Linear coal wedge: floor=85, roof=85 + 0.1*x (thickness 0 -> 2m), CoT = 0.5m (crosses at x=5).
+    // Coarse meshes ensure a centroid approximation would fail; only analytic CoT splitting passes.
+    let topo = make_grid_surface(0.0, 0.0, 10.0, 5.0, 2, 2, |_, _| 100.0);
+    let base = make_grid_surface(0.0, 0.0, 20.0, 10.0, 1, 1, |_, _| 80.0);
+    let roof = make_grid_surface(0.0, 0.0, 20.0, 10.0, 1, 1, |x, _| 85.0 + 0.1 * x);
+    let floor = make_grid_surface(0.0, 0.0, 20.0, 10.0, 1, 1, |_, _| 85.0);
+
+    let seam = SeamInput {
+        name: "WEDGE",
+        roof: &roof,
+        floor: &floor,
+        sg: 1.3,
+        recovery: 0.95,
+        cot: 0.5,
+    };
+
+    let res = compute_multi_seam_sr(&topo, &base, &[seam], None).unwrap();
+    assert_rel_close(res.total_excavation_bcm, 4000.0, "wedge total cut");
+    assert_rel_close(res.total_coal_bcm, 187.5, "wedge coal bcm");
+    assert_rel_close(res.waste_bcm, 3812.5, "wedge waste bcm");
+    assert_rel_close(res.total_coal_ton, 187.5 * 1.3 * 0.95, "wedge coal tonnage");
+    assert_rel_close(
+        res.stripping_ratio.unwrap(),
+        3812.5 / (187.5 * 1.3 * 0.95),
+        "wedge SR",
+    );
+
+    let s = &res.seams[0];
+    assert_rel_close(s.coal_area_m2, 150.0, "wedge coal area");
+    assert_rel_close(s.below_cot_volume_bcm, 12.5, "wedge below CoT bcm");
+    assert_rel_close(s.below_cot_area_m2, 50.0, "wedge below CoT area");
+    assert_rel_close(s.seam_covered_area_m2, 200.0, "wedge seam covered");
+    assert!(s.seam_uncovered_area_m2 < 1e-10);
+    assert!(res.warnings.is_empty());
+}
+
+#[test]
+fn layer1_multi_seam_clamping_topo_and_base_exact() {
+    // [0, 10]^2, topo=10, base=0 => V_cut = 1000 BCM.
+    // floor = x - 2 (below base on [0,2]), roof = x + 2 (above topo on [8,10]).
+    // Exact clamped coal = 10 * (6 + 24 + 6) = 360 BCM, waste = 640 BCM.
+    let topo = make_grid_surface(0.0, 0.0, 5.0, 5.0, 2, 2, |_, _| 10.0);
+    let base = make_grid_surface(0.0, 0.0, 5.0, 5.0, 2, 2, |_, _| 0.0);
+    let roof = make_grid_surface(0.0, 0.0, 10.0, 10.0, 1, 1, |x, _| x + 2.0);
+    let floor = make_grid_surface(0.0, 0.0, 10.0, 10.0, 1, 1, |x, _| x - 2.0);
+
+    let seam = SeamInput {
+        name: "CLAMPED",
+        roof: &roof,
+        floor: &floor,
+        sg: 1.25,
+        recovery: 1.0,
+        cot: 0.0,
+    };
+
+    let res = compute_multi_seam_sr(&topo, &base, &[seam], None).unwrap();
+    assert_rel_close(res.total_excavation_bcm, 1000.0, "clamped cut");
+    assert_rel_close(res.total_coal_bcm, 360.0, "clamped coal");
+    assert_rel_close(res.waste_bcm, 640.0, "clamped waste");
+    assert_rel_close(res.total_coal_ton, 450.0, "clamped tonnage");
+    assert!(res.warnings.is_empty());
+}
+
+#[test]
+fn layer1_multi_seam_inverted_and_vertical_overlap() {
+    let topo = make_grid_surface(0.0, 0.0, 5.0, 5.0, 2, 2, |_, _| 20.0);
+    let base = make_grid_surface(0.0, 0.0, 5.0, 5.0, 2, 2, |_, _| 0.0);
+
+    // 1) Inverted seam: floor (12) > roof (8).
+    let inv_roof = make_grid_surface(0.0, 0.0, 5.0, 5.0, 2, 2, |_, _| 8.0);
+    let inv_floor = make_grid_surface(0.0, 0.0, 5.0, 5.0, 2, 2, |_, _| 12.0);
+    let inv_res = compute_multi_seam_sr(
+        &topo,
+        &base,
+        &[SeamInput {
+            name: "INV_S",
+            roof: &inv_roof,
+            floor: &inv_floor,
+            sg: 1.3,
+            recovery: 1.0,
+            cot: 0.0,
+        }],
+        None,
+    )
+    .unwrap();
+
+    assert_eq!(inv_res.total_coal_bcm, 0.0);
+    assert_rel_close(inv_res.waste_bcm, 2000.0, "inverted waste");
+    assert!(inv_res.stripping_ratio.is_none());
+    assert_rel_close(inv_res.seams[0].inverted_area_m2, 100.0, "inverted area");
+    assert!(inv_res.warnings.iter().any(|w| {
+        w.code == "INVERTED_SEAM"
+            && w.severity == SeamWarningSeverity::Warning
+            && (w.affected_area_m2 - 100.0).abs() < 1e-6
+    }));
+
+    // 2) Vertical overlap: Seam 1 = [10, 16] (600 BCM), Seam 2 = [6, 13] -> clamped to [6, 10] (400 BCM).
+    let s1_roof = make_grid_surface(0.0, 0.0, 5.0, 5.0, 2, 2, |_, _| 16.0);
+    let s1_floor = make_grid_surface(0.0, 0.0, 5.0, 5.0, 2, 2, |_, _| 10.0);
+    let s2_roof = make_grid_surface(0.0, 0.0, 5.0, 5.0, 2, 2, |_, _| 13.0);
+    let s2_floor = make_grid_surface(0.0, 0.0, 5.0, 5.0, 2, 2, |_, _| 6.0);
+
+    let ov_res = compute_multi_seam_sr(
+        &topo,
+        &base,
+        &[
+            SeamInput {
+                name: "S1",
+                roof: &s1_roof,
+                floor: &s1_floor,
+                sg: 1.3,
+                recovery: 1.0,
+                cot: 0.0,
+            },
+            SeamInput {
+                name: "S2",
+                roof: &s2_roof,
+                floor: &s2_floor,
+                sg: 1.3,
+                recovery: 1.0,
+                cot: 0.0,
+            },
+        ],
+        None,
+    )
+    .unwrap();
+
+    assert_rel_close(ov_res.seams[0].coal_volume_bcm, 600.0, "S1 coal");
+    assert_rel_close(ov_res.seams[1].coal_volume_bcm, 400.0, "S2 clamped coal");
+    assert_rel_close(
+        ov_res.seams[1].overlap_clamped_area_m2,
+        100.0,
+        "S2 overlap area",
+    );
+    assert_rel_close(ov_res.total_coal_bcm, 1000.0, "total coal no double-count");
+    assert_rel_close(ov_res.waste_bcm, 1000.0, "overlap waste >= 0");
+    assert!(ov_res.waste_bcm >= 0.0);
+    assert!(ov_res.warnings.iter().any(|w| {
+        w.code == "SEAM_VERTICAL_OVERLAP"
+            && w.severity == SeamWarningSeverity::HardWarning
+            && (w.affected_area_m2 - 100.0).abs() < 1e-6
+    }));
+}
+
+#[test]
+fn layer1_multi_seam_zero_coal_sr_is_none() {
+    let topo = make_grid_surface(0.0, 0.0, 5.0, 5.0, 2, 2, |_, _| 20.0);
+    let base = make_grid_surface(0.0, 0.0, 5.0, 5.0, 2, 2, |_, _| 10.0);
+    // Seam completely above topo => clamped to zero thickness => T_coal == 0 => SR == None.
+    let roof = make_grid_surface(0.0, 0.0, 5.0, 5.0, 2, 2, |_, _| 35.0);
+    let floor = make_grid_surface(0.0, 0.0, 5.0, 5.0, 2, 2, |_, _| 30.0);
+
+    let res = compute_multi_seam_sr(
+        &topo,
+        &base,
+        &[SeamInput {
+            name: "ABOVE_TOPO",
+            roof: &roof,
+            floor: &floor,
+            sg: 1.3,
+            recovery: 1.0,
+            cot: 0.0,
+        }],
+        None,
+    )
+    .unwrap();
+
+    assert_rel_close(res.total_excavation_bcm, 1000.0, "zero coal cut");
+    assert_eq!(res.total_coal_bcm, 0.0);
+    assert_eq!(res.total_coal_ton, 0.0);
+    assert_rel_close(res.waste_bcm, 1000.0, "zero coal waste");
+    assert!(res.stripping_ratio.is_none());
+}
+
+#[test]
+fn layer1_overdig_underdig_tilted_plane_exact() {
+    // dz(x, y) = Z_actual - Z_design = -1.0 + 0.2*x on [0, 10]^2, tau = 0.2m.
+    // Overdig [0,4]: area=40, vol=24, excess=16.
+    // On-Grade [4,6]: area=20, net=0.
+    // Underdig [6,10]: area=40, vol=24, excess=16.
+    let design = make_grid_surface(0.0, 0.0, 5.0, 5.0, 2, 2, |_, _| 10.0);
+    let actual = make_grid_surface(0.0, 0.0, 5.0, 5.0, 2, 2, |x, _| 9.0 + 0.2 * x);
+
+    let res = compute_overdig_underdig(&actual, &design, 0.2, None).unwrap();
+    assert_rel_close(res.overdig_area_m2, 40.0, "overdig area");
+    assert_rel_close(res.overdig_volume_bcm, 24.0, "overdig vol");
+    assert_rel_close(res.overdig_excess_beyond_tol_bcm, 16.0, "overdig excess");
+    assert_rel_close(res.on_grade_area_m2, 20.0, "on-grade area");
+    assert!(res.on_grade_net_volume_bcm.abs() < 1e-10);
+    assert_rel_close(res.underdig_area_m2, 40.0, "underdig area");
+    assert_rel_close(res.underdig_volume_bcm, 24.0, "underdig vol");
+    assert_rel_close(res.underdig_excess_beyond_tol_bcm, 16.0, "underdig excess");
+    assert_rel_close(res.covered_area_m2, 100.0, "overdig covered");
+    assert!(res.uncovered_area_m2 < 1e-10);
+    assert_rel_close(res.min_dz_m.unwrap(), -1.0, "min dz");
+    assert_rel_close(res.max_dz_m.unwrap(), 1.0, "max dz");
+    assert!(res.mean_dz_m.unwrap().abs() < 1e-10);
+}
+
+#[test]
+fn layer1_multi_seam_global_and_per_seam_uncovered_area() {
+    // Pit surfaces cover [0,10]^2 (100 m^2). Seam covers [0,6]x[0,10] (60 m^2).
+    // Boundary covers [0,12]x[0,10] (120 m^2).
+    // Global uncovered = 20 m^2; per-seam uncovered = 100 - 60 = 40 m^2.
+    let topo = make_grid_surface(0.0, 0.0, 5.0, 5.0, 2, 2, |_, _| 20.0);
+    let base = make_grid_surface(0.0, 0.0, 5.0, 5.0, 2, 2, |_, _| 0.0);
+    let roof = make_grid_surface(0.0, 0.0, 3.0, 5.0, 2, 2, |_, _| 12.0);
+    let floor = make_grid_surface(0.0, 0.0, 3.0, 5.0, 2, 2, |_, _| 10.0);
+    let bnd = make_rect_boundary(0.0, 0.0, 12.0, 10.0);
+
+    let res = compute_multi_seam_sr(
+        &topo,
+        &base,
+        &[SeamInput {
+            name: "PARTIAL",
+            roof: &roof,
+            floor: &floor,
+            sg: 1.3,
+            recovery: 1.0,
+            cot: 0.0,
+        }],
+        Some(&[bnd]),
+    )
+    .unwrap();
+
+    assert_rel_close(res.boundary_area_m2.unwrap(), 120.0, "boundary area");
+    assert_rel_close(res.global_covered_area_m2, 100.0, "global covered");
+    assert_rel_close(res.cut_footprint_area_m2, 100.0, "cut footprint");
+    assert_rel_close(res.global_uncovered_area_m2, 20.0, "global uncovered");
+    assert_rel_close(res.seams[0].seam_covered_area_m2, 60.0, "seam covered");
+    assert_rel_close(res.seams[0].seam_uncovered_area_m2, 40.0, "seam uncovered");
+    assert_rel_close(res.seams[0].coal_volume_bcm, 120.0, "partial seam coal");
 }

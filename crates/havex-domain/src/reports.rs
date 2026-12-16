@@ -1,5 +1,8 @@
-use crate::recipe::VolumeRecipe;
-use havex_geom::{GridDiffResult, TinVolumeResult};
+use crate::recipe::{MultiSeamSrRecipe, OverdigRecipe, VolumeRecipe};
+use havex_geom::{
+    GridDiffResult, MultiSeamGeomResult, OverdigGeomResult, SeamGeomResult, SeamWarning,
+    SeamWarningSeverity, TinVolumeResult,
+};
 use serde::{Deserialize, Serialize};
 
 /// Single row of a Cut/Fill volume report (global surface comparison, per-block boundary, or `TOTAL`).
@@ -87,6 +90,195 @@ pub struct VolumeReport {
     pub recipe: VolumeRecipe,
     pub rows: Vec<VolumeRowReport>,
     pub total: VolumeRowReport,
+    pub grid_sanity: Option<GridSanitySummary>,
+    pub elapsed_ms: f64,
+}
+
+/// Engineering warning severity level for calculation reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Severity {
+    Info,
+    Warning,
+    HardWarning,
+}
+
+impl From<SeamWarningSeverity> for Severity {
+    fn from(value: SeamWarningSeverity) -> Self {
+        match value {
+            SeamWarningSeverity::Warning => Self::Warning,
+            SeamWarningSeverity::HardWarning => Self::HardWarning,
+        }
+    }
+}
+
+/// Structured engineering warning emitted by Multi-Seam SR or spatial QA checks.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EngineeringWarning {
+    pub severity: Severity,
+    pub code: String,
+    pub message: String,
+    pub affected_area_m2: f64,
+}
+
+impl From<SeamWarning> for EngineeringWarning {
+    fn from(w: SeamWarning) -> Self {
+        Self {
+            severity: w.severity.into(),
+            code: w.code,
+            message: w.message,
+            affected_area_m2: w.affected_area_m2,
+        }
+    }
+}
+
+/// Format an optional Stripping Ratio (`BCM/ton`), returning `"N/A"` when `None` or non-finite (`DEC-007`).
+pub fn format_sr(sr: Option<f64>) -> String {
+    match sr {
+        Some(v) if v.is_finite() => format!("{v:.6}"),
+        _ => "N/A".to_string(),
+    }
+}
+
+/// Per-seam analytical breakdown in a Multi-Seam SR report.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SeamReport {
+    pub seam_name: String,
+    pub sg: f64,
+    pub recovery: f64,
+    pub cot_m: f64,
+    pub coal_volume_bcm: f64,
+    pub coal_tonnage_mt: f64,
+    pub coal_area_m2: f64,
+    pub below_cot_bcm: f64,
+    pub below_cot_area_m2: f64,
+    pub seam_covered_area_m2: f64,
+    pub seam_uncovered_area_m2: f64,
+    pub inverted_area_m2: f64,
+    pub overlap_clamped_area_m2: f64,
+}
+
+impl From<SeamGeomResult> for SeamReport {
+    fn from(s: SeamGeomResult) -> Self {
+        Self {
+            seam_name: s.name,
+            sg: s.sg,
+            recovery: s.recovery,
+            cot_m: s.cot,
+            coal_volume_bcm: s.coal_volume_bcm,
+            coal_tonnage_mt: s.coal_tonnage_mt,
+            coal_area_m2: s.coal_area_m2,
+            below_cot_bcm: s.below_cot_volume_bcm,
+            below_cot_area_m2: s.below_cot_area_m2,
+            seam_covered_area_m2: s.seam_covered_area_m2,
+            seam_uncovered_area_m2: s.seam_uncovered_area_m2,
+            inverted_area_m2: s.inverted_area_m2,
+            overlap_clamped_area_m2: s.overlap_clamped_area_m2,
+        }
+    }
+}
+
+/// Multi-Seam SR summary for a single evaluation zone (`GLOBAL`, per-boundary block, or `TOTAL`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MultiSeamSrBlockReport {
+    pub label: String,
+    pub total_excavation_bcm: f64,
+    pub total_coal_bcm: f64,
+    pub total_coal_ton: f64,
+    pub waste_bcm: f64,
+    pub stripping_ratio: Option<f64>,
+    pub global_covered_area_m2: f64,
+    pub cut_footprint_area_m2: f64,
+    pub boundary_area_m2: Option<f64>,
+    pub global_uncovered_area_m2: f64,
+    pub seams: Vec<SeamReport>,
+    pub warnings: Vec<EngineeringWarning>,
+}
+
+impl MultiSeamSrBlockReport {
+    /// Convert a `MultiSeamGeomResult` into a labeled report block.
+    pub fn from_result(label: impl Into<String>, r: MultiSeamGeomResult) -> Self {
+        Self {
+            label: label.into(),
+            total_excavation_bcm: r.total_excavation_bcm,
+            total_coal_bcm: r.total_coal_bcm,
+            total_coal_ton: r.total_coal_ton,
+            waste_bcm: r.waste_bcm,
+            stripping_ratio: r.stripping_ratio,
+            global_covered_area_m2: r.global_covered_area_m2,
+            cut_footprint_area_m2: r.cut_footprint_area_m2,
+            boundary_area_m2: r.boundary_area_m2,
+            global_uncovered_area_m2: r.global_uncovered_area_m2,
+            seams: r.seams.into_iter().map(SeamReport::from).collect(),
+            warnings: r
+                .warnings
+                .into_iter()
+                .map(EngineeringWarning::from)
+                .collect(),
+        }
+    }
+}
+
+/// Complete serializable Multi-Seam Stripping Ratio report (single-zone or `--per-boundary` + `TOTAL`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MultiSeamSrReport {
+    pub recipe: MultiSeamSrRecipe,
+    pub rows: Vec<MultiSeamSrBlockReport>,
+    pub total: MultiSeamSrBlockReport,
+    pub elapsed_ms: f64,
+}
+
+/// Single row of an Overdig / On-Grade / Underdig report (`GLOBAL`, per-boundary block, or `TOTAL`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OverdigRowReport {
+    pub label: String,
+    pub tolerance_m: f64,
+    pub overdig_area_m2: f64,
+    pub overdig_volume_bcm: f64,
+    pub overdig_excess_beyond_tol_bcm: f64,
+    pub on_grade_area_m2: f64,
+    pub on_grade_net_volume_bcm: f64,
+    pub underdig_area_m2: f64,
+    pub underdig_volume_bcm: f64,
+    pub underdig_excess_beyond_tol_bcm: f64,
+    pub covered_area_m2: f64,
+    pub boundary_area_m2: Option<f64>,
+    pub uncovered_area_m2: f64,
+    pub min_dz_m: Option<f64>,
+    pub max_dz_m: Option<f64>,
+    pub mean_dz_m: Option<f64>,
+}
+
+impl OverdigRowReport {
+    /// Convert an `OverdigGeomResult` into a labeled report row.
+    pub fn from_result(label: impl Into<String>, r: OverdigGeomResult) -> Self {
+        Self {
+            label: label.into(),
+            tolerance_m: r.tolerance_m,
+            overdig_area_m2: r.overdig_area_m2,
+            overdig_volume_bcm: r.overdig_volume_bcm,
+            overdig_excess_beyond_tol_bcm: r.overdig_excess_beyond_tol_bcm,
+            on_grade_area_m2: r.on_grade_area_m2,
+            on_grade_net_volume_bcm: r.on_grade_net_volume_bcm,
+            underdig_area_m2: r.underdig_area_m2,
+            underdig_volume_bcm: r.underdig_volume_bcm,
+            underdig_excess_beyond_tol_bcm: r.underdig_excess_beyond_tol_bcm,
+            covered_area_m2: r.covered_area_m2,
+            boundary_area_m2: r.boundary_area_m2,
+            uncovered_area_m2: r.uncovered_area_m2,
+            min_dz_m: r.min_dz_m,
+            max_dz_m: r.max_dz_m,
+            mean_dz_m: r.mean_dz_m,
+        }
+    }
+}
+
+/// Complete serializable Overdig / Underdig report (single-row or `--per-boundary` + `TOTAL`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OverdigReport {
+    pub recipe: OverdigRecipe,
+    pub rows: Vec<OverdigRowReport>,
+    pub total: OverdigRowReport,
     pub grid_sanity: Option<GridSanitySummary>,
     pub elapsed_ms: f64,
 }
