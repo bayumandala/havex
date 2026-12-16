@@ -1,0 +1,13 @@
+[package]
+name = "havex-cli"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+havex-domain.workspace = true
+havex-io.workspace = true
+clap.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

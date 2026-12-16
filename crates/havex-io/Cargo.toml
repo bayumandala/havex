@@ -1,0 +1,13 @@
+[package]
+name = "havex-io"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+havex-geom.workspace = true
+havex-domain.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

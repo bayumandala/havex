@@ -1,0 +1,11 @@
+[package]
+name = "havex-geom"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true
