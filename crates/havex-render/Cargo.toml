@@ -4,6 +4,16 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+havex-geom.workspace = true
+havex-domain.workspace = true
+thiserror.workspace = true
+wgpu.workspace = true
+bytemuck.workspace = true
+glam.workspace = true
+pollster.workspace = true
+
+[dev-dependencies]
+naga.workspace = true
 
 [lints]
 workspace = true
