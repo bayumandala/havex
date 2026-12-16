@@ -19,8 +19,9 @@ pub use multi_seam::{MultiSeamConfig, OverdigConfig, SeamSpec};
 pub use project::{CrsInfo, Project};
 pub use recipe::{
     BenchmarkRecipe, BoundarySelection, ContourConfig, ContourRecipe, EdgeLengthMode,
-    MultiSeamSrRecipe, OverdigRecipe, SanitizeConfig, SanitizeRecipe, TinBuildConfig,
-    TinBuildRecipe, VolumeConfig, VolumeRecipe, ZAggregationRule,
+    LayerAuditRecipe, MultiSeamSrRecipe, OverdigRecipe, SanitizeConfig, SanitizeRecipe,
+    SectionLineConfig, TinBuildConfig, TinBuildRecipe, VolumeConfig, VolumeRecipe,
+    ZAggregationRule,
 };
 pub use reports::{
     format_sr, ContourSummary, EngineeringWarning, GridSanitySummary, MultiSeamSrBlockReport,

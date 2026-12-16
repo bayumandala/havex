@@ -23,12 +23,20 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
             action.import_boundary = true;
         }
     });
+    let has_data = !state.surfaces.is_empty() || !state.boundaries.is_empty();
     ui.horizontal_wrapped(|ui| {
         if ui.button("Fit Bounds").clicked() {
             action.fit_bounds = true;
         }
         if ui.button("Evict Hidden VRAM").clicked() {
             action.evict_hidden = true;
+        }
+        if ui
+            .add_enabled(has_data, egui::Button::new("Unload All"))
+            .on_hover_text("Unload all imported surfaces and boundaries")
+            .clicked()
+        {
+            state.unload_all();
         }
     });
 
@@ -53,9 +61,24 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
         .collect();
 
     let mut dirty_surface_ids: Vec<String> = Vec::new();
+    let mut edge_trim_updates: Vec<(String, bool, f64, bool, bool)> = Vec::new();
     let mut crop_updates: Vec<(String, bool, Option<String>, BoundarySelection)> = Vec::new();
     let mut dirty_boundary_ids: Vec<String> = Vec::new();
+    let mut unload_surface_ids: Vec<String> = Vec::new();
+    let mut unload_boundary_ids: Vec<String> = Vec::new();
     let mut pick_boundary_target: Option<String> = None;
+    let mut extract_own_polygons_target: Option<String> = None;
+    let mut commit_pick = false;
+    let mut cancel_pick = false;
+
+    let active_pick_state: Option<(String, usize)> = match &state.interaction_mode {
+        InteractionMode::PickBoundary {
+            target_surface_id,
+            selected_feature_ids,
+            ..
+        } => Some((target_surface_id.clone(), selected_feature_ids.len())),
+        _ => None,
+    };
 
     egui::ScrollArea::vertical().show(ui, |ui| {
         ui.heading("Surfaces");
@@ -65,9 +88,11 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
 
         for surf in &mut state.surfaces {
             let mut changed = false;
+            let mut edge_trim_changed = false;
             let mut crop_changed = false;
             let tri_count = surf.active_tin().triangles.len();
             let base_tris = surf.base_tin.triangles.len();
+            let area_m2 = surf.active_area_2d_m2;
             let (is_resident, vram_bytes) = state
                 .mesh_manager
                 .get(&surf.id)
@@ -82,6 +107,13 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
                         }
                         ui.strong(&surf.name);
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .small_button("Unload")
+                                .on_hover_text("Unload this surface from workspace & VRAM")
+                                .clicked()
+                            {
+                                unload_surface_ids.push(surf_id.clone());
+                            }
                             let badge = if is_resident {
                                 format!("GPU {:.1} MB", vram_bytes as f64 / (1024.0 * 1024.0))
                             } else {
@@ -91,10 +123,10 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
                         });
                     });
 
-                    ui.small(if surf.crop_enabled && surf.cropped_tin.is_some() {
-                        format!("Triangles: {tri_count} (cropped from {base_tris})")
+                    ui.small(if tri_count != base_tris {
+                        format!("Triangles: {tri_count} / {base_tris} | Area: {area_m2:.1} m²")
                     } else {
-                        format!("Triangles: {tri_count}")
+                        format!("Triangles: {tri_count} | Area: {area_m2:.1} m²")
                     });
 
                     egui::CollapsingHeader::new("Display & Style")
@@ -115,6 +147,12 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
                                 }
                                 if ui.checkbox(&mut surf.show_contours, "Contours").changed() {
                                     changed = true;
+                                }
+                                if !surf.texts.is_empty() {
+                                    ui.checkbox(
+                                        &mut surf.show_texts,
+                                        format!("Text ({})", surf.texts.len()),
+                                    );
                                 }
                             });
 
@@ -288,12 +326,66 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
                                 });
                             }
 
-                            if !boundary_options.is_empty() {
-                                ui.separator();
-                                ui.horizontal(|ui| {
+                            ui.separator();
+                            ui.horizontal_wrapped(|ui| {
+                                if ui
+                                    .checkbox(&mut surf.max_edge_enabled, "Trim Long Edges")
+                                    .on_hover_text(
+                                        "Remove long bridge triangles (equivalent to Minescape Max Side Length)",
+                                    )
+                                    .changed()
+                                {
+                                    edge_trim_changed = true;
+                                }
+                                if surf.max_edge_enabled {
+                                    ui.label("Max (m):");
+                                    let dv = ui.add(
+                                        egui::DragValue::new(&mut surf.max_edge_length_m)
+                                            .speed(1.0)
+                                            .range(0.5..=5000.0),
+                                    );
+                                    if dv.drag_stopped() || dv.lost_focus() {
+                                        edge_trim_changed = true;
+                                    }
+                                    if ui.small_button("Apply").clicked() {
+                                        edge_trim_changed = true;
+                                    }
+                                }
+                            });
+                            if surf.max_edge_enabled {
+                                ui.horizontal_wrapped(|ui| {
                                     if ui
-                                        .checkbox(&mut surf.crop_enabled, "Crop to Boundary")
+                                        .checkbox(&mut surf.max_edge_boundary_only, "Boundary peel")
+                                        .on_hover_text(
+                                            "Peel only exterior bridge triangles without punching interior holes",
+                                        )
                                         .changed()
+                                    {
+                                        edge_trim_changed = true;
+                                    }
+                                    if ui
+                                        .checkbox(
+                                            &mut surf.max_edge_preserve_breaklines,
+                                            "Keep breaklines",
+                                        )
+                                        .on_hover_text(
+                                            "Do not trim edges belonging to breakline strings",
+                                        )
+                                        .changed()
+                                    {
+                                        edge_trim_changed = true;
+                                    }
+                                });
+                            }
+
+                            let can_extract_own = surf.source_path.is_some();
+                            if !boundary_options.is_empty() || can_extract_own {
+                                ui.separator();
+                                ui.horizontal_wrapped(|ui| {
+                                    if !boundary_options.is_empty()
+                                        && ui
+                                            .checkbox(&mut surf.crop_enabled, "Crop to Boundary")
+                                            .changed()
                                     {
                                         if surf.crop_enabled
                                             && surf.crop_boundary_layer_id.is_none()
@@ -311,9 +403,19 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
                                         }
                                         crop_changed = true;
                                     }
+                                    if can_extract_own
+                                        && ui
+                                            .small_button("Crop from Own Polygons")
+                                            .on_hover_text(
+                                                "Extract closed polygons embedded in this surface's source file, then choose All or Pick specific polygons",
+                                            )
+                                            .clicked()
+                                    {
+                                        extract_own_polygons_target = Some(surf.id.clone());
+                                    }
                                 });
 
-                                if surf.crop_enabled {
+                                if surf.crop_enabled && !boundary_options.is_empty() {
                                     let bnd_label = surf
                                         .crop_boundary_layer_id
                                         .as_deref()
@@ -324,7 +426,7 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
                                                 .map(|(_, n, _)| n.as_str())
                                         })
                                         .unwrap_or("(Select Boundary)");
-                                    ui.horizontal(|ui| {
+                                    ui.horizontal_wrapped(|ui| {
                                         egui::ComboBox::from_id_salt("crop_bnd")
                                             .selected_text(bnd_label)
                                             .show_ui(ui, |ui| {
@@ -345,10 +447,14 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
                                                     }
                                                 }
                                             });
-                                        if ui.button("Pick").clicked() {
-                                            pick_boundary_target = Some(surf.id.clone());
-                                        }
-                                        if ui.button("All").clicked() {
+                                        let is_picking_this = active_pick_state
+                                            .as_ref()
+                                            .is_some_and(|(sid, _)| sid == &surf.id);
+                                        if ui
+                                            .button("All")
+                                            .on_hover_text("Crop using all polygons in this boundary layer")
+                                            .clicked()
+                                        {
                                             if let Some(ref bid) = surf.crop_boundary_layer_id {
                                                 surf.crop_selection =
                                                     BoundarySelection::AllInLayer {
@@ -357,14 +463,73 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
                                                 crop_changed = true;
                                             }
                                         }
+                                        if ui
+                                            .selectable_label(is_picking_this, "Pick")
+                                            .on_hover_text(
+                                                "Click 1 or more polygons in 3D viewport to toggle, then press Enter to apply",
+                                            )
+                                            .clicked()
+                                        {
+                                            pick_boundary_target = Some(surf.id.clone());
+                                        }
+                                        if let Some((sid, sel_count)) = &active_pick_state {
+                                            if sid == &surf.id {
+                                                if ui
+                                                    .add_enabled(
+                                                        *sel_count > 0,
+                                                        egui::Button::new(format!(
+                                                            "Apply ({sel_count})"
+                                                        )),
+                                                    )
+                                                    .on_hover_text("Apply crop to selected polygons (Enter)")
+                                                    .clicked()
+                                                {
+                                                    commit_pick = true;
+                                                }
+                                                if ui
+                                                    .small_button("Cancel")
+                                                    .on_hover_text("Cancel polygon picking (Esc)")
+                                                    .clicked()
+                                                {
+                                                    cancel_pick = true;
+                                                }
+                                            }
+                                        }
                                     });
+                                    let sel_summary = match &surf.crop_selection {
+                                        BoundarySelection::AllInLayer { .. } => {
+                                            "Selection: All polygons".to_string()
+                                        }
+                                        BoundarySelection::SelectedFeatures {
+                                            feature_ids, ..
+                                        } => format!(
+                                            "Selection: {} polygon(s) ({})",
+                                            feature_ids.len(),
+                                            feature_ids
+                                                .iter()
+                                                .take(6)
+                                                .map(|id| format!("#{id}"))
+                                                .collect::<Vec<_>>()
+                                                .join(", ")
+                                        ),
+                                        BoundarySelection::None => "Selection: None".to_string(),
+                                    };
+                                    ui.small(sel_summary);
                                 }
                             }
                         });
                 });
             });
 
-            if crop_changed {
+            if edge_trim_changed {
+                edge_trim_updates.push((
+                    surf.id.clone(),
+                    surf.max_edge_enabled,
+                    surf.max_edge_length_m,
+                    surf.max_edge_preserve_breaklines,
+                    surf.max_edge_boundary_only,
+                ));
+            } else if crop_changed {
                 crop_updates.push((
                     surf.id.clone(),
                     surf.crop_enabled,
@@ -380,25 +545,63 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
             ui.add_space(6.0);
             ui.heading("Boundaries");
             for bnd in &mut state.boundaries {
-                ui.horizontal(|ui| {
-                    if ui.checkbox(&mut bnd.visible, &bnd.name).changed() {
-                        dirty_boundary_ids.push(bnd.id.clone());
-                    }
-                    ui.small(format!("({} poly)", bnd.features.len()));
+                let bnd_id = bnd.id.clone();
+                ui.push_id(&bnd_id, |ui| {
+                    ui.horizontal(|ui| {
+                        if ui.checkbox(&mut bnd.visible, &bnd.name).changed() {
+                            dirty_boundary_ids.push(bnd_id.clone());
+                        }
+                        ui.small(format!("({} poly)", bnd.features.len()));
+                        if !bnd.texts.is_empty() {
+                            ui.checkbox(&mut bnd.show_texts, format!("Text ({})", bnd.texts.len()));
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .small_button("Unload")
+                                .on_hover_text("Unload this boundary layer")
+                                .clicked()
+                            {
+                                unload_boundary_ids.push(bnd_id.clone());
+                            }
+                        });
+                    });
                 });
             }
         }
     });
 
+    if let Some(target_id) = extract_own_polygons_target {
+        if let Err(err) = state.extract_own_polygons_for_surface(&target_id) {
+            state.last_error = Some(err.to_string());
+        }
+    }
+
     if let Some(target_id) = pick_boundary_target {
-        state.interaction_mode = InteractionMode::PickBoundary {
-            target_surface_id: target_id,
-        };
-        state.status_message = "Click inside a boundary polygon in the 3D viewport to crop.".into();
+        if let Err(err) = state.begin_pick_boundary_for_surface(&target_id) {
+            state.last_error = Some(err.to_string());
+        }
+    }
+
+    if commit_pick {
+        if let Err(err) = state.commit_pick_boundary() {
+            state.last_error = Some(err.to_string());
+        }
+    }
+
+    if cancel_pick {
+        state.cancel_pick_boundary();
     }
 
     for id in dirty_surface_ids {
         if let Err(err) = state.sync_surface_layer(&id) {
+            state.last_error = Some(err.to_string());
+        }
+    }
+
+    for (surf_id, enabled, max_len, preserve_bl, boundary_only) in edge_trim_updates {
+        if let Err(err) =
+            state.apply_surface_edge_filter(&surf_id, enabled, max_len, preserve_bl, boundary_only)
+        {
             state.last_error = Some(err.to_string());
         }
     }
@@ -411,6 +614,18 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
 
     for id in dirty_boundary_ids {
         if let Err(err) = state.sync_boundary_layer(&id) {
+            state.last_error = Some(err.to_string());
+        }
+    }
+
+    for id in unload_surface_ids {
+        if let Err(err) = state.unload_surface(&id) {
+            state.last_error = Some(err.to_string());
+        }
+    }
+
+    for id in unload_boundary_ids {
+        if let Err(err) = state.unload_boundary(&id) {
             state.last_error = Some(err.to_string());
         }
     }

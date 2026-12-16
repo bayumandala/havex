@@ -234,7 +234,9 @@ fn background_worker_completes_volume_and_cancels_cleanly_without_deadlock() {
             result: Box::new(JobResult::CutFillComputed {
                 top_name: String::new(),
                 bottom_name: String::new(),
+                rows: Vec::new(),
                 result: Default::default(),
+                overlap_warnings: Vec::new(),
                 elapsed_ms: 0.0,
             }),
         }
@@ -347,4 +349,136 @@ fn background_worker_e2e_multi_seam_sr_na_overdig_and_section_slice() {
     assert_eq!(sec_disp.result.seams.len(), 1);
     assert!((sec_disp.result.seams[0].covered_length_m - 50.0).abs() < 1e-6);
     assert!((sec_disp.result.seams[0].cross_sectional_area_m2 - 100.0).abs() < 1e-6);
+}
+
+#[test]
+fn manual_volume_boundary_pick_per_polygon_and_overlap_warning() {
+    use havex_app::state::VolumeCalcTab;
+    use havex_geom::{BoundaryFeature, BoundaryPolygon, Vec2};
+
+    let make_feat = |id: u32, label: &str, x0: f64, y0: f64, x1: f64, y1: f64| {
+        let poly = BoundaryPolygon {
+            exterior: vec![
+                Vec2::new(x0, y0),
+                Vec2::new(x1, y0),
+                Vec2::new(x1, y1),
+                Vec2::new(x0, y1),
+            ],
+            holes: Vec::new(),
+        };
+        let aabb = poly.aabb().unwrap();
+        let area_2d = poly.area_2d();
+        BoundaryFeature {
+            id,
+            label: label.to_string(),
+            source_layer: "BLOCKS".to_string(),
+            polygon: poly,
+            aabb,
+            area_2d,
+            exterior_z: Vec::new(),
+            holes_z: Vec::new(),
+        }
+    };
+
+    let mut state = AppState::new();
+    let topo_id = state
+        .add_surface_tin(
+            "Topo",
+            build_plane_tin(UTM_E, UTM_N, 100.0, |_, _| 120.0),
+            None,
+        )
+        .unwrap();
+    let base_id = state
+        .add_surface_tin(
+            "Base",
+            build_plane_tin(UTM_E, UTM_N, 100.0, |_, _| 100.0),
+            None,
+        )
+        .unwrap();
+
+    // Adjacent blocks (#1: [0..40, 0..50], #2: [40..80, 0..50]) + overlapping block (#3: [30..70, 10..60]).
+    let f1 = make_feat(1, "BLK_A", UTM_E, UTM_N, UTM_E + 40.0, UTM_N + 50.0);
+    let f2 = make_feat(2, "BLK_B", UTM_E + 40.0, UTM_N, UTM_E + 80.0, UTM_N + 50.0);
+    let f3 = make_feat(
+        3,
+        "BLK_OVERLAP",
+        UTM_E + 30.0,
+        UTM_N + 10.0,
+        UTM_E + 70.0,
+        UTM_N + 60.0,
+    );
+    state
+        .add_boundary_features("Blocks", vec![f1, f2, f3], None)
+        .unwrap();
+
+    state.volume.cut_fill_top_id = Some(topo_id);
+    state.volume.cut_fill_bottom_id = Some(base_id);
+
+    // 1. Pick adjacent polygons #1 and #2 -> commit -> rename -> NO overlap warning.
+    state
+        .begin_pick_volume_boundary(VolumeCalcTab::CutFill)
+        .unwrap();
+    let hit1 = state
+        .toggle_pick_volume_boundary_xy(Vec2::new(UTM_E + 10.0, UTM_N + 10.0))
+        .unwrap();
+    assert_eq!(hit1.map(|(_, id, sel)| (id, sel)), Some((1, true)));
+    let hit2 = state
+        .toggle_pick_volume_boundary_xy(Vec2::new(UTM_E + 60.0, UTM_N + 5.0))
+        .unwrap();
+    assert_eq!(hit2.map(|(_, id, sel)| (id, sel)), Some((2, true)));
+    assert!(state.commit_pick_volume_boundary().unwrap());
+    assert_eq!(state.interaction_mode, InteractionMode::Navigate);
+
+    let entries = &mut state.volume.cut_fill_boundaries.entries;
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].feature_id, 1);
+    assert_eq!(entries[0].name, "BLK_A");
+    assert_eq!(entries[1].feature_id, 2);
+    assert_eq!(entries[1].name, "BLK_B");
+    entries[0].name = "Pit North".to_string();
+    entries[1].name = "Pit South".to_string();
+
+    assert!(state
+        .detect_volume_boundary_overlaps(VolumeCalcTab::CutFill)
+        .is_empty());
+
+    state.compute_cut_fill_sync().unwrap();
+    let disp = state.volume.last_cut_fill.as_ref().unwrap();
+    assert!(disp.overlap_warnings.is_empty());
+    assert_eq!(disp.rows.len(), 2);
+    assert_eq!(disp.rows[0].name, "Pit North");
+    assert_eq!(disp.rows[1].name, "Pit South");
+    // Each 40x50x20 m block = 40,000 BCM; total = 80,000 BCM.
+    assert!((disp.rows[0].result.cut_volume_bcm - 40_000.0).abs() < 1e-6);
+    assert!((disp.rows[1].result.cut_volume_bcm - 40_000.0).abs() < 1e-6);
+    assert!((disp.result.cut_volume_bcm - 80_000.0).abs() < 1e-6);
+
+    // 2. Pick overlapping polygon #3 -> existing custom names preserved, overlap warning emitted, all 3 still calculated.
+    state
+        .begin_pick_volume_boundary(VolumeCalcTab::CutFill)
+        .unwrap();
+    let hit3 = state
+        .toggle_pick_volume_boundary_xy(Vec2::new(UTM_E + 50.0, UTM_N + 55.0))
+        .unwrap();
+    assert_eq!(hit3.map(|(_, id, sel)| (id, sel)), Some((3, true)));
+    assert!(state.commit_pick_volume_boundary().unwrap());
+    assert_eq!(state.volume.cut_fill_boundaries.entries.len(), 3);
+    assert_eq!(
+        state.volume.cut_fill_boundaries.entries[0].name,
+        "Pit North"
+    );
+    assert_eq!(
+        state.volume.cut_fill_boundaries.entries[1].name,
+        "Pit South"
+    );
+
+    let warnings = state.detect_volume_boundary_overlaps(VolumeCalcTab::CutFill);
+    assert_eq!(warnings.len(), 2); // #3 overlaps both #1 and #2
+
+    state.compute_cut_fill_sync().unwrap();
+    let disp2 = state.volume.last_cut_fill.as_ref().unwrap();
+    assert_eq!(disp2.overlap_warnings.len(), 2);
+    assert_eq!(disp2.rows.len(), 3);
+    assert!((disp2.rows[2].result.cut_volume_bcm - 40_000.0).abs() < 1e-6);
+    assert!((disp2.result.cut_volume_bcm - 120_000.0).abs() < 1e-6);
 }

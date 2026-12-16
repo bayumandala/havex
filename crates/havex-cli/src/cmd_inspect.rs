@@ -2,9 +2,9 @@ use clap::{Args, ValueEnum};
 use havex_domain::{SanitizeConfig, ZAggregationRule};
 use havex_geom::BoundaryFeature;
 use havex_io::{
-    extract_boundary_features_with_mode, read_ascii_file, read_dxf_file, sanitize_raw_data,
-    AsciiFormatConfig, BoundaryHoleMode, Delimiter, DiagnosticReport, DxfReadOptions, IoError,
-    RawImportData,
+    extract_boundary_features_with_mode, read_ascii_file, read_dgn_file, read_dxf_file,
+    sanitize_raw_data, AsciiFormatConfig, BoundaryHoleMode, Delimiter, DgnReadOptions,
+    DiagnosticReport, DxfReadOptions, IoError, RawImportData,
 };
 use serde::Serialize;
 use std::fs;
@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 pub enum InputFormat {
     Auto,
     Dxf,
+    Dgn,
     Csv,
     Dat,
 }
@@ -299,6 +300,7 @@ pub(crate) fn load_input(
     };
     match resolved {
         InputFormat::Dxf => read_dxf_file(path, &DxfReadOptions { bulge_chord_error }),
+        InputFormat::Dgn => read_dgn_file(path, &DgnReadOptions::default()),
         InputFormat::Csv | InputFormat::Auto => {
             let mut cfg = AsciiFormatConfig::csv_xyz();
             ascii_overrides.apply_to(&mut cfg);
@@ -319,6 +321,7 @@ fn infer_format(path: &Path) -> InputFormat {
         .map(|s| s.to_ascii_lowercase());
     match ext.as_deref() {
         Some("dxf") => InputFormat::Dxf,
+        Some("dgn") => InputFormat::Dgn,
         Some("dat") => InputFormat::Dat,
         _ => InputFormat::Csv,
     }

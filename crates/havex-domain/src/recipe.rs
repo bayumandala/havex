@@ -57,6 +57,8 @@ impl Default for SanitizeConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SanitizeRecipe {
     pub source_path: String,
+    #[serde(default)]
+    pub source_sha256: Option<String>,
     pub imported_at_unix: u64,
     pub config: SanitizeConfig,
 }
@@ -112,6 +114,8 @@ impl Default for TinBuildConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TinBuildRecipe {
     pub source_path: String,
+    #[serde(default)]
+    pub source_sha256: Option<String>,
     pub built_at_unix: u64,
     pub sanitize: Option<SanitizeConfig>,
     pub config: TinBuildConfig,
@@ -190,4 +194,46 @@ pub struct ContourRecipe {
     pub source_path: String,
     pub generated_at_unix: u64,
     pub config: ContourConfig,
+}
+
+fn default_vertical_exaggeration() -> f64 {
+    1.0
+}
+
+/// Stored 2D cross-section line/polyline configuration inside `project.json`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SectionLineConfig {
+    pub id: String,
+    pub name: String,
+    /// Ordered 2D UTM coordinates `[Easting, Northing]` defining the section line/polyline.
+    pub vertices: Vec<[f64; 2]>,
+    /// Explicit vertical exaggeration factor (default `1.0` for locked 1:1 ratio).
+    #[serde(default = "default_vertical_exaggeration")]
+    pub vertical_exaggeration: f64,
+    /// Optional layer IDs included in this cross-section view.
+    #[serde(default)]
+    pub surface_layer_ids: Vec<String>,
+}
+
+/// Unified audit recipe attached to derived layers in `project.json` (PRD 7.3).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct LayerAuditRecipe {
+    #[serde(default)]
+    pub source_path: Option<String>,
+    #[serde(default)]
+    pub source_sha256: Option<String>,
+    #[serde(default)]
+    pub imported_at_unix: Option<u64>,
+    #[serde(default)]
+    pub sanitize: Option<SanitizeRecipe>,
+    #[serde(default)]
+    pub tin_build: Option<TinBuildRecipe>,
+    #[serde(default)]
+    pub volume: Option<VolumeRecipe>,
+    #[serde(default)]
+    pub multi_seam_sr: Option<MultiSeamSrRecipe>,
+    #[serde(default)]
+    pub overdig: Option<OverdigRecipe>,
+    #[serde(default)]
+    pub contour: Option<ContourRecipe>,
 }

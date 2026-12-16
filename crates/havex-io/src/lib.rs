@@ -3,10 +3,13 @@
 pub mod ascii_reader;
 pub mod benchmark_io;
 pub mod csv_writer;
+pub mod dgn_reader;
 pub mod diagnostics;
 pub mod dxf_reader;
 pub mod dxf_writer;
 pub mod error;
+pub mod hvxbin;
+pub mod project_io;
 pub mod sanitize;
 
 pub use ascii_reader::{
@@ -18,8 +21,14 @@ pub use benchmark_io::{
     write_benchmark_report_markdown_writer,
 };
 pub use csv_writer::{
-    write_multi_seam_sr_csv, write_multi_seam_sr_csv_writer, write_overdig_report_csv,
-    write_overdig_report_csv_writer, write_volume_report_csv, write_volume_report_csv_writer,
+    write_batch_sections_csv, write_batch_sections_csv_writer, write_multi_seam_sr_csv,
+    write_multi_seam_sr_csv_writer, write_overdig_report_csv, write_overdig_report_csv_writer,
+    write_section_csv, write_section_csv_writer, write_volume_report_csv,
+    write_volume_report_csv_writer,
+};
+pub use dgn_reader::{
+    inspect_dgn_bytes, inspect_dgn_file, read_dgn_bytes, read_dgn_file, DgnFileSummary,
+    DgnLayerSummary, DgnReadOptions, MINCOM_DGN_SIGNATURE,
 };
 pub use diagnostics::{
     DiagnosticIssue, DiagnosticReport, LayerStats, QuarantinedPoint, Severity,
@@ -30,9 +39,22 @@ pub use dxf_reader::{
 };
 pub use dxf_writer::{
     extract_boundary_features, extract_boundary_features_with_mode, extract_boundary_polygon,
-    write_contours_dxf, write_contours_dxf_writer, write_tin_dxf_3dface,
+    write_batch_sections_dxf, write_batch_sections_dxf_writer, write_contours_dxf,
+    write_contours_dxf_with_mode, write_contours_dxf_with_mode_writer, write_contours_dxf_writer,
+    write_section_dxf, write_section_dxf_writer, write_tin_dxf_3dface,
     write_tin_dxf_3dface_with_breaklines, write_tin_dxf_3dface_with_breaklines_writer,
-    write_tin_dxf_3dface_writer, BoundaryHoleMode,
+    write_tin_dxf_3dface_writer, BoundaryHoleMode, ContourDxfMode, SectionDxfMode,
+    SectionDxfOptions,
 };
 pub use error::IoError;
+pub use hvxbin::{
+    read_hvxbin_file, read_hvxbin_reader, write_hvxbin_file, write_hvxbin_file_with_options,
+    write_hvxbin_writer, HvxBinData, HvxBinHeader, HvxGeometry, HvxGeometryKind,
+    DEFAULT_ZSTD_LEVEL, FLAG_HAS_BREAKLINES, FLAG_HAS_PART_OFFSETS, FLAG_ZSTD_COMPRESSED,
+    HVXBIN_HEADER_SIZE, HVXBIN_MAGIC, HVXBIN_SCHEMA_VERSION,
+};
+pub use project_io::{
+    compute_bytes_sha256, compute_file_sha256, load_project, save_project, ProjectBundle,
+    PROJECT_DIAGNOSTICS_DIR, PROJECT_LAYERS_DIR, PROJECT_MANIFEST_FILE,
+};
 pub use sanitize::{sanitize_raw_data, SanitizedData};

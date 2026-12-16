@@ -35,7 +35,14 @@ eframe = "0.38"
 egui-wgpu = "0.38"
 egui_dock = "0.23"
 rfd = "0.18"
+zstd = "0.13"
+sha2 = "0.10"
 
 [workspace.lints.clippy]
 unwrap_used = "deny"
 expect_used = "deny"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

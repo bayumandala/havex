@@ -1,7 +1,8 @@
 use crate::dxf_reader::RawImportData;
 use crate::error::IoError;
 use havex_geom::{
-    Aabb2, BoundaryFeature, BoundaryPolygon, ContourPolyline, LocalFrame, TinMesh, Vec2, Vec3,
+    Aabb2, BatchSectionItem, BoundaryFeature, BoundaryPolygon, ContourPolyline, LocalFrame,
+    SurfaceSectionProfile, TinMesh, Vec2, Vec3,
 };
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -104,6 +105,16 @@ pub fn write_tin_dxf_3dface_with_breaklines_writer<W: Write>(
     Ok(())
 }
 
+/// DXF entity representation for exported elevation contours (`DEC-005`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ContourDxfMode {
+    /// 2D `LWPOLYLINE` with elevation in group code `38` (DXF R2000 / `AC1015`).
+    #[default]
+    LwPolyline,
+    /// Classic 3D `POLYLINE` + `VERTEX` + `SEQEND` with explicit `Z` per vertex (DXF R12 / `AC1009`).
+    Polyline3D,
+}
+
 /// Export contour polylines to an ASCII DXF file (`LWPOLYLINE` entities with group code `38`
 /// elevation and major/minor layer separation, formatted to 6 decimal places per `DEC-005`).
 pub fn write_contours_dxf(
@@ -112,17 +123,51 @@ pub fn write_contours_dxf(
     major_layer: &str,
     minor_layer: &str,
 ) -> Result<(), IoError> {
+    write_contours_dxf_with_mode(
+        path,
+        contours,
+        major_layer,
+        minor_layer,
+        ContourDxfMode::LwPolyline,
+    )
+}
+
+/// Export contour polylines to an ASCII DXF file using the selected [`ContourDxfMode`].
+pub fn write_contours_dxf_with_mode(
+    path: &Path,
+    contours: &[ContourPolyline],
+    major_layer: &str,
+    minor_layer: &str,
+    mode: ContourDxfMode,
+) -> Result<(), IoError> {
     let file = File::create(path)?;
     let writer = BufWriter::with_capacity(256 * 1024, file);
-    write_contours_dxf_writer(writer, contours, major_layer, minor_layer)
+    write_contours_dxf_with_mode_writer(writer, contours, major_layer, minor_layer, mode)
 }
 
 /// Write contour polylines as ASCII DXF `LWPOLYLINE` entities to any `Write` sink.
 pub fn write_contours_dxf_writer<W: Write>(
+    writer: W,
+    contours: &[ContourPolyline],
+    major_layer: &str,
+    minor_layer: &str,
+) -> Result<(), IoError> {
+    write_contours_dxf_with_mode_writer(
+        writer,
+        contours,
+        major_layer,
+        minor_layer,
+        ContourDxfMode::LwPolyline,
+    )
+}
+
+/// Write contour polylines as ASCII DXF (`LWPOLYLINE` or `3D POLYLINE`) to any `Write` sink.
+pub fn write_contours_dxf_with_mode_writer<W: Write>(
     mut writer: W,
     contours: &[ContourPolyline],
     major_layer: &str,
     minor_layer: &str,
+    mode: ContourDxfMode,
 ) -> Result<(), IoError> {
     let maj_layer = if major_layer.trim().is_empty() {
         "CONTOUR_MAJOR"
@@ -135,9 +180,13 @@ pub fn write_contours_dxf_writer<W: Write>(
         minor_layer.trim()
     };
 
-    // ASCII DXF R2000 (AC1015) header for native LWPOLYLINE support.
+    let acad_ver = match mode {
+        ContourDxfMode::LwPolyline => "AC1015",
+        ContourDxfMode::Polyline3D => "AC1009",
+    };
+
     writeln!(writer, "  0\nSECTION\n  2\nHEADER")?;
-    writeln!(writer, "  9\n$ACADVER\n  1\nAC1015")?;
+    writeln!(writer, "  9\n$ACADVER\n  1\n{acad_ver}")?;
     writeln!(writer, "  0\nENDSEC")?;
 
     writeln!(writer, "  0\nSECTION\n  2\nENTITIES")?;
@@ -147,21 +196,294 @@ pub fn write_contours_dxf_writer<W: Write>(
             continue;
         }
         let layer = if poly.is_major { maj_layer } else { min_layer };
-        let flags = if poly.is_closed { 1 } else { 0 };
-        writeln!(
-            writer,
-            "  0\nLWPOLYLINE\n  8\n{layer}\n 90\n{}\n 70\n{flags}\n 38\n{:.6}",
-            poly.points.len(),
-            poly.elevation
-        )?;
-        for pt in &poly.points {
-            writeln!(writer, " 10\n{:.6}\n 20\n{:.6}", pt.x, pt.y)?;
+        match mode {
+            ContourDxfMode::LwPolyline => {
+                let flags = if poly.is_closed { 1 } else { 0 };
+                writeln!(
+                    writer,
+                    "  0\nLWPOLYLINE\n  8\n{layer}\n 90\n{}\n 70\n{flags}\n 38\n{:.6}",
+                    poly.points.len(),
+                    poly.elevation
+                )?;
+                for pt in &poly.points {
+                    writeln!(writer, " 10\n{:.6}\n 20\n{:.6}", pt.x, pt.y)?;
+                }
+            }
+            ContourDxfMode::Polyline3D => {
+                let flags = 8 | if poly.is_closed { 1 } else { 0 };
+                writeln!(
+                    writer,
+                    "  0\nPOLYLINE\n  8\n{layer}\n 66\n1\n 70\n{flags}\n 10\n0.000000\n 20\n0.000000\n 30\n{:.6}",
+                    poly.elevation
+                )?;
+                for pt in &poly.points {
+                    writeln!(
+                        writer,
+                        "  0\nVERTEX\n  8\n{layer}\n 10\n{:.6}\n 20\n{:.6}\n 30\n{:.6}\n 70\n32",
+                        pt.x, pt.y, poly.elevation
+                    )?;
+                }
+                writeln!(writer, "  0\nSEQEND\n  8\n{layer}")?;
+            }
         }
     }
 
     writeln!(writer, "  0\nENDSEC\n  0\nEOF")?;
     writer.flush()?;
     Ok(())
+}
+
+/// Coordinate layout mode for exported cross-section DXF files (M6.2).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SectionDxfMode {
+    /// 2D engineering sheet layout: `X = chainage (+ col_offset)`, `Y = Z * vertical_exaggeration (+ row_offset)`, `Z = 0`.
+    Sheet2D {
+        /// Vertical exaggeration multiplier (must be finite and `> 0`, default `1.0`).
+        vertical_exaggeration: f64,
+        /// Vertical spacing between batch sheet rows in meters (`0.0` = auto).
+        row_spacing_m: f64,
+        /// Horizontal spacing between batch sheet columns in meters (`0.0` = auto).
+        col_spacing_m: f64,
+        /// Number of columns per row for batch layouts (`0` treated as `1`).
+        columns: usize,
+    },
+    /// 3D UTM coordinates `(Easting, Northing, Z)` written as R12 3D `POLYLINE` entities.
+    Utm3D,
+}
+
+impl Default for SectionDxfMode {
+    fn default() -> Self {
+        Self::Sheet2D {
+            vertical_exaggeration: 1.0,
+            row_spacing_m: 0.0,
+            col_spacing_m: 0.0,
+            columns: 1,
+        }
+    }
+}
+
+/// Options controlling cross-section DXF export (`DEC-005`).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct SectionDxfOptions {
+    pub mode: SectionDxfMode,
+    /// Optional prefix prepended to each surface/seam DXF layer name.
+    pub layer_prefix: Option<String>,
+}
+
+/// Export a single cross-section's surface profiles to an ASCII DXF R12 file (min 6 decimals).
+pub fn write_section_dxf(
+    path: &Path,
+    profiles: &[SurfaceSectionProfile],
+    options: &SectionDxfOptions,
+) -> Result<(), IoError> {
+    let file = File::create(path)?;
+    let writer = BufWriter::with_capacity(256 * 1024, file);
+    write_section_dxf_writer(writer, profiles, options)
+}
+
+/// Write a single cross-section's surface profiles as ASCII DXF R12 to any `Write` sink.
+pub fn write_section_dxf_writer<W: Write>(
+    mut writer: W,
+    profiles: &[SurfaceSectionProfile],
+    options: &SectionDxfOptions,
+) -> Result<(), IoError> {
+    validate_section_dxf_mode(options.mode)?;
+    write_dxf_r12_header(&mut writer)?;
+    write_profiles_entities(&mut writer, profiles, options, 0.0, 0.0)?;
+    writeln!(writer, "  0\nENDSEC\n  0\nEOF")?;
+    writer.flush()?;
+    Ok(())
+}
+
+/// Export a batch of cross-sections to an ASCII DXF R12 file (2D sheet grid or 3D UTM, min 6 decimals).
+pub fn write_batch_sections_dxf(
+    path: &Path,
+    items: &[BatchSectionItem],
+    options: &SectionDxfOptions,
+) -> Result<(), IoError> {
+    let file = File::create(path)?;
+    let writer = BufWriter::with_capacity(256 * 1024, file);
+    write_batch_sections_dxf_writer(writer, items, options)
+}
+
+/// Write a batch of cross-sections as ASCII DXF R12 to any `Write` sink.
+pub fn write_batch_sections_dxf_writer<W: Write>(
+    mut writer: W,
+    items: &[BatchSectionItem],
+    options: &SectionDxfOptions,
+) -> Result<(), IoError> {
+    validate_section_dxf_mode(options.mode)?;
+    write_dxf_r12_header(&mut writer)?;
+
+    let (eff_col_spacing, eff_row_spacing, cols) = match options.mode {
+        SectionDxfMode::Sheet2D {
+            vertical_exaggeration,
+            row_spacing_m,
+            col_spacing_m,
+            columns,
+        } => {
+            let max_len = items
+                .iter()
+                .map(|it| it.section_line.line.total_length())
+                .fold(0.0_f64, f64::max);
+            let mut z_lo = f64::INFINITY;
+            let mut z_hi = f64::NEG_INFINITY;
+            for it in items {
+                for p in &it.profiles {
+                    if let Some(lo) = p.z_min {
+                        z_lo = z_lo.min(lo);
+                    }
+                    if let Some(hi) = p.z_max {
+                        z_hi = z_hi.max(hi);
+                    }
+                }
+            }
+            let z_span = if z_lo.is_finite() && z_hi.is_finite() && z_hi >= z_lo {
+                (z_hi - z_lo) * vertical_exaggeration
+            } else {
+                0.0
+            };
+            let auto_col = if max_len > 0.0 { max_len * 1.2 } else { 100.0 };
+            let auto_row = (z_span * 1.5).max(50.0) + 20.0;
+            let cs = if col_spacing_m > 0.0 {
+                col_spacing_m
+            } else {
+                auto_col
+            };
+            let rs = if row_spacing_m > 0.0 {
+                row_spacing_m
+            } else {
+                auto_row
+            };
+            (cs, rs, columns.max(1))
+        }
+        SectionDxfMode::Utm3D => (0.0, 0.0, 1),
+    };
+
+    for (idx, item) in items.iter().enumerate() {
+        let col = idx % cols;
+        let row = idx / cols;
+        let x_offset = (col as f64) * eff_col_spacing;
+        let y_offset = -((row as f64) * eff_row_spacing);
+        write_profiles_entities(&mut writer, &item.profiles, options, x_offset, y_offset)?;
+    }
+
+    writeln!(writer, "  0\nENDSEC\n  0\nEOF")?;
+    writer.flush()?;
+    Ok(())
+}
+
+fn validate_section_dxf_mode(mode: SectionDxfMode) -> Result<(), IoError> {
+    if let SectionDxfMode::Sheet2D {
+        vertical_exaggeration,
+        row_spacing_m,
+        col_spacing_m,
+        ..
+    } = mode
+    {
+        if !vertical_exaggeration.is_finite() || vertical_exaggeration <= 0.0 {
+            return Err(IoError::InvalidConfig(format!(
+                "vertical_exaggeration must be finite and > 0, got {vertical_exaggeration}"
+            )));
+        }
+        if !row_spacing_m.is_finite() || row_spacing_m < 0.0 {
+            return Err(IoError::InvalidConfig(format!(
+                "row_spacing_m must be finite and >= 0, got {row_spacing_m}"
+            )));
+        }
+        if !col_spacing_m.is_finite() || col_spacing_m < 0.0 {
+            return Err(IoError::InvalidConfig(format!(
+                "col_spacing_m must be finite and >= 0, got {col_spacing_m}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn write_dxf_r12_header<W: Write>(writer: &mut W) -> Result<(), IoError> {
+    writeln!(writer, "  0\nSECTION\n  2\nHEADER")?;
+    writeln!(writer, "  9\n$ACADVER\n  1\nAC1009")?;
+    writeln!(writer, "  0\nENDSEC")?;
+    writeln!(writer, "  0\nSECTION\n  2\nENTITIES")?;
+    Ok(())
+}
+
+fn write_profiles_entities<W: Write>(
+    writer: &mut W,
+    profiles: &[SurfaceSectionProfile],
+    options: &SectionDxfOptions,
+    x_offset: f64,
+    y_offset: f64,
+) -> Result<(), IoError> {
+    for profile in profiles {
+        let layer = sanitize_dxf_layer_name(options.layer_prefix.as_deref(), &profile.name);
+        for seg in &profile.segments {
+            if seg.samples.len() < 2 {
+                continue;
+            }
+            match options.mode {
+                SectionDxfMode::Sheet2D {
+                    vertical_exaggeration,
+                    ..
+                } => {
+                    writeln!(
+                        writer,
+                        "  0\nPOLYLINE\n  8\n{layer}\n 66\n1\n 70\n0\n 10\n0.000000\n 20\n0.000000\n 30\n0.000000"
+                    )?;
+                    for s in &seg.samples {
+                        let x = s.chainage + x_offset;
+                        let y = s.z * vertical_exaggeration + y_offset;
+                        writeln!(
+                            writer,
+                            "  0\nVERTEX\n  8\n{layer}\n 10\n{x:.6}\n 20\n{y:.6}\n 30\n0.000000\n 70\n0"
+                        )?;
+                    }
+                    writeln!(writer, "  0\nSEQEND\n  8\n{layer}")?;
+                }
+                SectionDxfMode::Utm3D => {
+                    writeln!(
+                        writer,
+                        "  0\nPOLYLINE\n  8\n{layer}\n 66\n1\n 70\n8\n 10\n0.000000\n 20\n0.000000\n 30\n0.000000"
+                    )?;
+                    for s in &seg.samples {
+                        writeln!(
+                            writer,
+                            "  0\nVERTEX\n  8\n{layer}\n 10\n{:.6}\n 20\n{:.6}\n 30\n{:.6}\n 70\n32",
+                            s.easting, s.northing, s.z
+                        )?;
+                    }
+                    writeln!(writer, "  0\nSEQEND\n  8\n{layer}")?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn sanitize_dxf_layer_name(prefix: Option<&str>, name: &str) -> String {
+    let raw = match prefix.map(str::trim).filter(|p| !p.is_empty()) {
+        Some(p) => format!("{p}_{name}"),
+        None => name.to_string(),
+    };
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_underscore = false;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' {
+            out.push(ch);
+            prev_underscore = false;
+        } else if !prev_underscore && !out.is_empty() {
+            out.push('_');
+            prev_underscore = true;
+        }
+    }
+    while out.ends_with('_') {
+        out.pop();
+    }
+    if out.is_empty() {
+        "HAVEX_SECTION".to_string()
+    } else {
+        out
+    }
 }
 
 const MIN_BOUNDARY_AREA_M2: f64 = 1e-6;
@@ -184,6 +506,7 @@ struct CandidateRing {
     layer: String,
     string_id: Option<String>,
     ring: Vec<Vec2>,
+    ring_z: Vec<f64>,
     signed_area: f64,
     aabb: Aabb2,
 }
@@ -246,6 +569,7 @@ pub fn extract_boundary_features_with_mode(
         }
 
         let mut ring: Vec<Vec2> = Vec::with_capacity(poly.vertices.len());
+        let mut ring_z: Vec<f64> = Vec::with_capacity(poly.vertices.len());
         for &v in &poly.vertices {
             if !v.is_finite() {
                 continue;
@@ -257,9 +581,11 @@ pub fn extract_boundary_features_with_mode(
                 }
             }
             ring.push(p);
+            ring_z.push(v.z);
         }
         if ring.len() >= 2 && ring[0].distance_sq(ring[ring.len() - 1]) <= tol_sq {
             ring.pop();
+            ring_z.pop();
         }
         if ring.len() < 3 {
             continue;
@@ -278,6 +604,7 @@ pub fn extract_boundary_features_with_mode(
             layer: poly.layer.clone(),
             string_id: poly.string_id.clone(),
             ring,
+            ring_z,
             signed_area,
             aabb,
         });
@@ -292,7 +619,9 @@ pub fn extract_boundary_features_with_mode(
         source_layer: String,
         string_id: Option<String>,
         exterior: Vec<Vec2>,
+        exterior_z: Vec<f64>,
         holes: Vec<Vec<Vec2>>,
+        holes_z: Vec<Vec<f64>>,
     }
 
     let mut pending: Vec<PendingFeature> = Vec::new();
@@ -301,15 +630,19 @@ pub fn extract_boundary_features_with_mode(
         BoundaryHoleMode::Independent => {
             for cand in candidates {
                 let mut ext = cand.ring;
+                let mut ext_z = cand.ring_z;
                 if cand.signed_area < 0.0 {
                     ext.reverse();
+                    ext_z.reverse();
                 }
                 pending.push(PendingFeature {
                     orig_idx: cand.orig_idx,
                     source_layer: cand.layer,
                     string_id: cand.string_id,
                     exterior: ext,
+                    exterior_z: ext_z,
                     holes: Vec::new(),
+                    holes_z: Vec::new(),
                 });
             }
         }
@@ -344,8 +677,10 @@ pub fn extract_boundary_features_with_mode(
 
                 if depth.is_multiple_of(2) {
                     let mut ext = candidates[i].ring.clone();
+                    let mut ext_z = candidates[i].ring_z.clone();
                     if candidates[i].signed_area < 0.0 {
                         ext.reverse();
+                        ext_z.reverse();
                     }
                     let feat_idx = pending.len();
                     ring_to_feature[i] = Some(feat_idx);
@@ -354,14 +689,19 @@ pub fn extract_boundary_features_with_mode(
                         source_layer: candidates[i].layer.clone(),
                         string_id: candidates[i].string_id.clone(),
                         exterior: ext,
+                        exterior_z: ext_z,
                         holes: Vec::new(),
+                        holes_z: Vec::new(),
                     });
                 } else if let Some(parent_idx) = smallest_even_parent {
                     let mut hole = candidates[i].ring.clone();
+                    let mut hole_z = candidates[i].ring_z.clone();
                     if candidates[i].signed_area > 0.0 {
                         hole.reverse();
+                        hole_z.reverse();
                     }
                     pending[parent_idx].holes.push(hole);
+                    pending[parent_idx].holes_z.push(hole_z);
                 }
             }
         }
@@ -395,6 +735,8 @@ pub fn extract_boundary_features_with_mode(
             polygon,
             aabb,
             area_2d,
+            exterior_z: pf.exterior_z,
+            holes_z: pf.holes_z,
         });
     }
 

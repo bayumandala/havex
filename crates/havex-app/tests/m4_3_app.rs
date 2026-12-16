@@ -294,6 +294,8 @@ fn non_destructive_crop_to_boundary_and_overdig_deviation() {
         aabb: poly.aabb().unwrap(),
         area_2d: poly.area_2d(),
         polygon: poly,
+        exterior_z: Vec::new(),
+        holes_z: Vec::new(),
     };
     let bnd_id = state
         .add_boundary_features("PitBlocks", vec![feat], None)
@@ -385,4 +387,335 @@ fn quick_import_synthetic_dxf_and_csv_into_render_ready_state() {
     assert!(state.mesh_manager.get(&csv_id).unwrap().triangle_count() >= 2);
     assert_eq!(state.mesh_manager.get(&dxf_id).unwrap().triangle_count(), 2);
     assert!(!state.mesh_manager.pending_upload_layers().is_empty());
+}
+
+#[test]
+fn dxf_text_and_mtext_display_only_excluded_from_surface_tin() {
+    let dxf_path = unique_temp_path("text_and_mesh", "dxf");
+    // Place TEXT/MTEXT far outside the 50x50 surface and at extreme Z=9999.0;
+    // they must be parsed for display yet NEVER enter TIN generation.
+    let dxf_content = format!(
+        "  0\nSECTION\n  2\nENTITIES\n\
+          0\n3DFACE\n  8\nPIT\n\
+         10\n{e0}\n 20\n{n0}\n 30\n50.0\n\
+         11\n{e1}\n 21\n{n0}\n 31\n50.0\n\
+         12\n{e1}\n 22\n{n1}\n 32\n50.0\n\
+         13\n{e0}\n 23\n{n1}\n 33\n50.0\n\
+          0\nTEXT\n  8\nLABELS\n\
+         10\n{tx}\n 20\n{ty}\n 30\n9999.0\n\
+         40\n5.0\n  1\nRLM 75\n\
+          0\nMTEXT\n  8\nLABELS\n\
+         10\n{tx}\n 20\n{ty}\n 30\n-500.0\n\
+         40\n4.0\n  1\n{{\\fArial;RLM 50\\PBench}}\n\
+          0\nENDSEC\n  0\nEOF\n",
+        e0 = UTM_E,
+        e1 = UTM_E + 50.0,
+        n0 = UTM_N,
+        n1 = UTM_N + 50.0,
+        tx = UTM_E + 5000.0,
+        ty = UTM_N + 5000.0,
+    );
+    fs::write(&dxf_path, dxf_content).unwrap();
+
+    let mut state = AppState::new();
+    let id = state.import_surface_file(&dxf_path).unwrap();
+    let _ = fs::remove_file(&dxf_path);
+
+    let surf = state.surfaces.iter().find(|s| s.id == id).unwrap();
+    assert_eq!(surf.base_tin.triangles.len(), 2);
+    assert!((surf.base_tin.aabb.max.z - 50.0).abs() < 1e-9);
+    assert!((surf.base_tin.aabb.min.z - 50.0).abs() < 1e-9);
+    assert!(surf.show_texts);
+    assert_eq!(surf.texts.len(), 2);
+    assert_eq!(surf.texts[0].text, "RLM 75");
+    assert_eq!(surf.texts[1].text, "RLM 50 Bench");
+
+    let report = state.last_import_report.as_ref().unwrap();
+    assert_eq!(report.total_texts_in, 2);
+    assert!(report.unsupported_entities.is_empty());
+}
+
+#[test]
+fn unload_surface_boundary_and_unload_all_clean_state_and_managers() {
+    let mut state = AppState::new();
+    let tin1 = build_plane_tin(UTM_E, UTM_N, 100.0, |_, _| 80.0);
+    let tin2 = build_plane_tin(UTM_E, UTM_N, 100.0, |_, _| 60.0);
+    let s1 = state.add_surface_tin("Topo", tin1, None).unwrap();
+    let s2 = state.add_surface_tin("Design", tin2, None).unwrap();
+
+    let poly = BoundaryPolygon {
+        exterior: vec![
+            Vec2::new(UTM_E + 10.0, UTM_N + 10.0),
+            Vec2::new(UTM_E + 60.0, UTM_N + 10.0),
+            Vec2::new(UTM_E + 60.0, UTM_N + 60.0),
+            Vec2::new(UTM_E + 10.0, UTM_N + 60.0),
+        ],
+        holes: Vec::new(),
+    };
+    let feat = BoundaryFeature {
+        id: 1,
+        label: "BLK1".to_string(),
+        source_layer: "BND".to_string(),
+        aabb: poly.aabb().unwrap(),
+        area_2d: poly.area_2d(),
+        polygon: poly,
+        exterior_z: Vec::new(),
+        holes_z: Vec::new(),
+    };
+    let b1 = state
+        .add_boundary_features("PitBnd", vec![feat], None)
+        .unwrap();
+
+    // Crop s1 with b1 and reference s2 in volume/section state.
+    state
+        .apply_surface_crop(
+            &s1,
+            true,
+            Some(b1.clone()),
+            BoundarySelection::AllInLayer {
+                layer_id: b1.clone(),
+            },
+        )
+        .unwrap();
+    state.volume.cut_fill_top_id = Some(s1.clone());
+    state.volume.cut_fill_bottom_id = Some(s2.clone());
+    state.volume.cut_fill_boundaries.enabled = true;
+    state
+        .volume
+        .cut_fill_boundaries
+        .entries
+        .push(havex_app::state::VolumeBoundaryEntry {
+            boundary_layer_id: b1.clone(),
+            feature_id: 1,
+            name: "Block 1".to_string(),
+        });
+    state.section.topo_layer_id = Some(s1.clone());
+
+    // Unloading boundary must restore uncropped base TIN on s1 and clear boundary refs.
+    state.unload_boundary(&b1).unwrap();
+    assert!(state.boundaries.is_empty());
+    assert!(state.line_manager.get(&b1, LineKind::Boundary).is_none());
+    assert!(state.volume.cut_fill_boundaries.entries.is_empty());
+    let s1_ref = state.surfaces.iter().find(|s| s.id == s1).unwrap();
+    assert!(!s1_ref.crop_enabled);
+    assert!(s1_ref.cropped_tin.is_none());
+
+    // Unloading s2 removes its GPU mesh and clears stale refs while preserving s1.
+    state.unload_surface(&s2).unwrap();
+    assert_eq!(state.surfaces.len(), 1);
+    assert!(state.mesh_manager.get(&s2).is_none());
+    assert!(state.volume.cut_fill_bottom_id.is_none());
+    assert_eq!(state.volume.cut_fill_top_id.as_deref(), Some(s1.as_str()));
+
+    // Unload all clears everything including project_origin.
+    state.unload_all();
+    assert!(state.surfaces.is_empty());
+    assert!(state.boundaries.is_empty());
+    assert_eq!(state.mesh_manager.layer_count(), 0);
+    assert!(state.project_origin.is_none());
+}
+
+#[test]
+fn centre_pivot_c_key_vertex_snap_persists_across_pan_and_orbits_around_pivot() {
+    let mut state = AppState::new();
+    let tin = build_plane_tin(UTM_E, UTM_N, 100.0, |x, _y| 100.0 + 0.1 * x);
+    let corner_vertex = Vec3::new(tin.vertices[0][0], tin.vertices[0][1], tin.vertices[0][2]);
+    let far_vertex = Vec3::new(tin.vertices[2][0], tin.vertices[2][1], tin.vertices[2][2]);
+    let _id = state.add_surface_tin("Slope", tin, None).unwrap();
+    state.fit_camera_to_visible(16.0 / 9.0).unwrap();
+
+    let vw = 1280.0;
+    let vh = 720.0;
+    assert!(!state.show_pivot_axis);
+    assert!(state.pivot_world.is_none());
+
+    // 1. Vertex priority: cursor 5 px off a TIN vertex must snap to that exact f64 vertex.
+    let (vx, vy) = state
+        .project_world_to_screen(corner_vertex, vw, vh)
+        .unwrap();
+    let snapped_v = state
+        .set_pivot_from_screen_f64(f64::from(vx) + 5.0, f64::from(vy) - 3.0, vw, vh)
+        .unwrap();
+    assert!(state.show_pivot_axis);
+    assert!(
+        snapped_v.distance_3d(corner_vertex) < 1e-12,
+        "expected exact vertex snap, got {snapped_v:?} vs {corner_vertex:?}"
+    );
+    assert!(state.active_pivot_world().distance_3d(corner_vertex) < 1e-12);
+
+    // 2. Surface interior snap: cursor near center (far from all 4 corner vertices) snaps onto 3D surface.
+    let surf_center = Vec3::new(UTM_E + 50.0, UTM_N + 50.0, 105.0);
+    let (cx, cy) = state.project_world_to_screen(surf_center, vw, vh).unwrap();
+    let hit_surface = state
+        .set_pivot_from_screen_f64(f64::from(cx), f64::from(cy), vw, vh)
+        .unwrap();
+    assert!(hit_surface.distance_3d(surf_center) < 1e-3);
+    assert!(state.active_pivot_world().distance_3d(hit_surface) < 1e-12);
+
+    // 3. Panning with left-drag must move camera target while keeping pivot_world fixed.
+    let target_before_pan = state.camera.target_world();
+    state.camera.pan_screen(140.0, -80.0, vh);
+    assert!(state.camera.target_world().distance_3d(target_before_pan) > 1.0);
+    assert!(state.active_pivot_world().distance_3d(hit_surface) < 1e-12);
+
+    // 4. Orbiting after panning must rotate around the fixed off-center pivot_world, keeping its
+    //    projected screen pixel and eye-to-pivot distance invariant.
+    let pivot_screen_before = state.project_world_to_screen(hit_surface, vw, vh).unwrap();
+    let eye_dist_before = state.camera.eye_world().distance_3d(hit_surface);
+    state.orbit_camera_around_pivot(0.55, -0.18);
+    let pivot_screen_after = state.project_world_to_screen(hit_surface, vw, vh).unwrap();
+    let eye_dist_after = state.camera.eye_world().distance_3d(hit_surface);
+
+    assert!(state.active_pivot_world().distance_3d(hit_surface) < 1e-12);
+    assert!(
+        (eye_dist_after - eye_dist_before).abs() < 1e-9,
+        "eye-to-pivot distance drifted: {eye_dist_before} -> {eye_dist_after}"
+    );
+    assert!(
+        (pivot_screen_after.0 - pivot_screen_before.0).abs() < 0.05
+            && (pivot_screen_after.1 - pivot_screen_before.1).abs() < 0.05,
+        "pivot screen position drifted during orbit: {pivot_screen_before:?} -> {pivot_screen_after:?}"
+    );
+
+    // 5. Pressing C at a new vertex moves the pivot to that new vertex.
+    let (fx, fy) = state.project_world_to_screen(far_vertex, vw, vh).unwrap();
+    let new_pivot = state
+        .set_pivot_from_screen_f64(f64::from(fx), f64::from(fy), vw, vh)
+        .unwrap();
+    assert!(new_pivot.distance_3d(far_vertex) < 1e-12);
+    assert!(state.active_pivot_world().distance_3d(far_vertex) < 1e-12);
+}
+
+#[test]
+fn view_hotkeys_top_north_up_fit_all_visible_and_zoom_window_utm() {
+    let mut state = AppState::new();
+    let tin = build_plane_tin(UTM_E, UTM_N, 100.0, |_, _| 100.0);
+    let _s = state.add_surface_tin("Topo", tin, None).unwrap();
+
+    // Add a visible boundary extending East/North beyond the surface so Fit (F) must include it.
+    let poly = BoundaryPolygon {
+        exterior: vec![
+            Vec2::new(UTM_E + 200.0, UTM_N + 200.0),
+            Vec2::new(UTM_E + 300.0, UTM_N + 200.0),
+            Vec2::new(UTM_E + 300.0, UTM_N + 300.0),
+            Vec2::new(UTM_E + 200.0, UTM_N + 300.0),
+        ],
+        holes: Vec::new(),
+    };
+    let feat = BoundaryFeature {
+        id: 1,
+        label: "EXT".to_string(),
+        source_layer: "BND".to_string(),
+        aabb: poly.aabb().unwrap(),
+        area_2d: poly.area_2d(),
+        polygon: poly,
+        exterior_z: Vec::new(),
+        holes_z: Vec::new(),
+    };
+    let _b = state
+        .add_boundary_features("ExtBnd", vec![feat], None)
+        .unwrap();
+
+    let vw = 1280.0;
+    let vh = 720.0;
+
+    // 1. Fit (F): camera target must center on union [0..300, 0..300] => (UTM_E + 150, UTM_N + 150).
+    state.fit_camera_to_visible(vw / vh).unwrap();
+    let fit_target = state.camera.target_world();
+    assert!((fit_target.x - (UTM_E + 150.0)).abs() < 1e-6);
+    assert!((fit_target.y - (UTM_N + 150.0)).abs() < 1e-6);
+
+    // 2. Top (T): orbit away first, then press T -> yaw=0 (North up, East right), pitch=MAX_PITCH_RAD.
+    state.camera.orbit(1.1, -0.4);
+    state.set_top_view_north_up();
+    assert!((state.camera.yaw_rad - 0.0).abs() < 1e-12);
+    assert!((state.camera.pitch_rad - havex_render::MAX_PITCH_RAD).abs() < 1e-12);
+
+    let c = state.camera.target_world();
+    let (cx, cy) = state.project_world_to_screen(c, vw, vh).unwrap();
+    let (ex, ey) = state
+        .project_world_to_screen(Vec3::new(c.x + 50.0, c.y, c.z), vw, vh)
+        .unwrap();
+    let (nx, ny) = state
+        .project_world_to_screen(Vec3::new(c.x, c.y + 50.0, c.z), vw, vh)
+        .unwrap();
+    assert!(
+        ex > cx + 10.0 && (ey - cy).abs() < 1.0,
+        "East must point right"
+    );
+    assert!(
+        ny < cy - 10.0 && (nx - cx).abs() < 1.0,
+        "North must point up"
+    );
+
+    // 3. Zoom Window (W): drag a 25%-size box over the surface center; must zoom in and keep pivot_world fixed.
+    let fixed_pivot = Vec3::new(UTM_E, UTM_N, 100.0);
+    state.set_pivot_center_world(fixed_pivot);
+    state.fit_camera_to_visible(vw / vh).unwrap();
+    state.set_top_view_north_up();
+    let dist_before = state.camera.distance;
+
+    let surf_mid = Vec3::new(UTM_E + 50.0, UTM_N + 50.0, 100.0);
+    let (mx, my) = state.project_world_to_screen(surf_mid, vw, vh).unwrap();
+    let half_w = vw * 0.125;
+    let half_h = vh * 0.125;
+    state
+        .zoom_to_screen_window_f64(
+            f64::from(mx) - half_w,
+            f64::from(my) - half_h,
+            f64::from(mx) + half_w,
+            f64::from(my) + half_h,
+            vw,
+            vh,
+        )
+        .unwrap();
+
+    assert!(state.camera.target_world().distance_3d(surf_mid) < 1e-2);
+    assert!(
+        state.camera.distance < dist_before * 0.35,
+        "expected zoom-in from {dist_before}, got {}",
+        state.camera.distance
+    );
+    assert!(state.active_pivot_world().distance_3d(fixed_pivot) < 1e-12);
+}
+
+#[test]
+fn non_destructive_edge_trim_updates_active_tin_area_and_restores_on_disable() {
+    // Concave L-shape at UTM coordinates (convex hull = 8200 m^2, true L-shape = 6400 m^2).
+    let mut pts = Vec::new();
+    for iy in 0..=5 {
+        for ix in 0..=5 {
+            let lx = ix as f64 * 20.0;
+            let ly = iy as f64 * 20.0;
+            if lx > 40.0 && ly > 40.0 {
+                continue;
+            }
+            pts.push(Vec3::new(UTM_E + lx, UTM_N + ly, 100.0));
+        }
+    }
+    let tin = havex_geom::build_cdt(&pts, &[], 1e-10).unwrap();
+    let base_tris = tin.triangle_count();
+
+    let mut state = AppState::new();
+    let sid = state.add_surface_tin("ConcavePit", tin, None).unwrap();
+    assert!((state.surfaces[0].active_area_2d_m2 - 8_200.0).abs() < 1e-6);
+
+    // Enable boundary-peel edge trim at 25 m -> all concave bridge triangles removed, area = 6400 m^2.
+    state
+        .apply_surface_edge_filter(&sid, true, 25.0, true, true)
+        .unwrap();
+    assert!(state.surfaces[0].max_edge_enabled);
+    assert!(state.surfaces[0].trimmed_tin.is_some());
+    assert!(state.surfaces[0].cropped_tin.is_none());
+    assert!(state.surfaces[0].active_tin().triangle_count() < base_tris);
+    assert!((state.surfaces[0].active_area_2d_m2 - 6_400.0).abs() < 1e-6);
+
+    // Disable edge trim -> base_tin and full 8200 m^2 restored non-destructively.
+    state
+        .apply_surface_edge_filter(&sid, false, 25.0, true, true)
+        .unwrap();
+    assert!(!state.surfaces[0].max_edge_enabled);
+    assert!(state.surfaces[0].trimmed_tin.is_none());
+    assert_eq!(state.surfaces[0].active_tin().triangle_count(), base_tris);
+    assert!((state.surfaces[0].active_area_2d_m2 - 8_200.0).abs() < 1e-6);
 }

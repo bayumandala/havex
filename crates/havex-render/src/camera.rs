@@ -238,6 +238,33 @@ impl Camera64 {
         }
     }
 
+    /// Orbit the camera rig rigidly around an arbitrary `f64` `pivot_rtc` point.
+    ///
+    /// Preserves the pivot's screen position and distance from the camera eye even after panning
+    /// `target_rtc` away from the pivot. Degenerates identically to [`Self::orbit`] when
+    /// `pivot_rtc == self.target_rtc`.
+    pub fn orbit_around_pivot_rtc(
+        &mut self,
+        pivot_rtc: DVec3,
+        delta_yaw_rad: f64,
+        delta_pitch_rad: f64,
+    ) {
+        if !pivot_rtc.is_finite() {
+            self.orbit(delta_yaw_rad, delta_pitch_rad);
+            return;
+        }
+        let (forward0, right0, up0) = self.basis_rtc();
+        let v = self.target_rtc - pivot_rtc;
+        let vx = v.dot(right0);
+        let vy = v.dot(up0);
+        let vz = v.dot(-forward0);
+
+        self.orbit(delta_yaw_rad, delta_pitch_rad);
+
+        let (forward1, right1, up1) = self.basis_rtc();
+        self.target_rtc = pivot_rtc + right1 * vx + up1 * vy + (-forward1) * vz;
+    }
+
     /// Pan target in camera's right/up plane by distances in meters.
     pub fn pan(&mut self, delta_right_m: f64, delta_up_m: f64) {
         if !delta_right_m.is_finite() || !delta_up_m.is_finite() {
@@ -266,6 +293,12 @@ impl Camera64 {
         if factor.is_finite() && factor > 0.0 {
             self.distance = (self.distance * factor).clamp(MIN_CAMERA_DISTANCE, 1_000_000.0);
         }
+    }
+
+    /// Orient camera to perpendicular top-down plan view with North (`+Y`) up and East (`+X`) right.
+    pub fn set_top_view_north_up(&mut self) {
+        self.yaw_rad = 0.0;
+        self.pitch_rad = MAX_PITCH_RAD;
     }
 
     /// Frame a world-space `Aabb3` cleanly inside the viewport and adjust `near`/`far`.

@@ -1,4 +1,4 @@
-use crate::recipe::{SanitizeRecipe, TinBuildRecipe};
+use crate::recipe::{LayerAuditRecipe, TinBuildRecipe};
 use havex_geom::Aabb3;
 use serde::{Deserialize, Serialize};
 
@@ -20,7 +20,32 @@ pub struct LayerMeta {
     pub name: String,
     pub kind: LayerKind,
     pub visible: bool,
-    pub recipe: Option<SanitizeRecipe>,
+    /// Relative path inside the `.havex/` project folder (e.g. `layers/01_topo.hvxbin`).
+    #[serde(default)]
+    pub data_path: String,
+    /// Optional cached 3D bounding box for quick project inspection without loading `.hvxbin`.
+    #[serde(default)]
+    pub aabb: Option<Aabb3>,
+    /// Full transformation & audit recipe for derived layers (PRD 7.3).
+    #[serde(default)]
+    pub recipe: Option<LayerAuditRecipe>,
+}
+
+impl LayerMeta {
+    /// Construct a new `LayerMeta` with the default relative binary path `layers/<id>.hvxbin`.
+    pub fn new(id: impl Into<String>, name: impl Into<String>, kind: LayerKind) -> Self {
+        let id = id.into();
+        let data_path = format!("layers/{id}.hvxbin");
+        Self {
+            id,
+            name: name.into(),
+            kind,
+            visible: true,
+            data_path,
+            aabb: None,
+            recipe: None,
+        }
+    }
 }
 
 /// Domain metadata for a triangulated 2.5D TIN surface layer.

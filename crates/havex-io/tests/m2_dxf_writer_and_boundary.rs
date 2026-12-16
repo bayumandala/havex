@@ -300,3 +300,82 @@ fn independent_mode_concentric_pit_benches_clip_preserves_inner_floor() {
         clipped.area_2d()
     );
 }
+
+#[test]
+fn extract_boundary_features_preserves_per_vertex_z_across_reversal_and_holes_utm() {
+    let shift = Vec3::new(500_000.0, 9_800_000.0, 0.0);
+    let mut raw = RawImportData::default();
+
+    // CW outer ring with varying per-vertex elevations -> must be reversed to CCW with matching Z.
+    raw.strings.polylines.push(Polyline3D {
+        vertices: vec![
+            Vec3::new(0.0, 0.0, 100.0) + shift,
+            Vec3::new(0.0, 100.0, 120.0) + shift,
+            Vec3::new(100.0, 100.0, 140.0) + shift,
+            Vec3::new(100.0, 0.0, 110.0) + shift,
+            Vec3::new(0.0, 0.0, 100.0) + shift, // closing duplicate
+        ],
+        closed: true,
+        layer: "PIT".to_string(),
+        string_id: Some("SLOPED_OUTER".to_string()),
+    });
+
+    // CCW inner hole with varying Z -> in AutoNestedHoles must be reversed to CW with matching Z.
+    raw.strings.polylines.push(Polyline3D {
+        vertices: vec![
+            Vec3::new(30.0, 30.0, 40.0) + shift,
+            Vec3::new(70.0, 30.0, 45.0) + shift,
+            Vec3::new(70.0, 70.0, 55.0) + shift,
+            Vec3::new(30.0, 70.0, 50.0) + shift,
+        ],
+        closed: true,
+        layer: "PIT".to_string(),
+        string_id: Some("INNER_HOLE".to_string()),
+    });
+
+    let features =
+        extract_boundary_features_with_mode(&raw, None, 0.01, BoundaryHoleMode::AutoNestedHoles)
+            .unwrap();
+    assert_eq!(features.len(), 1);
+    let f = &features[0];
+    assert_eq!(f.exterior_z.len(), f.polygon.exterior.len());
+    assert_eq!(f.holes_z.len(), 1);
+    assert_eq!(f.holes_z[0].len(), f.polygon.holes[0].len());
+
+    // Check every (x, y) vertex retained its exact original Z after orientation normalization.
+    let expected_ext = [
+        (0.0, 0.0, 100.0),
+        (0.0, 100.0, 120.0),
+        (100.0, 100.0, 140.0),
+        (100.0, 0.0, 110.0),
+    ];
+    for (i, p) in f.polygon.exterior.iter().enumerate() {
+        let z = f.exterior_vertex_z(i, -999.0);
+        let matched = expected_ext
+            .iter()
+            .find(|&&(ex, ey, _)| {
+                (p.x - (shift.x + ex)).abs() < 1e-9 && (p.y - (shift.y + ey)).abs() < 1e-9
+            })
+            .expect("exterior vertex must match source");
+        assert!((z - matched.2).abs() < 1e-9);
+    }
+
+    let expected_hole = [
+        (30.0, 30.0, 40.0),
+        (70.0, 30.0, 45.0),
+        (70.0, 70.0, 55.0),
+        (30.0, 70.0, 50.0),
+    ];
+    for (i, p) in f.polygon.holes[0].iter().enumerate() {
+        let z = f.hole_vertex_z(0, i, -999.0);
+        let matched = expected_hole
+            .iter()
+            .find(|&&(ex, ey, _)| {
+                (p.x - (shift.x + ex)).abs() < 1e-9 && (p.y - (shift.y + ey)).abs() < 1e-9
+            })
+            .expect("hole vertex must match source");
+        assert!((z - matched.2).abs() < 1e-9);
+    }
+
+    assert_eq!(f.elevation_range(), Some((40.0, 140.0)));
+}

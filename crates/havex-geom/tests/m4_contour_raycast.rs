@@ -436,6 +436,8 @@ fn raycast_invalid_direction_and_boundary_picking() {
             aabb: outer_poly.aabb().unwrap(),
             area_2d: outer_poly.area_2d(),
             polygon: outer_poly,
+            exterior_z: Vec::new(),
+            holes_z: Vec::new(),
         },
         BoundaryFeature {
             id: 2,
@@ -444,6 +446,8 @@ fn raycast_invalid_direction_and_boundary_picking() {
             aabb: inner_poly.aabb().unwrap(),
             area_2d: inner_poly.area_2d(),
             polygon: inner_poly,
+            exterior_z: Vec::new(),
+            holes_z: Vec::new(),
         },
     ];
 

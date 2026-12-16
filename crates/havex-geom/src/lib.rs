@@ -21,7 +21,8 @@ pub mod volume;
 pub use aabb::{Aabb2, Aabb3};
 pub use bvh::{segment_intersects_aabb_2d_local, BvhNode, FlatBvh};
 pub use cdt::{
-    build_cdt, filter_max_edge_length, filter_max_edge_length_with_options, EdgeLengthMode,
+    build_cdt, filter_max_edge_length, filter_max_edge_length_scoped,
+    filter_max_edge_length_with_options, EdgeLengthMode, EdgeTrimScope,
 };
 pub use clip::{clip_tin_to_boundaries, clip_tin_to_boundary};
 pub use contour::{extract_contours, ContourOptions, ContourPolyline, ContourResult};
@@ -43,17 +44,19 @@ pub use predicates::{
     segment_intersects_strict_2d,
 };
 pub use primitives::{
-    BoundaryFeature, BoundaryPolygon, PointCloud, Polyline3D, RawTriangleMesh, StringSet,
+    boundary_polygons_overlap_2d, BoundaryFeature, BoundaryPolygon, PointCloud, Polyline3D,
+    RawTriangleMesh, StringSet, TextAnnotation,
 };
 pub use raycast::{
     pick_boundary_2d, pick_boundary_nearest_2d, pick_vertical, ray_intersects_aabb_3d_local,
     raycast_all, raycast_nearest, raycast_nearest_multi, Ray3D, RaycastHit,
 };
 pub use section::{
-    evaluate_seam_sections, slice_multi_seam_section, slice_surface_with_bvh, slice_surfaces,
-    MultiSeamSectionResult, SeamSectionInterval, SeamSectionProfile, SeamSectionSample,
-    SeamSectionSpec, SectionPolyline, SectionProfileSegment, SectionSample, SurfaceSectionInput,
-    SurfaceSectionProfile,
+    evaluate_seam_sections, generate_batch_section_lines, slice_batch_multi_seam,
+    slice_batch_surfaces, slice_multi_seam_section, slice_surface_with_bvh, slice_surfaces,
+    BatchSectionConfig, BatchSectionItem, BatchSectionLine, MultiSeamSectionResult,
+    SeamSectionInterval, SeamSectionProfile, SeamSectionSample, SeamSectionSpec, SectionPolyline,
+    SectionProfileSegment, SectionSample, SurfaceSectionInput, SurfaceSectionProfile,
 };
 pub use tin::{canonical_edge, TinMesh};
 pub use volume::{compute_tin_volume, TinVolumeResult, COPLANAR_DZ_EPS};

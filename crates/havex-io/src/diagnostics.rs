@@ -28,6 +28,8 @@ pub struct LayerStats {
     pub points: usize,
     pub polylines: usize,
     pub triangles: usize,
+    #[serde(default)]
+    pub texts: usize,
 }
 
 /// Count of unsupported DXF entities encountered without crashing.
@@ -55,6 +57,8 @@ pub struct DiagnosticReport {
     pub total_points_in: usize,
     pub total_polylines_in: usize,
     pub total_triangles_in: usize,
+    #[serde(default)]
+    pub total_texts_in: usize,
     pub unsupported_entities: Vec<UnsupportedEntityCount>,
     pub non_default_extrusion_count: usize,
     pub malformed_rows: usize,

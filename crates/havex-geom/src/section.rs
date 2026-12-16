@@ -10,6 +10,7 @@ use crate::math::{LocalFrame, Vec2, Vec3};
 use crate::multi_seam::SEAM_ANOMALY_EPS;
 use crate::predicates::barycentric_z;
 use crate::tin::TinMesh;
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 /// Minimum valid segment length (meters) in a `SectionPolyline`.
@@ -134,6 +135,45 @@ impl SectionPolyline {
         let a = self.vertices[idx];
         let b = self.vertices[idx + 1];
         Some(a + (b - a).scale(t))
+    }
+
+    /// Evaluate the 2D UTM coordinate `(E, N)` and unit forward tangent vector at `chainage`.
+    ///
+    /// Uses `LocalFrame` anchored at the segment start to preserve full `f64` precision on large
+    /// UTM coordinates. Returns `None` if `chainage` is non-finite or outside `[0.0, total_length]`.
+    pub fn point_and_tangent_at_chainage(&self, chainage: f64) -> Option<(Vec2, Vec2)> {
+        if !chainage.is_finite() {
+            return None;
+        }
+        if chainage < -SECTION_GAP_EPS || chainage > self.total_length + SECTION_GAP_EPS {
+            return None;
+        }
+        let c = chainage.clamp(0.0, self.total_length);
+        let idx = self
+            .vertex_chainages
+            .partition_point(|&vc| vc <= c)
+            .saturating_sub(1)
+            .min(self.segment_count().saturating_sub(1));
+
+        let c0 = self.vertex_chainages[idx];
+        let c1 = self.vertex_chainages[idx + 1];
+        let span = c1 - c0;
+        let t = if span > 0.0 {
+            ((c - c0) / span).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let a = self.vertices[idx];
+        let b = self.vertices[idx + 1];
+        let frame = LocalFrame::new(Vec3::new(a.x, a.y, 0.0));
+        let local_dir = frame.to_local_2d(b);
+        let len = local_dir.length();
+        if !len.is_finite() || len <= SECTION_SEG_LEN_EPS {
+            return None;
+        }
+        let tangent = local_dir.scale(1.0 / len);
+        let point = frame.to_world_2d(local_dir.scale(t));
+        Some((point, tangent))
     }
 }
 
@@ -1241,4 +1281,252 @@ fn merge_ceiling_segments(
         merged.push(SectionProfileSegment { samples: current });
     }
     merged
+}
+
+/// Configuration for batch auto-generation of perpendicular cross-sections along a baseline (M6.2).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct BatchSectionConfig {
+    /// Distance between consecutive stations along the baseline (meters, must be `> 0`).
+    pub interval_m: f64,
+    /// Perpendicular corridor width to the left of baseline forward tangent (meters, `>= 0`).
+    pub left_width_m: f64,
+    /// Perpendicular corridor width to the right of baseline forward tangent (meters, `>= 0`).
+    pub right_width_m: f64,
+    /// Starting station offset along the baseline (meters, default `0.0`).
+    pub start_station_m: f64,
+    /// Whether to append a final section at `baseline.total_length()` when it is not an exact
+    /// multiple of `interval_m`.
+    pub include_end_station: bool,
+}
+
+impl BatchSectionConfig {
+    /// Construct a symmetric corridor configuration (`left_width_m = right_width_m = total_width_m / 2`).
+    pub fn symmetric(interval_m: f64, total_width_m: f64) -> Self {
+        let half = 0.5 * total_width_m;
+        Self {
+            interval_m,
+            left_width_m: half,
+            right_width_m: half,
+            start_station_m: 0.0,
+            include_end_station: false,
+        }
+    }
+
+    /// Construct an asymmetric corridor configuration with explicit left and right widths.
+    pub fn new(interval_m: f64, left_width_m: f64, right_width_m: f64) -> Self {
+        Self {
+            interval_m,
+            left_width_m,
+            right_width_m,
+            start_station_m: 0.0,
+            include_end_station: false,
+        }
+    }
+
+    /// Validate all numeric parameters.
+    pub fn validate(&self, baseline_length: f64) -> Result<(), GeomError> {
+        if !self.interval_m.is_finite() || self.interval_m <= SECTION_SEG_LEN_EPS {
+            return Err(GeomError::InvalidParameter(format!(
+                "batch section interval_m must be finite and > 0, got {}",
+                self.interval_m
+            )));
+        }
+        if !self.left_width_m.is_finite() || self.left_width_m < 0.0 {
+            return Err(GeomError::InvalidParameter(format!(
+                "batch section left_width_m must be finite and >= 0, got {}",
+                self.left_width_m
+            )));
+        }
+        if !self.right_width_m.is_finite() || self.right_width_m < 0.0 {
+            return Err(GeomError::InvalidParameter(format!(
+                "batch section right_width_m must be finite and >= 0, got {}",
+                self.right_width_m
+            )));
+        }
+        let total_width = self.left_width_m + self.right_width_m;
+        if !total_width.is_finite() || total_width <= SECTION_SEG_LEN_EPS {
+            return Err(GeomError::InvalidParameter(format!(
+                "batch section total corridor width (left + right) must be > 0, got {total_width}"
+            )));
+        }
+        if !self.start_station_m.is_finite() || self.start_station_m < 0.0 {
+            return Err(GeomError::InvalidParameter(format!(
+                "batch section start_station_m must be finite and >= 0, got {}",
+                self.start_station_m
+            )));
+        }
+        if self.start_station_m > baseline_length + SECTION_GAP_EPS {
+            return Err(GeomError::InvalidParameter(format!(
+                "batch section start_station_m ({}) exceeds baseline length ({baseline_length})",
+                self.start_station_m
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Generated perpendicular cross-section line at a specific station along a baseline.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BatchSectionLine {
+    /// 0-based sequential index in the batch.
+    pub index: usize,
+    /// Stable human-readable identifier (e.g. `SEC_001`).
+    pub id: String,
+    /// Distance along the baseline (meters).
+    pub station_m: f64,
+    /// UTM point on the baseline at `station_m`.
+    pub center: Vec2,
+    /// Unit tangent vector of the baseline at `station_m`.
+    pub tangent: Vec2,
+    /// Unit normal vector pointing left-to-right along the cut line (`(tangent.y, -tangent.x)`).
+    pub normal_right: Vec2,
+    /// Distance from baseline centerline to left end of cut line (meters).
+    pub left_width_m: f64,
+    /// Distance from baseline centerline to right end of cut line (meters).
+    pub right_width_m: f64,
+    /// Generated perpendicular cut line from left edge (chainage `0`) to right edge.
+    pub line: SectionPolyline,
+}
+
+/// Complete sliced result for one station in a batch cross-section run.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BatchSectionItem {
+    pub section_line: BatchSectionLine,
+    /// Sliced surface profiles (for general multi-surface batch slicing).
+    pub profiles: Vec<SurfaceSectionProfile>,
+    /// Optional multi-seam slicing result (when sliced with `slice_batch_multi_seam`).
+    pub multi_seam: Option<MultiSeamSectionResult>,
+}
+
+/// Generate perpendicular cross-section lines along `baseline` at regular `config.interval_m` steps.
+///
+/// Each generated cut line runs from left (`center + n_left * left_width_m`, chainage `0`)
+/// to right (`center + n_right * right_width_m`, chainage `left_width_m + right_width_m`)
+/// where `n_right = (tangent.y, -tangent.x)` and `n_left = -n_right`, computed in `LocalFrame` `f64`.
+pub fn generate_batch_section_lines(
+    baseline: &SectionPolyline,
+    config: &BatchSectionConfig,
+) -> Result<Vec<BatchSectionLine>, GeomError> {
+    let total_len = baseline.total_length();
+    config.validate(total_len)?;
+
+    let mut stations: Vec<f64> = Vec::new();
+    let mut step_idx: u64 = 0;
+    loop {
+        let s = config.start_station_m + (step_idx as f64) * config.interval_m;
+        if s > total_len + SECTION_GAP_EPS {
+            break;
+        }
+        stations.push(s.min(total_len));
+        step_idx += 1;
+        // Guard against pathological tiny intervals causing unbounded allocation.
+        if step_idx > 1_000_000 {
+            return Err(GeomError::InvalidParameter(
+                "batch section station count exceeds safety limit (1,000,000)".to_string(),
+            ));
+        }
+    }
+
+    if config.include_end_station {
+        let needs_end = stations
+            .last()
+            .is_none_or(|&last| (total_len - last).abs() > SECTION_GAP_EPS);
+        if needs_end {
+            stations.push(total_len);
+        }
+    }
+
+    let mut lines = Vec::with_capacity(stations.len());
+    for (index, station_m) in stations.into_iter().enumerate() {
+        let (center, tangent) = baseline
+            .point_and_tangent_at_chainage(station_m)
+            .ok_or_else(|| {
+                GeomError::InvalidParameter(format!(
+                    "failed to evaluate baseline tangent at station {station_m}"
+                ))
+            })?;
+
+        // Right-hand perpendicular normal in XY (Easting, Northing): looking forward along `tangent`,
+        // left is (-ty, tx) and right is (ty, -tx).
+        let normal_right = Vec2::new(tangent.y, -tangent.x);
+        let frame = LocalFrame::new(Vec3::new(center.x, center.y, 0.0));
+        let p_start = frame.to_world_2d(normal_right.scale(-config.left_width_m));
+        let p_end = frame.to_world_2d(normal_right.scale(config.right_width_m));
+        let line = SectionPolyline::from_line(p_start, p_end)?;
+
+        lines.push(BatchSectionLine {
+            index,
+            id: format!("SEC_{:03}", index + 1),
+            station_m,
+            center,
+            tangent,
+            normal_right,
+            left_width_m: config.left_width_m,
+            right_width_m: config.right_width_m,
+            line,
+        });
+    }
+
+    Ok(lines)
+}
+
+/// Generate perpendicular batch cross-sections along `baseline` and slice all `surfaces`
+/// simultaneously via their prebuilt `FlatBvh` indexes in deterministic parallel order.
+pub fn slice_batch_surfaces(
+    baseline: &SectionPolyline,
+    config: &BatchSectionConfig,
+    surfaces: &[SurfaceSectionInput<'_>],
+) -> Result<Vec<BatchSectionItem>, GeomError> {
+    let lines = generate_batch_section_lines(baseline, config)?;
+    let items: Vec<BatchSectionItem> = lines
+        .into_par_iter()
+        .map(|section_line| {
+            let profiles = slice_surfaces(surfaces, &section_line.line);
+            BatchSectionItem {
+                section_line,
+                profiles,
+                multi_seam: None,
+            }
+        })
+        .collect();
+    Ok(items)
+}
+
+/// Generate perpendicular batch cross-sections along `baseline` and slice Topo, Pit Base,
+/// and ordered Multi-Seam Roof/Floor surfaces simultaneously via `FlatBvh` in deterministic
+/// parallel order (`DEC-008`).
+pub fn slice_batch_multi_seam(
+    baseline: &SectionPolyline,
+    config: &BatchSectionConfig,
+    topo: Option<(&str, &TinMesh, &FlatBvh)>,
+    pit_base: Option<(&str, &TinMesh, &FlatBvh)>,
+    seams: &[SeamSectionSpec<'_>],
+) -> Result<Vec<BatchSectionItem>, GeomError> {
+    let lines = generate_batch_section_lines(baseline, config)?;
+    let items: Vec<BatchSectionItem> = lines
+        .into_par_iter()
+        .map(|section_line| {
+            let ms = slice_multi_seam_section(&section_line.line, topo, pit_base, seams);
+            let mut profiles = Vec::with_capacity(
+                usize::from(ms.topo.is_some())
+                    + usize::from(ms.pit_base.is_some())
+                    + ms.seam_roofs.len()
+                    + ms.seam_floors.len(),
+            );
+            if let Some(ref p) = ms.topo {
+                profiles.push(p.clone());
+            }
+            if let Some(ref p) = ms.pit_base {
+                profiles.push(p.clone());
+            }
+            profiles.extend(ms.seam_roofs.iter().cloned());
+            profiles.extend(ms.seam_floors.iter().cloned());
+            BatchSectionItem {
+                section_line,
+                profiles,
+                multi_seam: Some(ms),
+            }
+        })
+        .collect();
+    Ok(items)
 }

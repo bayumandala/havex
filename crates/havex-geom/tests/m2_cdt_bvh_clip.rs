@@ -2,9 +2,10 @@
 
 use havex_geom::{
     barycentric_z, build_cdt, canonical_edge, clip_tin_to_boundaries, clip_tin_to_boundary,
-    filter_max_edge_length, filter_max_edge_length_with_options, is_ccw_2d, point_in_triangle_2d,
-    segment_intersects_aabb_2d_local, Aabb2, BoundaryPolygon, EdgeLengthMode, FlatBvh, GeomError,
-    LocalFrame, RawTriangleMesh, TinMesh, Vec2, Vec3,
+    filter_max_edge_length, filter_max_edge_length_scoped, filter_max_edge_length_with_options,
+    is_ccw_2d, point_in_triangle_2d, segment_intersects_aabb_2d_local, Aabb2, BoundaryPolygon,
+    EdgeLengthMode, EdgeTrimScope, FlatBvh, GeomError, LocalFrame, RawTriangleMesh, TinMesh, Vec2,
+    Vec3,
 };
 use std::collections::BTreeSet;
 
@@ -636,4 +637,100 @@ fn max_edge_length_preserve_breaklines_keeps_long_bench_wall_and_prunes_bridge()
     assert_all_ccw_and_valid(&kept_3d, 1e-10);
     assert_eq!(kept_3d.triangle_count(), 1);
     assert_eq!(kept_3d.breakline_edges.len(), 1);
+}
+
+#[test]
+fn clip_tin_self_intersecting_bowtie_boundary_succeeds_at_utm() {
+    // Regression test: real-world CAD/MineScape boundary polygons often contain small
+    // digitized self-intersecting corners (bowtie crossings where edge [i, i+1] crosses [i-1, i+2]).
+    let mut pts = Vec::new();
+    for iy in 0..=4 {
+        for ix in 0..=4 {
+            pts.push(
+                Vec3::new(ix as f64 * 25.0, iy as f64 * 25.0, 100.0 + 0.1 * ix as f64) + UTM_SHIFT,
+            );
+        }
+    }
+    let mesh = build_cdt(&pts, &[], 1e-10).unwrap();
+    let bvh = FlatBvh::build(&mesh);
+
+    // Rectangle [10, 90] x [10, 90] with a self-intersecting bowtie loop at the top-right corner:
+    // (90, 10) -> (90, 90) -> (80, 85) -> (95, 80) -> (10, 90) -> (10, 10)
+    // Edge (80,85)-(95,80) strictly crosses edge (90,10)-(90,90)!
+    let bowtie_boundary = BoundaryPolygon {
+        exterior: vec![
+            Vec2::new(10.0, 10.0) + UTM_SHIFT.xy(),
+            Vec2::new(90.0, 10.0) + UTM_SHIFT.xy(),
+            Vec2::new(90.0, 90.0) + UTM_SHIFT.xy(),
+            Vec2::new(80.0, 85.0) + UTM_SHIFT.xy(),
+            Vec2::new(95.0, 80.0) + UTM_SHIFT.xy(),
+            Vec2::new(10.0, 90.0) + UTM_SHIFT.xy(),
+        ],
+        holes: Vec::new(),
+    };
+
+    let clipped = clip_tin_to_boundary(&mesh, &bvh, &bowtie_boundary, 1e-10).unwrap();
+    assert_all_ccw_and_valid(&clipped, 1e-10);
+    assert!(clipped.triangle_count() > 0);
+    // Clipped area must stay strictly within the mesh extent and positive.
+    assert!(clipped.area_2d() > 4_000.0 && clipped.area_2d() < 7_000.0);
+}
+
+#[test]
+fn boundary_peel_removes_concave_bridge_triangles_without_interior_holes_utm() {
+    // L-shaped point cloud with 20m spacing:
+    // - Bottom bar: x in [0, 100], y in [0, 40] (area = 4000 m^2)
+    // - Left bar:   x in [0, 40],  y in [40, 100] (area = 2400 m^2)
+    // True concave L-shape area = 6400 m^2.
+    // Convex hull adds triangle (40, 100)-(100, 40)-(40, 40) = 1800 m^2 -> 8200 m^2.
+    // Interior diagonal in 20x20 cell is 28.28 m; bridge edge (40,100)-(100,40) is 84.85 m.
+    let mut pts = Vec::new();
+    for iy in 0..=5 {
+        for ix in 0..=5 {
+            let lx = ix as f64 * 20.0;
+            let ly = iy as f64 * 20.0;
+            if lx > 40.0 && ly > 40.0 {
+                continue;
+            }
+            pts.push(Vec3::new(lx, ly, 100.0 + 0.05 * lx) + UTM_SHIFT);
+        }
+    }
+
+    let cdt = build_cdt(&pts, &[], 1e-10).unwrap();
+    assert!(
+        (cdt.area_2d() - 8_200.0).abs() < 1e-6,
+        "untrimmed convex hull area should be 8200, got {}",
+        cdt.area_2d()
+    );
+
+    // Threshold 25 m peels all concave-bay bridge triangles (84.85 m, 56.57 m, 28.28 m) down to
+    // the exact 6400 m^2 L-shape (whose true exterior edges are 20 m <= 25 m), while keeping all
+    // interior 20x20 cells intact despite their 28.28 m interior diagonals.
+    let peeled = filter_max_edge_length_scoped(
+        &cdt,
+        25.0,
+        EdgeLengthMode::Plan2D,
+        true,
+        EdgeTrimScope::BoundaryPeel,
+    )
+    .unwrap();
+    assert_all_ccw_and_valid(&peeled, 1e-10);
+    assert!(
+        (peeled.area_2d() - 6_400.0).abs() < 1e-6,
+        "boundary-peeled L-shape area should be 6400, got {}",
+        peeled.area_2d()
+    );
+
+    // By contrast, AllTriangles at 25 m removes interior triangles whose 28.28 m diagonals exceed 25 m.
+    let all_tris_err = filter_max_edge_length_scoped(
+        &cdt,
+        25.0,
+        EdgeLengthMode::Plan2D,
+        true,
+        EdgeTrimScope::AllTriangles,
+    );
+    assert!(
+        all_tris_err.is_err(),
+        "AllTriangles at 25m should drop triangles with 28.28m interior diagonals"
+    );
 }

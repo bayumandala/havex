@@ -434,10 +434,18 @@ pub(crate) fn filter_raw_by_layers(raw: &RawImportData, layers: &[String]) -> Ra
         }
     }
 
+    let texts = raw
+        .texts
+        .iter()
+        .filter(|t| allowed.contains(t.layer.as_str()))
+        .cloned()
+        .collect();
+
     RawImportData {
         points,
         strings,
         mesh,
+        texts,
     }
 }
 
@@ -463,6 +471,8 @@ mod tests {
             },
             aabb: Aabb2::new(Vec2::new(0.0, 0.0), Vec2::new(10.0, 10.0)),
             area_2d: 100.0,
+            exterior_z: Vec::new(),
+            holes_z: Vec::new(),
         };
         vec![mk(1, "P814_B11"), mk(2, "P814_B12"), mk(3, "BLOCKS#3")]
     }

@@ -65,251 +65,209 @@ pub fn clip_tin_to_boundaries(
     let mut cand_tris: Vec<u32> = Vec::new();
     let mut b_cands: Vec<u32> = Vec::new();
 
-    for boundary in boundaries {
-        // 1. Validate and normalize exterior (CCW) and holes (CW).
-        let mut exterior = clean_ring(&boundary.exterior, "exterior")?;
-        let frame = compute_ring_frame(&exterior)?;
+    let union = triangulate_boundaries_union_local(boundaries)?;
+    if !union.union_aabb.intersects(mesh.aabb.xy()) {
+        return Err(GeomError::DegenerateMesh(
+            "clipping produced zero valid triangles inside boundaries".to_string(),
+        ));
+    }
 
-        let ext_area = signed_ring_area_local(&exterior, frame);
-        if ext_area.abs() <= 1e-12 {
-            return Err(GeomError::InvalidBoundaryPolygon(
-                "exterior ring has zero area".to_string(),
-            ));
-        }
-        if ext_area < 0.0 {
-            exterior.reverse();
-        }
+    let frame = union.frame;
+    let boundary_tris_local = union.triangles_local;
+    let boundary_tri_aabbs: Vec<Aabb3> = boundary_tris_local
+        .iter()
+        .map(|&[a, b, c]| {
+            let wa = frame.to_world_2d(a);
+            let wb = frame.to_world_2d(b);
+            let wc = frame.to_world_2d(c);
+            let mut bb = Aabb3::new(Vec3::new(wa.x, wa.y, 0.0), Vec3::new(wa.x, wa.y, 0.0));
+            bb.expand_point(Vec3::new(wb.x, wb.y, 0.0));
+            bb.expand_point(Vec3::new(wc.x, wc.y, 0.0));
+            bb
+        })
+        .collect();
+    let boundary_bvh = FlatBvh::build_from_aabbs(&boundary_tri_aabbs);
 
-        let mut holes: Vec<Vec<Vec2>> = Vec::with_capacity(boundary.holes.len());
-        for (hi, hole) in boundary.holes.iter().enumerate() {
-            let mut cleaned = clean_ring(hole, &format!("hole[{hi}]"))?;
-            let h_area = signed_ring_area_local(&cleaned, frame);
-            if h_area.abs() <= 1e-12 {
-                return Err(GeomError::InvalidBoundaryPolygon(format!(
-                    "hole[{hi}] has zero area"
-                )));
-            }
-            if h_area > 0.0 {
-                cleaned.reverse();
-            }
-            holes.push(cleaned);
-        }
-
-        let boundary_aabb = Aabb2::from_points(&exterior).ok_or_else(|| {
-            GeomError::InvalidBoundaryPolygon("could not compute exterior AABB".to_string())
-        })?;
-
-        // Fast skip if this boundary does not overlap the mesh AABB at all.
-        if !boundary_aabb.intersects(mesh.aabb.xy()) {
-            continue;
-        }
-
-        // 2. Filter candidate TIN triangles via BVH.
-        cand_tris.clear();
-        bvh.query_aabb_2d(boundary_aabb, &mut cand_tris);
-        if cand_tris.is_empty() {
-            continue;
-        }
-        cand_tris.sort_unstable();
-        cand_tris.dedup();
-
-        // 3. Triangulate boundary polygon (exterior minus holes) via 2.5D CDT.
-        let boundary_tris_local = triangulate_boundary_local(&exterior, &holes, frame)?;
-        if boundary_tris_local.is_empty() {
-            return Err(GeomError::InvalidBoundaryPolygon(
-                "boundary polygon produced zero interior triangles".to_string(),
-            ));
-        }
-
-        let boundary_tri_aabbs: Vec<Aabb3> = boundary_tris_local
-            .iter()
-            .map(|&[a, b, c]| {
-                let wa = frame.to_world_2d(a);
-                let wb = frame.to_world_2d(b);
-                let wc = frame.to_world_2d(c);
-                let mut bb = Aabb3::new(Vec3::new(wa.x, wa.y, 0.0), Vec3::new(wa.x, wa.y, 0.0));
-                bb.expand_point(Vec3::new(wb.x, wb.y, 0.0));
-                bb.expand_point(Vec3::new(wc.x, wc.y, 0.0));
-                bb
-            })
-            .collect();
-        let boundary_bvh = FlatBvh::build_from_aabbs(&boundary_tri_aabbs);
-
-        let ext_local: Vec<Vec2> = exterior.iter().map(|&p| frame.to_local_2d(p)).collect();
-        let holes_local: Vec<Vec<Vec2>> = holes
-            .iter()
-            .map(|h| h.iter().map(|&p| frame.to_local_2d(p)).collect())
-            .collect();
-
-        let mut all_boundary_edges_local: Vec<(Vec2, Vec2, Aabb2)> = Vec::new();
-        push_ring_edges(&ext_local, &mut all_boundary_edges_local);
-        for h in &holes_local {
+    let mut all_boundary_edges_local: Vec<(Vec2, Vec2, Aabb2)> = Vec::new();
+    let mut all_boundary_pts_local: Vec<Vec2> = Vec::new();
+    for (ext_local, holes_local, _) in &union.polygons_local {
+        push_ring_edges(ext_local, &mut all_boundary_edges_local);
+        all_boundary_pts_local.extend_from_slice(ext_local);
+        for h in holes_local {
             push_ring_edges(h, &mut all_boundary_edges_local);
-        }
-
-        let mut all_boundary_pts_local: Vec<Vec2> = Vec::new();
-        all_boundary_pts_local.extend_from_slice(&ext_local);
-        for h in &holes_local {
             all_boundary_pts_local.extend_from_slice(h);
         }
+    }
 
-        for &tri_idx in &cand_tris {
-            let Some(&[i0, i1, i2]) = mesh.triangles.get(tri_idx as usize) else {
-                continue;
-            };
-            let (Some(a), Some(b), Some(c)) = (
-                mesh.vertex_vec3(i0),
-                mesh.vertex_vec3(i1),
-                mesh.vertex_vec3(i2),
-            ) else {
-                continue;
-            };
+    // Filter candidate TIN triangles overlapping the union boundary AABB via BVH.
+    bvh.query_aabb_2d(union.union_aabb, &mut cand_tris);
+    if cand_tris.is_empty() {
+        return Err(GeomError::DegenerateMesh(
+            "clipping produced zero valid triangles inside boundaries".to_string(),
+        ));
+    }
+    cand_tris.sort_unstable();
+    cand_tris.dedup();
 
-            let la = frame.to_local_2d(a.xy());
-            let lb = frame.to_local_2d(b.xy());
-            let lc = frame.to_local_2d(c.xy());
-            let tri_local_bb = triangle_aabb2(la, lb, lc);
+    for &tri_idx in &cand_tris {
+        let Some(&[i0, i1, i2]) = mesh.triangles.get(tri_idx as usize) else {
+            continue;
+        };
+        let (Some(a), Some(b), Some(c)) = (
+            mesh.vertex_vec3(i0),
+            mesh.vertex_vec3(i1),
+            mesh.vertex_vec3(i2),
+        ) else {
+            continue;
+        };
 
-            let mut parent_bl_segs: [(Vec2, Vec2); 3] = [(Vec2::ZERO, Vec2::ZERO); 3];
-            let mut parent_bl_count = 0usize;
-            if !orig_breaklines.is_empty() {
-                let tri_edges = [
-                    (canonical_edge(i0, i1), la, lb),
-                    (canonical_edge(i1, i2), lb, lc),
-                    (canonical_edge(i2, i0), lc, la),
-                ];
-                for (e, p0, p1) in tri_edges {
-                    if orig_breaklines.contains(&e) {
-                        parent_bl_segs[parent_bl_count] = (p0, p1);
-                        parent_bl_count += 1;
+        let la = frame.to_local_2d(a.xy());
+        let lb = frame.to_local_2d(b.xy());
+        let lc = frame.to_local_2d(c.xy());
+        let tri_local_bb = triangle_aabb2(la, lb, lc);
+
+        let mut parent_bl_segs: [(Vec2, Vec2); 3] = [(Vec2::ZERO, Vec2::ZERO); 3];
+        let mut parent_bl_count = 0usize;
+        if !orig_breaklines.is_empty() {
+            let tri_edges = [
+                (canonical_edge(i0, i1), la, lb),
+                (canonical_edge(i1, i2), lb, lc),
+                (canonical_edge(i2, i0), lc, la),
+            ];
+            for (e, p0, p1) in tri_edges {
+                if orig_breaklines.contains(&e) {
+                    parent_bl_segs[parent_bl_count] = (p0, p1);
+                    parent_bl_count += 1;
+                }
+            }
+        }
+
+        let strictly_inside = !triangle_touches_boundary(
+            la,
+            lb,
+            lc,
+            tri_local_bb,
+            &all_boundary_edges_local,
+            &all_boundary_pts_local,
+        ) && union.polygons_local.iter().any(|(ext_l, holes_l, bb_l)| {
+            bb_l.contains_point(la)
+                && bb_l.contains_point(lb)
+                && bb_l.contains_point(lc)
+                && is_strictly_inside_polygon(la, ext_l, holes_l)
+                && is_strictly_inside_polygon(lb, ext_l, holes_l)
+                && is_strictly_inside_polygon(lc, ext_l, holes_l)
+        });
+
+        if strictly_inside {
+            let w0 = weld_vertex(
+                a,
+                weld_frame,
+                &mut out_vertices,
+                &mut out_local,
+                &mut weld_buckets,
+            );
+            let w1 = weld_vertex(
+                b,
+                weld_frame,
+                &mut out_vertices,
+                &mut out_local,
+                &mut weld_buckets,
+            );
+            let w2 = weld_vertex(
+                c,
+                weld_frame,
+                &mut out_vertices,
+                &mut out_local,
+                &mut weld_buckets,
+            );
+            if w0 != w1 && w1 != w2 && w2 != w0 {
+                out_triangles.push(canonical_ccw_triangle([w0, w1, w2]));
+                if parent_bl_count > 0 {
+                    if orig_breaklines.contains(&canonical_edge(i0, i1)) {
+                        out_breaklines.insert(canonical_edge(w0, w1));
+                    }
+                    if orig_breaklines.contains(&canonical_edge(i1, i2)) {
+                        out_breaklines.insert(canonical_edge(w1, w2));
+                    }
+                    if orig_breaklines.contains(&canonical_edge(i2, i0)) {
+                        out_breaklines.insert(canonical_edge(w2, w0));
                     }
                 }
             }
+            continue;
+        }
 
-            let strictly_inside = is_strictly_inside_polygon(la, &ext_local, &holes_local)
-                && is_strictly_inside_polygon(lb, &ext_local, &holes_local)
-                && is_strictly_inside_polygon(lc, &ext_local, &holes_local)
-                && !triangle_touches_boundary(
-                    la,
-                    lb,
-                    lc,
-                    tri_local_bb,
-                    &all_boundary_edges_local,
-                    &all_boundary_pts_local,
-                );
+        let tri_world_bb = triangle_aabb2(a.xy(), b.xy(), c.xy());
+        b_cands.clear();
+        boundary_bvh.query_aabb_2d(tri_world_bb, &mut b_cands);
+        b_cands.sort_unstable();
+        b_cands.dedup();
 
-            if strictly_inside {
+        for &bj in &b_cands {
+            let clip_tri = boundary_tris_local[bj as usize];
+            let mut poly = [Vec2::ZERO; 12];
+            let poly_len = clip_triangle_against_ccw_triangle([la, lb, lc], clip_tri, &mut poly);
+            if poly_len < 3 {
+                continue;
+            }
+
+            let p0 = poly[0];
+            for k in 1..(poly_len - 1) {
+                let p1 = poly[k];
+                let p2 = poly[k + 1];
+                let orient = orient2d_raw(p0, p1, p2);
+                let area = 0.5 * orient.abs();
+                if orient <= 0.0 || area < min_triangle_area {
+                    continue;
+                }
+
+                let wp0_2d = frame.to_world_2d(p0);
+                let wp1_2d = frame.to_world_2d(p1);
+                let wp2_2d = frame.to_world_2d(p2);
+
+                let (Some(z0), Some(z1), Some(z2)) = (
+                    barycentric_z(wp0_2d, a, b, c, frame),
+                    barycentric_z(wp1_2d, a, b, c, frame),
+                    barycentric_z(wp2_2d, a, b, c, frame),
+                ) else {
+                    continue;
+                };
+
                 let w0 = weld_vertex(
-                    a,
+                    Vec3::new(wp0_2d.x, wp0_2d.y, z0),
                     weld_frame,
                     &mut out_vertices,
                     &mut out_local,
                     &mut weld_buckets,
                 );
                 let w1 = weld_vertex(
-                    b,
+                    Vec3::new(wp1_2d.x, wp1_2d.y, z1),
                     weld_frame,
                     &mut out_vertices,
                     &mut out_local,
                     &mut weld_buckets,
                 );
                 let w2 = weld_vertex(
-                    c,
+                    Vec3::new(wp2_2d.x, wp2_2d.y, z2),
                     weld_frame,
                     &mut out_vertices,
                     &mut out_local,
                     &mut weld_buckets,
                 );
-                if w0 != w1 && w1 != w2 && w2 != w0 {
-                    out_triangles.push(canonical_ccw_triangle([w0, w1, w2]));
-                    if parent_bl_count > 0 {
-                        if orig_breaklines.contains(&canonical_edge(i0, i1)) {
-                            out_breaklines.insert(canonical_edge(w0, w1));
-                        }
-                        if orig_breaklines.contains(&canonical_edge(i1, i2)) {
-                            out_breaklines.insert(canonical_edge(w1, w2));
-                        }
-                        if orig_breaklines.contains(&canonical_edge(i2, i0)) {
-                            out_breaklines.insert(canonical_edge(w2, w0));
-                        }
-                    }
-                }
-                continue;
-            }
 
-            let tri_world_bb = triangle_aabb2(a.xy(), b.xy(), c.xy());
-            b_cands.clear();
-            boundary_bvh.query_aabb_2d(tri_world_bb, &mut b_cands);
-            b_cands.sort_unstable();
-            b_cands.dedup();
-
-            for &bj in &b_cands {
-                let clip_tri = boundary_tris_local[bj as usize];
-                let mut poly = [Vec2::ZERO; 12];
-                let poly_len =
-                    clip_triangle_against_ccw_triangle([la, lb, lc], clip_tri, &mut poly);
-                if poly_len < 3 {
+                if w0 == w1 || w1 == w2 || w2 == w0 {
                     continue;
                 }
+                out_triangles.push(canonical_ccw_triangle([w0, w1, w2]));
 
-                let p0 = poly[0];
-                for k in 1..(poly_len - 1) {
-                    let p1 = poly[k];
-                    let p2 = poly[k + 1];
-                    let orient = orient2d_raw(p0, p1, p2);
-                    let area = 0.5 * orient.abs();
-                    if orient <= 0.0 || area < min_triangle_area {
-                        continue;
-                    }
-
-                    let wp0_2d = frame.to_world_2d(p0);
-                    let wp1_2d = frame.to_world_2d(p1);
-                    let wp2_2d = frame.to_world_2d(p2);
-
-                    let (Some(z0), Some(z1), Some(z2)) = (
-                        barycentric_z(wp0_2d, a, b, c, frame),
-                        barycentric_z(wp1_2d, a, b, c, frame),
-                        barycentric_z(wp2_2d, a, b, c, frame),
-                    ) else {
-                        continue;
-                    };
-
-                    let w0 = weld_vertex(
-                        Vec3::new(wp0_2d.x, wp0_2d.y, z0),
-                        weld_frame,
-                        &mut out_vertices,
-                        &mut out_local,
-                        &mut weld_buckets,
-                    );
-                    let w1 = weld_vertex(
-                        Vec3::new(wp1_2d.x, wp1_2d.y, z1),
-                        weld_frame,
-                        &mut out_vertices,
-                        &mut out_local,
-                        &mut weld_buckets,
-                    );
-                    let w2 = weld_vertex(
-                        Vec3::new(wp2_2d.x, wp2_2d.y, z2),
-                        weld_frame,
-                        &mut out_vertices,
-                        &mut out_local,
-                        &mut weld_buckets,
-                    );
-
-                    if w0 == w1 || w1 == w2 || w2 == w0 {
-                        continue;
-                    }
-                    out_triangles.push(canonical_ccw_triangle([w0, w1, w2]));
-
-                    if parent_bl_count > 0 {
-                        let sub_edges = [(w0, w1, p0, p1), (w1, w2, p1, p2), (w2, w0, p2, p0)];
-                        for (su, sv, sp, sq) in sub_edges {
-                            for &(bl_a, bl_b) in &parent_bl_segs[..parent_bl_count] {
-                                if point_on_segment_tol(sp, bl_a, bl_b, 1e-7)
-                                    && point_on_segment_tol(sq, bl_a, bl_b, 1e-7)
-                                {
-                                    out_breaklines.insert(canonical_edge(su, sv));
-                                }
+                if parent_bl_count > 0 {
+                    let sub_edges = [(w0, w1, p0, p1), (w1, w2, p1, p2), (w2, w0, p2, p0)];
+                    for (su, sv, sp, sq) in sub_edges {
+                        for &(bl_a, bl_b) in &parent_bl_segs[..parent_bl_count] {
+                            if point_on_segment_tol(sp, bl_a, bl_b, 1e-7)
+                                && point_on_segment_tol(sq, bl_a, bl_b, 1e-7)
+                            {
+                                out_breaklines.insert(canonical_edge(su, sv));
                             }
                         }
                     }
@@ -394,54 +352,158 @@ pub(crate) fn signed_ring_area_local(ring: &[Vec2], frame: LocalFrame) -> f64 {
     0.5 * sum
 }
 
-pub(crate) fn triangulate_boundary_local(
-    exterior: &[Vec2],
-    holes: &[Vec<Vec2>],
-    frame: LocalFrame,
-) -> Result<Vec<[Vec2; 3]>, GeomError> {
-    let mut pts_3d: Vec<Vec3> = Vec::new();
-    let mut edges: Vec<[u32; 2]> = Vec::new();
-    let mut dedup: BTreeMap<(u64, u64), u32> = BTreeMap::new();
+/// Non-overlapping 2D geometric union triangulation of one or more boundary polygons.
+pub(crate) struct UnionBoundaryTriangulation {
+    pub(crate) frame: LocalFrame,
+    pub(crate) triangles_local: Vec<[Vec2; 3]>,
+    pub(crate) union_aabb: Aabb2,
+    pub(crate) total_area_m2: f64,
+    pub(crate) polygons_local: Vec<(Vec<Vec2>, Vec<Vec<Vec2>>, Aabb2)>,
+}
 
-    let mut add_ring = |ring: &[Vec2]| {
-        let mut ring_ids: Vec<u32> = Vec::with_capacity(ring.len());
-        for &p in ring {
-            let lp = frame.to_local_2d(p);
-            let key = (lp.x.to_bits(), lp.y.to_bits());
-            let id = if let Some(&existing) = dedup.get(&key) {
-                existing
-            } else {
-                let new_id = pts_3d.len() as u32;
-                pts_3d.push(Vec3::new(lp.x, lp.y, 0.0));
-                dedup.insert(key, new_id);
-                new_id
-            };
-            ring_ids.push(id);
-        }
-        let m = ring_ids.len();
-        for i in 0..m {
-            let u = ring_ids[i];
-            let v = ring_ids[(i + 1) % m];
-            if u != v {
-                edges.push(canonical_edge(u, v));
-            }
-        }
-    };
-
-    add_ring(exterior);
-    for h in holes {
-        add_ring(h);
+/// Triangulate the exact 2D geometric union of one or more `BoundaryPolygon`s into pairwise-disjoint
+/// CCW triangles in a shared `LocalFrame`.
+///
+/// Prevents double-counting when a boundary layer contains overlapping, nested, or duplicate polygons.
+pub(crate) fn triangulate_boundaries_union_local(
+    boundaries: &[BoundaryPolygon],
+) -> Result<UnionBoundaryTriangulation, GeomError> {
+    if boundaries.is_empty() {
+        return Err(GeomError::InvalidBoundaryPolygon(
+            "at least one boundary polygon is required".to_string(),
+        ));
     }
 
-    let cdt = build_cdt(&pts_3d, &edges, 1e-14)?;
+    let mut cleaned_world: Vec<(Vec<Vec2>, Vec<Vec<Vec2>>)> = Vec::with_capacity(boundaries.len());
+    let mut union_aabb: Option<Aabb2> = None;
+    let mut sx = 0.0;
+    let mut sy = 0.0;
+    let mut pt_count = 0usize;
 
-    let ext_local: Vec<Vec2> = exterior.iter().map(|&p| frame.to_local_2d(p)).collect();
-    let holes_local: Vec<Vec<Vec2>> = holes
-        .iter()
-        .map(|h| h.iter().map(|&p| frame.to_local_2d(p)).collect())
-        .collect();
+    for boundary in boundaries {
+        let mut exterior = clean_ring(&boundary.exterior, "exterior")?;
+        let local_frame = compute_ring_frame(&exterior)?;
+        let ext_area = signed_ring_area_local(&exterior, local_frame);
+        if ext_area.abs() <= 1e-12 {
+            return Err(GeomError::InvalidBoundaryPolygon(
+                "exterior ring has zero area".to_string(),
+            ));
+        }
+        if ext_area < 0.0 {
+            exterior.reverse();
+        }
 
-    let mut result = Vec::with_capacity(cdt.triangles.len());
+        let mut holes: Vec<Vec<Vec2>> = Vec::with_capacity(boundary.holes.len());
+        for (hi, hole) in boundary.holes.iter().enumerate() {
+            let mut cleaned = clean_ring(hole, &format!("hole[{hi}]"))?;
+            let h_area = signed_ring_area_local(&cleaned, local_frame);
+            if h_area.abs() <= 1e-12 {
+                return Err(GeomError::InvalidBoundaryPolygon(format!(
+                    "hole[{hi}] has zero area"
+                )));
+            }
+            if h_area > 0.0 {
+                cleaned.reverse();
+            }
+            holes.push(cleaned);
+        }
+
+        let b_bb = Aabb2::from_points(&exterior).ok_or_else(|| {
+            GeomError::InvalidBoundaryPolygon("could not compute exterior AABB".to_string())
+        })?;
+        union_aabb = Some(match union_aabb {
+            None => b_bb,
+            Some(mut u) => {
+                u.expand_aabb(b_bb);
+                u
+            }
+        });
+
+        for &p in &exterior {
+            sx += p.x;
+            sy += p.y;
+            pt_count += 1;
+        }
+        cleaned_world.push((exterior, holes));
+    }
+
+    let union_aabb = union_aabb.ok_or_else(|| {
+        GeomError::InvalidBoundaryPolygon("could not compute boundary union AABB".to_string())
+    })?;
+    let frame = if pt_count > 0 {
+        LocalFrame::new(Vec3::new(
+            sx / (pt_count as f64),
+            sy / (pt_count as f64),
+            0.0,
+        ))
+    } else {
+        LocalFrame::new(Vec3::ZERO)
+    };
+
+    let mut pts_3d: Vec<Vec3> = Vec::new();
+    let mut edges: Vec<[u32; 2]> = Vec::new();
+    let inv_tol = 1.0 / WELD_TOL;
+    let tol_sq = WELD_TOL * WELD_TOL;
+    let mut pt_buckets: BTreeMap<(i64, i64), Vec<u32>> = BTreeMap::new();
+
+    let mut weld_pt = |lp: Vec2| -> u32 {
+        let bx = (lp.x * inv_tol).floor() as i64;
+        let by = (lp.y * inv_tol).floor() as i64;
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                if let Some(cands) = pt_buckets.get(&(bx + dx, by + dy)) {
+                    for &cid in cands {
+                        if pts_3d[cid as usize].xy().distance_sq(lp) <= tol_sq {
+                            return cid;
+                        }
+                    }
+                }
+            }
+        }
+        let id = pts_3d.len() as u32;
+        pts_3d.push(Vec3::new(lp.x, lp.y, 0.0));
+        pt_buckets.entry((bx, by)).or_default().push(id);
+        id
+    };
+
+    let mut polygons_local: Vec<(Vec<Vec2>, Vec<Vec<Vec2>>, Aabb2)> =
+        Vec::with_capacity(cleaned_world.len());
+
+    for (ext, holes) in &cleaned_world {
+        let ext_local: Vec<Vec2> = ext.iter().map(|&p| frame.to_local_2d(p)).collect();
+        let holes_local: Vec<Vec<Vec2>> = holes
+            .iter()
+            .map(|h| h.iter().map(|&p| frame.to_local_2d(p)).collect())
+            .collect();
+        let bb_local = Aabb2::from_points(&ext_local).ok_or_else(|| {
+            GeomError::InvalidBoundaryPolygon("could not compute local exterior AABB".to_string())
+        })?;
+
+        let mut add_ring_local = |ring: &[Vec2]| {
+            let ring_ids: Vec<u32> = ring.iter().map(|&lp| weld_pt(lp)).collect();
+            let m = ring_ids.len();
+            for i in 0..m {
+                let u = ring_ids[i];
+                let v = ring_ids[(i + 1) % m];
+                if u != v {
+                    edges.push(canonical_edge(u, v));
+                }
+            }
+        };
+
+        add_ring_local(&ext_local);
+        for h in &holes_local {
+            add_ring_local(h);
+        }
+        polygons_local.push((ext_local, holes_local, bb_local));
+    }
+
+    let planar_edges = split_crossing_edges_local(&mut pts_3d, &edges);
+    let cdt = build_cdt(&pts_3d, &planar_edges, 1e-14)?;
+
+    let mut triangles_local = Vec::with_capacity(cdt.triangles.len());
+    let mut area_sum = 0.0;
+    let mut area_comp = 0.0;
     for &[i0, i1, i2] in &cdt.triangles {
         let (Some(a), Some(b), Some(c)) = (
             cdt.vertex_vec3(i0),
@@ -454,15 +516,192 @@ pub(crate) fn triangulate_boundary_local(
         let b2 = b.xy();
         let c2 = c.xy();
         let centroid = Vec2::new((a2.x + b2.x + c2.x) / 3.0, (a2.y + b2.y + c2.y) / 3.0);
-        if point_in_ring_raycast(centroid, &ext_local)
-            && !holes_local
-                .iter()
-                .any(|h| point_in_ring_raycast(centroid, h))
-        {
-            result.push([a2, b2, c2]);
+        let inside_union = polygons_local.iter().any(|(ext_l, holes_l, bb_l)| {
+            bb_l.contains_point(centroid)
+                && point_in_ring_raycast(centroid, ext_l)
+                && !holes_l.iter().any(|h| point_in_ring_raycast(centroid, h))
+        });
+        if inside_union {
+            let tri_area = 0.5 * orient2d_raw(a2, b2, c2).abs();
+            // Neumaier compensated summation for exact union area.
+            let t = area_sum + tri_area;
+            if area_sum.abs() >= tri_area.abs() {
+                area_comp += (area_sum - t) + tri_area;
+            } else {
+                area_comp += (tri_area - t) + area_sum;
+            }
+            area_sum = t;
+            triangles_local.push([a2, b2, c2]);
         }
     }
-    Ok(result)
+
+    if triangles_local.is_empty() {
+        return Err(GeomError::InvalidBoundaryPolygon(
+            "boundary polygon produced zero interior triangles".to_string(),
+        ));
+    }
+
+    Ok(UnionBoundaryTriangulation {
+        frame,
+        triangles_local,
+        union_aabb,
+        total_area_m2: area_sum + area_comp,
+        polygons_local,
+    })
+}
+
+/// Deterministically split any strictly crossing 2D boundary constraint edges in local `f64`
+/// coordinates using an $O(N \log N)$ `FlatBvh` broadphase before calling `build_cdt`.
+///
+/// This prevents `ConstraintRecoveryFailed` on real-world digitized CAD/mining boundary polygons
+/// containing self-intersecting corners (e.g. tiny bowties or crossing ring segments).
+fn split_crossing_edges_local(pts: &mut Vec<Vec3>, raw_edges: &[[u32; 2]]) -> Vec<[u32; 2]> {
+    let mut edges: Vec<[u32; 2]> = raw_edges
+        .iter()
+        .copied()
+        .filter(|&[u, v]| u != v)
+        .map(|[u, v]| canonical_edge(u, v))
+        .collect();
+    edges.sort_unstable();
+    edges.dedup();
+
+    if edges.len() < 2 {
+        return edges;
+    }
+
+    let inv_tol = 1.0 / WELD_TOL;
+    let mut pt_buckets: BTreeMap<(i64, i64), Vec<u32>> = BTreeMap::new();
+    for (idx, p) in pts.iter().enumerate() {
+        let bx = (p.x * inv_tol).floor() as i64;
+        let by = (p.y * inv_tol).floor() as i64;
+        pt_buckets.entry((bx, by)).or_default().push(idx as u32);
+    }
+
+    let weld_local_pt =
+        |p: Vec2, pts: &mut Vec<Vec3>, buckets: &mut BTreeMap<(i64, i64), Vec<u32>>| -> u32 {
+            let bx = (p.x * inv_tol).floor() as i64;
+            let by = (p.y * inv_tol).floor() as i64;
+            let tol_sq = WELD_TOL * WELD_TOL;
+            for dx in -1..=1 {
+                for dy in -1..=1 {
+                    if let Some(cands) = buckets.get(&(bx + dx, by + dy)) {
+                        for &cid in cands {
+                            let cp = pts[cid as usize].xy();
+                            if cp.distance_sq(p) <= tol_sq {
+                                return cid;
+                            }
+                        }
+                    }
+                }
+            }
+            let new_id = pts.len() as u32;
+            pts.push(Vec3::new(p.x, p.y, 0.0));
+            buckets.entry((bx, by)).or_default().push(new_id);
+            new_id
+        };
+
+    // Up to 4 planarization passes (normal non-crossing polygons finish on pass 0).
+    for _pass in 0..4 {
+        let edge_aabbs: Vec<Aabb3> = edges
+            .iter()
+            .map(|&[u, v]| {
+                let a = pts[u as usize];
+                let b = pts[v as usize];
+                Aabb3::new(
+                    Vec3::new(a.x.min(b.x), a.y.min(b.y), 0.0),
+                    Vec3::new(a.x.max(b.x), a.y.max(b.y), 0.0),
+                )
+            })
+            .collect();
+        let edge_bvh = FlatBvh::build_from_aabbs(&edge_aabbs);
+
+        let mut splits: Vec<Vec<(f64, u32)>> = vec![Vec::new(); edges.len()];
+        let mut cands: Vec<u32> = Vec::new();
+        let mut found_any = false;
+
+        for i in 0..edges.len() {
+            let [u1, v1] = edges[i];
+            let a = pts[u1 as usize].xy();
+            let b = pts[v1 as usize].xy();
+            let bb = Aabb2::from_two_points(a, b);
+
+            cands.clear();
+            edge_bvh.query_aabb_2d(bb, &mut cands);
+            cands.sort_unstable();
+            cands.dedup();
+
+            for &j_u32 in &cands {
+                let j = j_u32 as usize;
+                if j <= i {
+                    continue;
+                }
+                let [u2, v2] = edges[j];
+                if u1 == u2 || u1 == v2 || v1 == u2 || v1 == v2 {
+                    continue;
+                }
+                let c = pts[u2 as usize].xy();
+                let d = pts[v2 as usize].xy();
+
+                if !segment_intersects_strict_raw(a, b, c, d) {
+                    continue;
+                }
+                if let Some((t1, t2, p_int)) = segment_intersection_params_2d(a, b, c, d) {
+                    let vid = weld_local_pt(p_int, pts, &mut pt_buckets);
+                    splits[i].push((t1, vid));
+                    splits[j].push((t2, vid));
+                    found_any = true;
+                }
+            }
+        }
+
+        if !found_any {
+            break;
+        }
+
+        let mut next_edges: Vec<[u32; 2]> = Vec::with_capacity(edges.len() * 2);
+        for (i, &[u, v]) in edges.iter().enumerate() {
+            if splits[i].is_empty() {
+                next_edges.push(canonical_edge(u, v));
+                continue;
+            }
+            splits[i].sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            let mut prev = u;
+            for &(_, mid) in &splits[i] {
+                if mid != prev && mid != v {
+                    next_edges.push(canonical_edge(prev, mid));
+                    prev = mid;
+                }
+            }
+            if prev != v {
+                next_edges.push(canonical_edge(prev, v));
+            }
+        }
+
+        next_edges.sort_unstable();
+        next_edges.dedup();
+        edges = next_edges;
+    }
+
+    edges
+}
+
+/// Compute exact 2D line-segment intersection parameters `(t1, t2)` and intersection point
+/// for two strictly crossing segments `(a, b)` and `(c, d)`.
+fn segment_intersection_params_2d(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> Option<(f64, f64, Vec2)> {
+    let r = b - a;
+    let s = d - c;
+    let denom = r.cross(s);
+    if !denom.is_finite() || denom.abs() <= 1e-18 {
+        return None;
+    }
+    let ca = c - a;
+    let t1 = (ca.cross(s) / denom).clamp(0.0, 1.0);
+    let t2 = (ca.cross(r) / denom).clamp(0.0, 1.0);
+    let p = a + r.scale(t1);
+    if !p.is_finite() {
+        return None;
+    }
+    Some((t1, t2, p))
 }
 
 /// Standard ray-casting even-odd point-in-ring test in local 2D coordinates.

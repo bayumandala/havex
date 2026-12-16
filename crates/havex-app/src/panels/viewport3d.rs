@@ -1,5 +1,6 @@
 use crate::state::{AppState, InteractionMode};
 use egui::{Color32, FontId, Pos2, Rect, Sense, Stroke, TextureId, Vec2 as EguiVec2};
+use havex_geom::Vec3;
 
 /// Output returned each frame from the 3D viewport panel to coordinate offscreen texture sizing.
 #[derive(Debug, Clone, Copy)]
@@ -39,26 +40,28 @@ pub fn show_viewport3d(
     }
 
     // 2. Camera64 orbit / pan / zoom controls (full f64).
+    //    - Primary (left) drag in Navigate mode: Pan
+    //    - Middle drag: Orbit (3D rotate around pivot)
+    //    - Secondary (right) drag: Disabled (reserved for future context menu)
     let delta = response.drag_delta();
-    let shift_held = ui.input(|i| i.modifiers.shift);
     let is_navigate = state.interaction_mode == InteractionMode::Navigate;
 
-    if response.dragged_by(egui::PointerButton::Middle)
-        || (response.dragged_by(egui::PointerButton::Primary) && shift_held)
-    {
-        state.camera.pan_screen(
-            f64::from(delta.x),
-            f64::from(delta.y),
-            f64::from(rect.height()),
-        );
-    } else if response.dragged_by(egui::PointerButton::Secondary)
-        || (response.dragged_by(egui::PointerButton::Primary) && is_navigate && !shift_held)
-    {
+    if response.dragged_by(egui::PointerButton::Middle) {
         const ORBIT_SENSITIVITY: f64 = 0.006;
-        state.camera.orbit(
+        state.is_orbiting = true;
+        state.orbit_camera_around_pivot(
             -f64::from(delta.x) * ORBIT_SENSITIVITY,
             f64::from(delta.y) * ORBIT_SENSITIVITY,
         );
+    } else {
+        state.is_orbiting = false;
+        if response.dragged_by(egui::PointerButton::Primary) && is_navigate {
+            state.camera.pan_screen(
+                f64::from(delta.x),
+                f64::from(delta.y),
+                f64::from(rect.height()),
+            );
+        }
     }
 
     if response.hovered() {
@@ -67,6 +70,89 @@ pub fn show_viewport3d(
             let factor = (1.0 - f64::from(scroll_y) * 0.0015).clamp(0.25, 4.0);
             state.camera.zoom(factor);
         }
+    }
+
+    // 2b. Viewport hotkeys:
+    //     - Shift+A: toggle XYZ axis visibility on/off
+    //     - C (Centre): snap 3D rotation pivot to entity under cursor (vertex priority > surface > edge)
+    //     - T (Top): perpendicular top-down plan view (North up, East right)
+    //     - F (Fit): zoom extents to all active/visible loaded data
+    //     - W (Zoom Window): drag a rectangle to zoom into selected area
+    if !ui.ctx().egui_wants_keyboard_input() {
+        let (shift_a, key_c, key_t, key_f, key_w) = ui.input(|i| {
+            let no_ctrl_alt = !i.modifiers.ctrl && !i.modifiers.alt;
+            let bare = no_ctrl_alt && !i.modifiers.shift;
+            (
+                no_ctrl_alt && i.modifiers.shift && i.key_pressed(egui::Key::A),
+                bare && i.key_pressed(egui::Key::C),
+                bare && i.key_pressed(egui::Key::T),
+                bare && i.key_pressed(egui::Key::F),
+                bare && i.key_pressed(egui::Key::W),
+            )
+        });
+        if shift_a {
+            state.show_pivot_axis = !state.show_pivot_axis;
+        }
+        if key_c {
+            if let Some(pointer_pos) = response.hover_pos().filter(|p| rect.contains(*p)) {
+                let sx = f64::from(pointer_pos.x - rect.min.x);
+                let sy = f64::from(pointer_pos.y - rect.min.y);
+                let vw = f64::from(rect.width());
+                let vh = f64::from(rect.height());
+                if let Err(err) = state.set_pivot_from_screen_f64(sx, sy, vw, vh) {
+                    state.last_error = Some(err.to_string());
+                }
+            }
+        }
+        if key_t {
+            state.set_top_view_north_up();
+        }
+        if key_f {
+            let aspect = f64::from(logical_w) / f64::from(logical_h);
+            if let Err(err) = state.fit_camera_to_visible(aspect) {
+                state.last_error = Some(err.to_string());
+            }
+        }
+        if key_w {
+            state.zoom_window_start = None;
+            state.interaction_mode = InteractionMode::ZoomWindow;
+            state.status_message =
+                "Zoom Window (W): drag a rectangle in viewport (Esc to cancel).".to_string();
+        }
+    }
+
+    // 2c. Zoom Window (W) drag interaction: primary drag draws selection box, release zooms in.
+    if state.interaction_mode == InteractionMode::ZoomWindow {
+        if response.drag_started_by(egui::PointerButton::Primary) {
+            if let Some(pos) = response.interact_pointer_pos() {
+                state.zoom_window_start = Some([
+                    (pos.x - rect.min.x).clamp(0.0, rect.width()),
+                    (pos.y - rect.min.y).clamp(0.0, rect.height()),
+                ]);
+            }
+        }
+        if response.drag_stopped_by(egui::PointerButton::Primary) {
+            if let (Some([x0, y0]), Some(end_pos)) = (
+                state.zoom_window_start.take(),
+                response.interact_pointer_pos(),
+            ) {
+                let x1 = (end_pos.x - rect.min.x).clamp(0.0, rect.width());
+                let y1 = (end_pos.y - rect.min.y).clamp(0.0, rect.height());
+                if let Err(err) = state.zoom_to_screen_window_f64(
+                    f64::from(x0),
+                    f64::from(y0),
+                    f64::from(x1),
+                    f64::from(y1),
+                    f64::from(rect.width()),
+                    f64::from(rect.height()),
+                ) {
+                    state.last_error = Some(err.to_string());
+                }
+            }
+            state.interaction_mode = InteractionMode::Navigate;
+        }
+    } else {
+        state.zoom_window_start = None;
     }
 
     // 3. Exact f64 CPU raycast picking on hover & click (never reads f32 GPU depth buffer).
@@ -81,7 +167,20 @@ pub fn show_viewport3d(
                 Ok(hit) => {
                     state.hover_pick = hit.clone();
                     if response.clicked_by(egui::PointerButton::Primary) {
-                        if let Some(pick) = hit {
+                        if matches!(state.interaction_mode, InteractionMode::PickBoundary { .. }) {
+                            if let Err(err) = state.toggle_pick_boundary_at_screen(sx, sy, vw, vh) {
+                                state.last_error = Some(err.to_string());
+                            }
+                        } else if matches!(
+                            state.interaction_mode,
+                            InteractionMode::PickVolumeBoundary { .. }
+                        ) {
+                            if let Err(err) =
+                                state.toggle_pick_volume_boundary_at_screen(sx, sy, vw, vh)
+                            {
+                                state.last_error = Some(err.to_string());
+                            }
+                        } else if let Some(pick) = hit {
                             match state.interaction_mode.clone() {
                                 InteractionMode::Navigate => {
                                     state.last_click_pick = Some(pick);
@@ -89,18 +188,13 @@ pub fn show_viewport3d(
                                 InteractionMode::Measure3D => {
                                     state.record_measure_point(pick.point);
                                 }
-                                InteractionMode::PickBoundary { target_surface_id } => {
-                                    if let Err(err) = state.pick_boundary_for_surface(
-                                        &target_surface_id,
-                                        pick.point.xy(),
-                                    ) {
-                                        state.last_error = Some(err.to_string());
-                                    }
-                                }
+                                InteractionMode::PickBoundary { .. }
+                                | InteractionMode::PickVolumeBoundary { .. } => {}
                                 InteractionMode::DrawSectionLine
                                 | InteractionMode::DrawSectionPolyline => {
                                     state.record_section_point(pick.point, true);
                                 }
+                                InteractionMode::ZoomWindow => {}
                             }
                         }
                     }
@@ -122,19 +216,50 @@ pub fn show_viewport3d(
         }
     }
 
-    if ui.input(|i| i.key_pressed(egui::Key::Escape))
-        && matches!(
-            state.interaction_mode,
-            InteractionMode::DrawSectionLine | InteractionMode::DrawSectionPolyline
-        )
-    {
-        state.interaction_mode = InteractionMode::Navigate;
-        state.status_message = "Exited section drawing mode.".to_string();
+    if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+        match state.interaction_mode {
+            InteractionMode::PickBoundary { .. } => {
+                if let Err(err) = state.commit_pick_boundary() {
+                    state.last_error = Some(err.to_string());
+                }
+            }
+            InteractionMode::PickVolumeBoundary { .. } => {
+                if let Err(err) = state.commit_pick_volume_boundary() {
+                    state.last_error = Some(err.to_string());
+                }
+            }
+            _ => {}
+        }
     }
 
-    // 4. Draw 3D measurement markers & cross-section cut-line preview projected from f64 world space.
+    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        match state.interaction_mode {
+            InteractionMode::DrawSectionLine | InteractionMode::DrawSectionPolyline => {
+                state.interaction_mode = InteractionMode::Navigate;
+                state.status_message = "Exited section drawing mode.".to_string();
+            }
+            InteractionMode::ZoomWindow => {
+                state.zoom_window_start = None;
+                state.interaction_mode = InteractionMode::Navigate;
+                state.status_message = "Cancelled Zoom Window.".to_string();
+            }
+            InteractionMode::PickBoundary { .. } => {
+                state.cancel_pick_boundary();
+            }
+            InteractionMode::PickVolumeBoundary { .. } => {
+                state.cancel_pick_volume_boundary();
+            }
+            _ => {}
+        }
+    }
+
+    // 4. Draw DXF text annotations, 3D XYZ pivot axis, measurement markers, section preview, and zoom window.
+    draw_text_annotations(ui, state, rect);
+    draw_boundary_pick_overlay(ui, state, rect);
+    draw_pivot_axis_overlay(ui, state, rect);
     draw_measure_overlay(ui, state, rect);
     draw_section_overlay(ui, state, rect);
+    draw_zoom_window_overlay(ui, state, rect, response.interact_pointer_pos());
 
     // 5. Draw compact top-left performance & telemetry HUD.
     draw_stats_hud(ui, state, rect);
@@ -144,6 +269,93 @@ pub fn show_viewport3d(
         physical_height,
         aspect: f64::from(logical_w) / f64::from(logical_h),
     }
+}
+
+fn draw_boundary_pick_overlay(ui: &egui::Ui, state: &AppState, rect: Rect) {
+    let (selected_pairs, banner): (Vec<(String, u32)>, String) = match &state.interaction_mode {
+        InteractionMode::PickBoundary {
+            boundary_layer_id,
+            selected_feature_ids,
+            ..
+        } => {
+            let pairs = boundary_layer_id
+                .as_ref()
+                .map(|bid| {
+                    selected_feature_ids
+                        .iter()
+                        .map(|&fid| (bid.clone(), fid))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let banner = format!(
+                "PICK POLYGONS: {} selected  |  Click: toggle  |  Enter: apply crop  |  Esc: cancel",
+                selected_feature_ids.len()
+            );
+            (pairs, banner)
+        }
+        InteractionMode::PickVolumeBoundary { selected, .. } => {
+            let banner = format!(
+                "PICK VOLUME BOUNDARIES: {} selected  |  Click: toggle  |  Enter: confirm  |  Esc: cancel",
+                selected.len()
+            );
+            (selected.clone(), banner)
+        }
+        _ => return,
+    };
+
+    let painter = ui.painter_at(rect);
+    let vw = f64::from(rect.width());
+    let vh = f64::from(rect.height());
+    let highlight = Color32::from_rgb(0, 255, 224);
+
+    for (bid, fid) in &selected_pairs {
+        let Some(bnd) = state.boundaries.iter().find(|b| b.id == *bid) else {
+            continue;
+        };
+        let Some(feat) = bnd.features.iter().find(|f| f.id == *fid) else {
+            continue;
+        };
+        let ring = &feat.polygon.exterior;
+        if ring.len() < 2 {
+            continue;
+        }
+        let mut pts: Vec<Pos2> = Vec::with_capacity(ring.len() + 1);
+        for (i, &p) in ring.iter().enumerate() {
+            let z = feat.exterior_vertex_z(i, bnd.elevation_z);
+            let world = havex_geom::Vec3::new(p.x, p.y, z);
+            if let Some((sx, sy)) = state.project_world_to_screen(world, vw, vh) {
+                pts.push(Pos2::new(rect.min.x + sx, rect.min.y + sy));
+            }
+        }
+        if pts.len() >= 2 {
+            if pts.first() != pts.last() {
+                if let Some(&first) = pts.first() {
+                    pts.push(first);
+                }
+            }
+            painter.add(egui::Shape::line(pts, Stroke::new(3.0, highlight)));
+        }
+    }
+
+    let pos = Pos2::new(rect.center().x, rect.min.y + 18.0);
+    let galley = painter.layout_no_wrap(banner, FontId::proportional(13.0), highlight);
+    let bg_rect = Rect::from_center_size(pos, galley.size() + egui::vec2(16.0, 8.0));
+    painter.rect_filled(
+        bg_rect,
+        4.0,
+        Color32::from_rgba_unmultiplied(12, 20, 28, 225),
+    );
+    painter.rect_stroke(
+        bg_rect,
+        4.0,
+        Stroke::new(1.2, highlight),
+        egui::StrokeKind::Inside,
+    );
+    painter.galley(
+        Pos2::new(pos.x - galley.size().x * 0.5, pos.y - galley.size().y * 0.5),
+        galley,
+        highlight,
+    );
 }
 
 fn draw_measure_overlay(ui: &egui::Ui, state: &AppState, rect: Rect) {
@@ -265,8 +477,10 @@ fn draw_stats_hud(ui: &egui::Ui, state: &AppState, rect: Rect) {
         InteractionMode::Navigate => "Navigate",
         InteractionMode::Measure3D => "Measure 3D",
         InteractionMode::PickBoundary { .. } => "Pick Boundary",
+        InteractionMode::PickVolumeBoundary { .. } => "Pick Volume Boundary",
         InteractionMode::DrawSectionLine => "Section Line",
         InteractionMode::DrawSectionPolyline => "Section Polyline",
+        InteractionMode::ZoomWindow => "Zoom Window (W)",
     };
 
     let stats = state.frame_stats;
@@ -294,5 +508,180 @@ fn draw_stats_hud(ui: &egui::Ui, state: &AppState, rect: Rect) {
         pos + EguiVec2::new(6.0, 4.0),
         galley,
         Color32::from_rgb(228, 236, 245),
+    );
+}
+
+fn draw_text_annotations(ui: &egui::Ui, state: &AppState, rect: Rect) {
+    // shortcut: cap 2000 visible labels/frame to preserve 60 FPS; upgrade to spatial index/LOD if huge DXF text clouds are needed.
+    const MAX_VISIBLE_LABELS: usize = 2000;
+
+    let painter = ui.painter_at(rect);
+    let vw = f64::from(rect.width());
+    let vh = f64::from(rect.height());
+    let cull_rect = rect.expand(40.0);
+    let font = FontId::monospace(11.5);
+    let text_color = Color32::from_rgb(245, 248, 255);
+    let shadow_color = Color32::from_black_alpha(200);
+
+    let mut drawn = 0usize;
+    let mut draw_one = |pos_world: Vec3, label: &str| -> bool {
+        if drawn >= MAX_VISIBLE_LABELS {
+            return false;
+        }
+        if let Some((sx, sy)) = state.project_world_to_screen(pos_world, vw, vh) {
+            let p = Pos2::new(rect.min.x + sx, rect.min.y + sy);
+            if !cull_rect.contains(p) {
+                return true;
+            }
+            painter.text(
+                p + EguiVec2::new(1.0, 1.0),
+                egui::Align2::CENTER_CENTER,
+                label,
+                font.clone(),
+                shadow_color,
+            );
+            painter.text(
+                p,
+                egui::Align2::CENTER_CENTER,
+                label,
+                font.clone(),
+                text_color,
+            );
+            drawn += 1;
+        }
+        drawn < MAX_VISIBLE_LABELS
+    };
+
+    for surf in &state.surfaces {
+        if surf.visible && surf.show_texts {
+            for ann in &surf.texts {
+                if !draw_one(ann.position, &ann.text) {
+                    return;
+                }
+            }
+        }
+    }
+    for bnd in &state.boundaries {
+        if bnd.visible && bnd.show_texts {
+            for ann in &bnd.texts {
+                if !draw_one(ann.position, &ann.text) {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+fn draw_pivot_axis_overlay(ui: &egui::Ui, state: &AppState, rect: Rect) {
+    if !state.show_pivot_axis {
+        return;
+    }
+
+    let painter = ui.painter_at(rect);
+    let vw = f64::from(rect.width());
+    let vh = f64::from(rect.height());
+    let origin_world = state.active_pivot_world();
+
+    let Some((ox, oy)) = state.project_world_to_screen(origin_world, vw, vh) else {
+        return;
+    };
+    let origin_pos = Pos2::new(rect.min.x + ox, rect.min.y + oy);
+
+    // Subtle trackball ring while actively orbiting around the XYZ pivot.
+    if state.is_orbiting {
+        let radius = (rect.width().min(rect.height()) * 0.36).max(32.0);
+        painter.circle_stroke(
+            origin_pos,
+            radius,
+            Stroke::new(1.2, Color32::from_rgba_unmultiplied(210, 225, 240, 110)),
+        );
+    }
+
+    // Constant screen-space arm length (~14% of viewport half-height at pivot depth).
+    let pivot_dist = origin_world.distance_3d(state.camera.eye_world()).max(0.1);
+    let arm_m = (pivot_dist * (0.5 * state.camera.fov_y_rad).tan() * 0.14).max(0.1);
+    let axes = [
+        (
+            Vec3::new(origin_world.x + arm_m, origin_world.y, origin_world.z),
+            Color32::from_rgb(235, 64, 52),
+            "X",
+        ),
+        (
+            Vec3::new(origin_world.x, origin_world.y + arm_m, origin_world.z),
+            Color32::from_rgb(56, 214, 96),
+            "Y",
+        ),
+        (
+            Vec3::new(origin_world.x, origin_world.y, origin_world.z + arm_m),
+            Color32::from_rgb(72, 152, 255),
+            "Z",
+        ),
+    ];
+
+    for (tip_world, color, label) in axes {
+        let Some((tx, ty)) = state.project_world_to_screen(tip_world, vw, vh) else {
+            continue;
+        };
+        let tip_pos = Pos2::new(rect.min.x + tx, rect.min.y + ty);
+        painter.line_segment([origin_pos, tip_pos], Stroke::new(2.4, color));
+
+        let dir = tip_pos - origin_pos;
+        let len = dir.length();
+        if len > 8.0 {
+            let u = dir / len;
+            let perp = EguiVec2::new(-u.y, u.x);
+            let head_len = 9.0_f32.min(len * 0.35);
+            let head_w = 4.0_f32;
+            let p1 = tip_pos - u * head_len + perp * head_w;
+            let p2 = tip_pos - u * head_len - perp * head_w;
+            painter.line_segment([tip_pos, p1], Stroke::new(2.0, color));
+            painter.line_segment([tip_pos, p2], Stroke::new(2.0, color));
+            painter.text(
+                tip_pos + u * 10.0,
+                egui::Align2::CENTER_CENTER,
+                label,
+                FontId::monospace(12.5),
+                color,
+            );
+        }
+    }
+
+    // Pivot center dot.
+    painter.circle_filled(origin_pos, 4.0, Color32::WHITE);
+    painter.circle_stroke(origin_pos, 4.0, Stroke::new(1.5, Color32::BLACK));
+}
+
+fn draw_zoom_window_overlay(
+    ui: &egui::Ui,
+    state: &AppState,
+    rect: Rect,
+    pointer_pos: Option<Pos2>,
+) {
+    if state.interaction_mode != InteractionMode::ZoomWindow {
+        return;
+    }
+    let Some([sx, sy]) = state.zoom_window_start else {
+        return;
+    };
+    let Some(cur) = pointer_pos else {
+        return;
+    };
+    let p0 = Pos2::new(rect.min.x + sx, rect.min.y + sy);
+    let p1 = Pos2::new(
+        cur.x.clamp(rect.min.x, rect.max.x),
+        cur.y.clamp(rect.min.y, rect.max.y),
+    );
+    let box_rect = Rect::from_two_pos(p0, p1);
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(
+        box_rect,
+        0.0,
+        Color32::from_rgba_unmultiplied(64, 196, 255, 42),
+    );
+    painter.rect_stroke(
+        box_rect,
+        0.0,
+        Stroke::new(1.6, Color32::from_rgb(96, 224, 255)),
+        egui::StrokeKind::Middle,
     );
 }

@@ -1,8 +1,6 @@
 use crate::aabb::{Aabb2, Aabb3};
 use crate::bvh::FlatBvh;
-use crate::clip::{
-    clean_ring, compute_ring_frame, signed_ring_area_local, triangulate_boundary_local,
-};
+use crate::clip::triangulate_boundaries_union_local;
 use crate::convex_clip::{
     clip_convex_by_convex_local, integrate_linear_prism_volume, polygon_area_2d_local,
     split_convex_by_linear_threshold, PlaneZ, StackPoly2D,
@@ -76,90 +74,30 @@ pub(crate) struct BoundaryMask {
 pub(crate) fn build_boundary_mask(
     boundaries: &[BoundaryPolygon],
 ) -> Result<BoundaryMask, GeomError> {
-    if boundaries.is_empty() {
-        return Err(GeomError::InvalidBoundaryPolygon(
-            "at least one boundary polygon is required".to_string(),
-        ));
+    let union = triangulate_boundaries_union_local(boundaries)?;
+    let frame = union.frame;
+
+    let mut world_tris: Vec<[Vec2; 3]> = Vec::with_capacity(union.triangles_local.len());
+    let mut tri_aabbs: Vec<Aabb3> = Vec::with_capacity(union.triangles_local.len());
+
+    for [a, b, c] in union.triangles_local {
+        let wa = frame.to_world_2d(a);
+        let wb = frame.to_world_2d(b);
+        let wc = frame.to_world_2d(c);
+        let mut bb = Aabb3::new(Vec3::new(wa.x, wa.y, 0.0), Vec3::new(wa.x, wa.y, 0.0));
+        bb.expand_point(Vec3::new(wb.x, wb.y, 0.0));
+        bb.expand_point(Vec3::new(wc.x, wc.y, 0.0));
+        world_tris.push([wa, wb, wc]);
+        tri_aabbs.push(bb);
     }
 
-    let mut world_tris: Vec<[Vec2; 3]> = Vec::new();
-    let mut tri_aabbs: Vec<Aabb3> = Vec::new();
-    let mut union_aabb: Option<Aabb2> = None;
-    let mut total_area = NeumaierSum::default();
-
-    for boundary in boundaries {
-        let mut exterior = clean_ring(&boundary.exterior, "exterior")?;
-        let frame = compute_ring_frame(&exterior)?;
-
-        let ext_area = signed_ring_area_local(&exterior, frame);
-        if ext_area.abs() <= 1e-12 {
-            return Err(GeomError::InvalidBoundaryPolygon(
-                "exterior ring has zero area".to_string(),
-            ));
-        }
-        if ext_area < 0.0 {
-            exterior.reverse();
-        }
-
-        let mut holes: Vec<Vec<Vec2>> = Vec::with_capacity(boundary.holes.len());
-        let mut holes_area_sum = 0.0;
-        for (hi, hole) in boundary.holes.iter().enumerate() {
-            let mut cleaned = clean_ring(hole, &format!("hole[{hi}]"))?;
-            let h_area = signed_ring_area_local(&cleaned, frame);
-            if h_area.abs() <= 1e-12 {
-                return Err(GeomError::InvalidBoundaryPolygon(format!(
-                    "hole[{hi}] has zero area"
-                )));
-            }
-            if h_area > 0.0 {
-                cleaned.reverse();
-            }
-            holes_area_sum += h_area.abs();
-            holes.push(cleaned);
-        }
-
-        total_area.add((ext_area.abs() - holes_area_sum).max(0.0));
-
-        let b_bb = Aabb2::from_points(&exterior).ok_or_else(|| {
-            GeomError::InvalidBoundaryPolygon("could not compute exterior AABB".to_string())
-        })?;
-        union_aabb = Some(match union_aabb {
-            None => b_bb,
-            Some(mut u) => {
-                u.expand_aabb(b_bb);
-                u
-            }
-        });
-
-        let local_tris = triangulate_boundary_local(&exterior, &holes, frame)?;
-        if local_tris.is_empty() {
-            return Err(GeomError::InvalidBoundaryPolygon(
-                "boundary polygon produced zero interior triangles".to_string(),
-            ));
-        }
-
-        for [a, b, c] in local_tris {
-            let wa = frame.to_world_2d(a);
-            let wb = frame.to_world_2d(b);
-            let wc = frame.to_world_2d(c);
-            let mut bb = Aabb3::new(Vec3::new(wa.x, wa.y, 0.0), Vec3::new(wa.x, wa.y, 0.0));
-            bb.expand_point(Vec3::new(wb.x, wb.y, 0.0));
-            bb.expand_point(Vec3::new(wc.x, wc.y, 0.0));
-            world_tris.push([wa, wb, wc]);
-            tri_aabbs.push(bb);
-        }
-    }
-
-    let aabb = union_aabb.ok_or_else(|| {
-        GeomError::InvalidBoundaryPolygon("could not compute boundary union AABB".to_string())
-    })?;
     let bvh = FlatBvh::build_from_aabbs(&tri_aabbs);
 
     Ok(BoundaryMask {
         triangles: world_tris,
         bvh,
-        aabb,
-        total_area_m2: total_area.total(),
+        aabb: union.union_aabb,
+        total_area_m2: union.total_area_m2,
     })
 }
 

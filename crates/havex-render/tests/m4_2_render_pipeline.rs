@@ -378,8 +378,41 @@ fn lazy_upload_state_and_line_mesh_isolation() {
         aabb,
         area_2d,
         polygon: poly,
+        exterior_z: Vec::new(),
+        holes_z: Vec::new(),
     }];
     let bnd = build_boundary_lines(&boundary, origin, origin[2], [0.0, 1.0, 1.0, 1.0]);
+
+    // Verify per-vertex 3D Z is used when present (and falls back to elevation_z when empty).
+    let poly_3d = BoundaryPolygon {
+        exterior: vec![
+            Vec2::new(UTM_E, UTM_N),
+            Vec2::new(UTM_E + 50.0, UTM_N),
+            Vec2::new(UTM_E + 50.0, UTM_N + 50.0),
+        ],
+        holes: Vec::new(),
+    };
+    let boundary_3d = vec![BoundaryFeature {
+        id: 2,
+        label: "SLOPED_3D".into(),
+        source_layer: "BOUNDARY".into(),
+        aabb: poly_3d.aabb().unwrap(),
+        area_2d: poly_3d.area_2d(),
+        polygon: poly_3d,
+        exterior_z: vec![origin[2] + 10.0, origin[2] + 25.0, origin[2] - 5.0],
+        holes_z: Vec::new(),
+    }];
+    let bnd_3d = build_boundary_lines(
+        &boundary_3d,
+        origin,
+        origin[2] + 999.0,
+        [1.0, 1.0, 0.0, 1.0],
+    );
+    assert_eq!(bnd_3d.segment_count(), 3);
+    assert!((bnd_3d.local_aabb_min[2] - (-5.0)).abs() < 1e-9);
+    assert!((bnd_3d.local_aabb_max[2] - 25.0).abs() < 1e-9);
+    assert!((bnd_3d.vertices[0].position_rtc[2] - 10.0).abs() < 1e-5);
+    assert!((bnd_3d.vertices[1].position_rtc[2] - 25.0).abs() < 1e-5);
 
     assert!(wire.segment_count() > 0);
     assert_eq!(brk.segment_count(), mesh.breakline_edges.len());

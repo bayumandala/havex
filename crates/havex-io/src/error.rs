@@ -12,6 +12,9 @@ pub enum IoError {
     #[error("DXF parse error at line {line}: {message}")]
     InvalidDxf { line: usize, message: String },
 
+    #[error("Mincom DGN parse error: {0}")]
+    InvalidDgn(String),
+
     #[error("ASCII/CSV parse error at line {line}: {message}")]
     InvalidAscii { line: usize, message: String },
 
@@ -20,4 +23,20 @@ pub enum IoError {
 
     #[error("Invalid boundary polygon: {0}")]
     InvalidBoundary(String),
+
+    #[error("Invalid .hvxbin file: {0}")]
+    InvalidHvxBin(String),
+
+    #[error("Unsupported {context} schema_version {found} (supported: {supported})")]
+    UnsupportedSchemaVersion {
+        context: &'static str,
+        found: u32,
+        supported: u32,
+    },
+
+    #[error("Invalid .havex project: {0}")]
+    InvalidProject(String),
+
+    #[error("Missing layer file for '{layer_id}': {path}")]
+    MissingLayerFile { layer_id: String, path: String },
 }

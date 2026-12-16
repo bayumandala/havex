@@ -193,7 +193,8 @@ pub fn build_contour_lines(
     (major, minor)
 }
 
-/// Build closed boundary polygon lines (exterior + holes) from [`BoundaryFeature`]s at `elevation_z`.
+/// Build closed boundary polygon lines (exterior + holes) from [`BoundaryFeature`]s.
+/// Uses each feature's per-vertex `Z` (`exterior_z` / `holes_z`) when present, falling back to `elevation_z`.
 pub fn build_boundary_lines(
     boundaries: &[BoundaryFeature],
     origin: [f64; 3],
@@ -204,18 +205,38 @@ pub fn build_boundary_lines(
     let mut has_points = false;
 
     for feat in boundaries {
-        let rings = std::iter::once(&feat.polygon.exterior).chain(feat.polygon.holes.iter());
-        for ring in rings {
-            let n = ring.len();
+        let ext = &feat.polygon.exterior;
+        let ext_n = ext.len();
+        if ext_n >= 2 {
+            for i in 0..ext_n {
+                let next = (i + 1) % ext_n;
+                let a = ext[i];
+                let b = ext[next];
+                let az = feat.exterior_vertex_z(i, elevation_z);
+                let bz = feat.exterior_vertex_z(next, elevation_z);
+                geom.push_world_segment(
+                    [a.x, a.y, az],
+                    [b.x, b.y, bz],
+                    origin,
+                    color,
+                    &mut has_points,
+                );
+            }
+        }
+        for (hole_idx, hole) in feat.polygon.holes.iter().enumerate() {
+            let n = hole.len();
             if n < 2 {
                 continue;
             }
             for i in 0..n {
-                let a = ring[i];
-                let b = ring[(i + 1) % n];
+                let next = (i + 1) % n;
+                let a = hole[i];
+                let b = hole[next];
+                let az = feat.hole_vertex_z(hole_idx, i, elevation_z);
+                let bz = feat.hole_vertex_z(hole_idx, next, elevation_z);
                 geom.push_world_segment(
-                    [a.x, a.y, elevation_z],
-                    [b.x, b.y, elevation_z],
+                    [a.x, a.y, az],
+                    [b.x, b.y, bz],
                     origin,
                     color,
                     &mut has_points,

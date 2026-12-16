@@ -3,6 +3,7 @@ use havex_domain::{
     format_sr, MultiSeamSrBlockReport, MultiSeamSrReport, OverdigReport, OverdigRowReport,
     SeamReport, VolumeReport, VolumeRowReport,
 };
+use havex_geom::{BatchSectionItem, SeamSectionProfile, SurfaceSectionProfile};
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
@@ -11,6 +12,8 @@ const VOLUME_CSV_HEADER: &str = "label,cut_volume_bcm,fill_volume_bcm,net_volume
 const SR_SUMMARY_CSV_HEADER: &str = "label,total_excavation_bcm,total_coal_bcm,total_coal_ton,waste_bcm,stripping_ratio,global_covered_area_m2,cut_footprint_area_m2,boundary_area_m2,global_uncovered_area_m2";
 const SR_SEAM_CSV_HEADER: &str = "label,seam_name,sg,recovery,cot_m,coal_volume_bcm,coal_tonnage_mt,below_cot_bcm,seam_covered_area_m2,seam_uncovered_area_m2,inverted_area_m2,overlap_clamped_area_m2";
 const OVERDIG_CSV_HEADER: &str = "label,tolerance_m,overdig_area_m2,overdig_volume_bcm,overdig_excess_beyond_tol_bcm,on_grade_area_m2,on_grade_net_volume_bcm,underdig_area_m2,underdig_volume_bcm,underdig_excess_beyond_tol_bcm,covered_area_m2,boundary_area_m2,uncovered_area_m2,min_dz_m,max_dz_m,mean_dz_m";
+const SECTION_CSV_HEADER: &str =
+    "section_id,station_m,layer,segment_index,chainage_m,easting,northing,z,seam_thickness_m";
 
 /// Write a [`VolumeReport`] (single-row or multi-row `--per-boundary` + `TOTAL`) to a CSV file.
 pub fn write_volume_report_csv(
@@ -224,6 +227,105 @@ fn escape_csv_field(field: &str) -> String {
     } else {
         field.to_string()
     }
+}
+
+/// Write a single cross-section's sampled points (surfaces + optional seam thicknesses) to CSV.
+pub fn write_section_csv(
+    path: impl AsRef<Path>,
+    section_id: &str,
+    station_m: Option<f64>,
+    profiles: &[SurfaceSectionProfile],
+    seams: &[SeamSectionProfile],
+) -> Result<(), IoError> {
+    let file = File::create(path)?;
+    write_section_csv_writer(file, section_id, station_m, profiles, seams)
+}
+
+/// Write a single cross-section's sampled points as deterministic CSV into any `Write` sink.
+pub fn write_section_csv_writer<W: Write>(
+    writer: W,
+    section_id: &str,
+    station_m: Option<f64>,
+    profiles: &[SurfaceSectionProfile],
+    seams: &[SeamSectionProfile],
+) -> Result<(), IoError> {
+    let mut out = BufWriter::new(writer);
+    writeln!(out, "{SECTION_CSV_HEADER}")?;
+    write_section_rows(&mut out, section_id, station_m, profiles, seams)?;
+    out.flush()?;
+    Ok(())
+}
+
+/// Write a batch of cross-sections (all stations, surfaces, and optional seam thicknesses) to CSV.
+pub fn write_batch_sections_csv(
+    path: impl AsRef<Path>,
+    items: &[BatchSectionItem],
+) -> Result<(), IoError> {
+    let file = File::create(path)?;
+    write_batch_sections_csv_writer(file, items)
+}
+
+/// Write a batch of cross-sections as deterministic CSV into any `Write` sink.
+pub fn write_batch_sections_csv_writer<W: Write>(
+    writer: W,
+    items: &[BatchSectionItem],
+) -> Result<(), IoError> {
+    let mut out = BufWriter::new(writer);
+    writeln!(out, "{SECTION_CSV_HEADER}")?;
+    for item in items {
+        let seams = item
+            .multi_seam
+            .as_ref()
+            .map_or(&[][..], |ms| ms.seams.as_slice());
+        write_section_rows(
+            &mut out,
+            &item.section_line.id,
+            Some(item.section_line.station_m),
+            &item.profiles,
+            seams,
+        )?;
+    }
+    out.flush()?;
+    Ok(())
+}
+
+fn write_section_rows<W: Write>(
+    out: &mut W,
+    section_id: &str,
+    station_m: Option<f64>,
+    profiles: &[SurfaceSectionProfile],
+    seams: &[SeamSectionProfile],
+) -> Result<(), IoError> {
+    let escaped_id = escape_csv_field(section_id);
+    let station_str = format_opt_f64(station_m);
+
+    for profile in profiles {
+        let escaped_layer = escape_csv_field(&profile.name);
+        for (seg_idx, seg) in profile.segments.iter().enumerate() {
+            for s in &seg.samples {
+                writeln!(
+                    out,
+                    "{escaped_id},{station_str},{escaped_layer},{seg_idx},{:.6},{:.6},{:.6},{:.6},",
+                    s.chainage, s.easting, s.northing, s.z
+                )?;
+            }
+        }
+    }
+
+    for seam in seams {
+        let escaped_layer = escape_csv_field(&seam.name);
+        for (seg_idx, iv) in seam.intervals.iter().enumerate() {
+            for s in &iv.samples {
+                writeln!(
+                    out,
+                    "{escaped_id},{station_str},{escaped_layer},{seg_idx},{:.6},{:.6},{:.6},{:.6},{:.6}",
+                    s.chainage, s.easting, s.northing, s.z_roof, s.thickness
+                )?;
+            }
+        }
+    }
+
+    Ok(())
 }
 
 #[cfg(test)]

@@ -594,3 +594,69 @@ fn layer2_multi_seam_and_overdig_rayon_bit_exact_determinism() {
         Err(GeomError::InvalidCutOffThickness(_))
     ));
 }
+
+#[test]
+fn layer2_overlapping_and_nested_boundaries_never_double_count_utm() {
+    let origin = Vec3::new(500_000.0, 9_800_000.0, 100.0);
+    let top = make_shifted_surface(origin, 6, 8, 40.0, |_, _| 20.0);
+    let bot = make_shifted_surface(origin, 6, 8, 40.0, |_, _| 10.0);
+
+    // 1. Nested + duplicate polygons: outer 100x220 (2.2 ha) + inner 50x80 (0.4 ha) x 2.
+    let outer = make_rect_boundary(
+        origin.x + 10.0,
+        origin.y + 10.0,
+        origin.x + 110.0,
+        origin.y + 230.0,
+    );
+    let inner = make_rect_boundary(
+        origin.x + 30.0,
+        origin.y + 40.0,
+        origin.x + 80.0,
+        origin.y + 120.0,
+    );
+    let nested_bounds = [outer.clone(), inner.clone(), inner];
+
+    let vol = compute_tin_volume(&top, &bot, Some(&nested_bounds)).unwrap();
+    assert_rel_invariant(
+        vol.boundary_area_m2.unwrap(),
+        22_000.0,
+        "nested boundary union area",
+    );
+    assert_rel_invariant(vol.covered_area_m2, 22_000.0, "nested covered area");
+    assert_rel_invariant(vol.cut_volume_bcm, 220_000.0, "nested cut volume");
+
+    let top_bvh = havex_geom::FlatBvh::build(&top);
+    let clipped =
+        havex_geom::clip_tin_to_boundaries(&top, &top_bvh, &nested_bounds, 1e-10).unwrap();
+    assert_rel_invariant(clipped.area_2d(), 22_000.0, "nested clip_tin area");
+
+    // 2. Partially overlapping rectangles: [10,110]x[10,110] (10,000) U [60,160]x[10,110] (10,000) = 15,000 m^2.
+    let left = make_rect_boundary(
+        origin.x + 10.0,
+        origin.y + 10.0,
+        origin.x + 110.0,
+        origin.y + 110.0,
+    );
+    let right = make_rect_boundary(
+        origin.x + 60.0,
+        origin.y + 10.0,
+        origin.x + 160.0,
+        origin.y + 110.0,
+    );
+    let overlap_vol = compute_tin_volume(&top, &bot, Some(&[left, right])).unwrap();
+    assert_rel_invariant(
+        overlap_vol.boundary_area_m2.unwrap(),
+        15_000.0,
+        "partial overlap boundary union area",
+    );
+    assert_rel_invariant(
+        overlap_vol.covered_area_m2,
+        15_000.0,
+        "partial overlap covered area",
+    );
+    assert_rel_invariant(
+        overlap_vol.cut_volume_bcm,
+        150_000.0,
+        "partial overlap cut volume",
+    );
+}

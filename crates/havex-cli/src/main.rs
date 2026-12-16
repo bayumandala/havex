@@ -1,13 +1,17 @@
 mod cmd_benchmark;
 mod cmd_contour;
+mod cmd_export;
 mod cmd_inspect;
+mod cmd_section;
 mod cmd_tin;
 mod cmd_volume;
 
 use clap::{Parser, Subcommand};
 use cmd_benchmark::{run_verify_benchmark, VerifyBenchmarkArgs};
 use cmd_contour::{run_contour, run_pick, ContourArgs, PickArgs};
+use cmd_export::{run_export, ExportArgs};
 use cmd_inspect::{run_inspect, run_sanitize, InspectArgs, SanitizeArgs};
+use cmd_section::{run_section, SectionArgs};
 use cmd_tin::{run_build_tin, BuildTinArgs};
 use cmd_volume::{run_overdig, run_sr, run_volume, OverdigArgs, SrArgs, VolumeArgs};
 use std::process::ExitCode;
@@ -43,6 +47,10 @@ enum Commands {
     Contour(Box<ContourArgs>),
     /// Perform exact `f64` CPU raycast picking (vertical or 3D ray) against a surface TIN.
     Pick(Box<PickArgs>),
+    /// Slice single or batch perpendicular cross-sections across one or more TIN surfaces/seams.
+    Section(Box<SectionArgs>),
+    /// Export TIN (`3DFACE`), contours, or cross-sections (DXF 2D/3D & CSV) from files or `.havex/` projects.
+    Export(Box<ExportArgs>),
 }
 
 fn main() -> ExitCode {
@@ -57,6 +65,8 @@ fn main() -> ExitCode {
         Commands::VerifyBenchmark(args) => run_verify_benchmark(args),
         Commands::Contour(args) => run_contour(args).map(|()| true),
         Commands::Pick(args) => run_pick(args).map(|()| true),
+        Commands::Section(args) => run_section(args).map(|()| true),
+        Commands::Export(args) => run_export(args).map(|()| true),
     };
     match result {
         Ok(true) => ExitCode::SUCCESS,

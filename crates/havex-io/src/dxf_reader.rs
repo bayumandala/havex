@@ -1,6 +1,6 @@
 use crate::diagnostics::{DiagnosticReport, Severity, UnsupportedEntityCount};
 use crate::error::IoError;
-use havex_geom::{PointCloud, Polyline3D, RawTriangleMesh, StringSet, Vec3};
+use havex_geom::{PointCloud, Polyline3D, RawTriangleMesh, StringSet, TextAnnotation, Vec3};
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
@@ -12,6 +12,8 @@ pub struct RawImportData {
     pub points: PointCloud,
     pub strings: StringSet,
     pub mesh: RawTriangleMesh,
+    /// Display-only text annotations (`TEXT`/`MTEXT`); excluded from surface/TIN generation.
+    pub texts: Vec<TextAnnotation>,
 }
 
 /// Options controlling ASCII DXF parsing.
@@ -180,6 +182,7 @@ pub fn read_dxf_reader<R: BufRead>(
     report.total_points_in = data.points.len();
     report.total_polylines_in = data.strings.polylines.len();
     report.total_triangles_in = data.mesh.triangle_count();
+    report.total_texts_in = data.texts.len();
 
     Ok((data, report))
 }
@@ -214,10 +217,17 @@ struct EntityBuilder {
     p1: [f64; 3],
     p2: [f64; 3],
     p3: [f64; 3],
+    has_p1: bool,
     has_p3: bool,
     has_z30: bool,
     bulge_42: f64,
     lw_vertices: Vec<LwVertex>,
+    // Text entity fields (TEXT / MTEXT)
+    text_chunks: String,
+    text_height: f64,
+    rotation_deg: f64,
+    h_align_72: i32,
+    v_align_73: i32,
 }
 
 impl EntityBuilder {
@@ -234,10 +244,16 @@ impl EntityBuilder {
             p1: [0.0; 3],
             p2: [0.0; 3],
             p3: [0.0; 3],
+            has_p1: false,
             has_p3: false,
             has_z30: false,
             bulge_42: 0.0,
             lw_vertices: Vec::new(),
+            text_chunks: String::new(),
+            text_height: 1.0,
+            rotation_deg: 0.0,
+            h_align_72: 0,
+            v_align_73: 0,
         }
     }
 
@@ -256,8 +272,25 @@ impl EntityBuilder {
         };
 
         match code {
+            1 | 3 => {
+                if self.kind == "TEXT" || self.kind == "MTEXT" {
+                    self.text_chunks.push_str(value);
+                }
+            }
             8 => self.layer = value.to_string(),
+            40 => {
+                if self.kind == "TEXT" || self.kind == "MTEXT" {
+                    self.text_height = parse_f64(value)?;
+                }
+            }
+            50 => {
+                if self.kind == "TEXT" || self.kind == "MTEXT" {
+                    self.rotation_deg = parse_f64(value)?;
+                }
+            }
             70 => self.flags_70 = parse_i32(value)?,
+            72 => self.h_align_72 = parse_i32(value)?,
+            73 => self.v_align_73 = parse_i32(value)?,
             38 => {
                 self.elevation_38 = parse_f64(value)?;
                 self.has_38 = true;
@@ -310,9 +343,18 @@ impl EntityBuilder {
                     self.bulge_42 = b;
                 }
             }
-            11 => self.p1[0] = parse_f64(value)?,
-            21 => self.p1[1] = parse_f64(value)?,
-            31 => self.p1[2] = parse_f64(value)?,
+            11 => {
+                self.p1[0] = parse_f64(value)?;
+                self.has_p1 = true;
+            }
+            21 => {
+                self.p1[1] = parse_f64(value)?;
+                self.has_p1 = true;
+            }
+            31 => {
+                self.p1[2] = parse_f64(value)?;
+                self.has_p1 = true;
+            }
             12 => self.p2[0] = parse_f64(value)?,
             22 => self.p2[1] = parse_f64(value)?,
             32 => self.p2[2] = parse_f64(value)?,
@@ -482,6 +524,39 @@ fn flush_entity(
             }
             report.layers.entry(builder.layer).or_default().triangles += tri_added;
         }
+        "TEXT" | "MTEXT" => {
+            let cleaned = clean_dxf_text(&builder.text_chunks);
+            if !cleaned.is_empty() {
+                let use_align = builder.kind == "TEXT"
+                    && builder.has_p1
+                    && (builder.h_align_72 != 0 || builder.v_align_73 != 0);
+                let pos = if use_align {
+                    Vec3::from_array(builder.p1)
+                } else {
+                    Vec3::from_array(builder.p0)
+                };
+                if pos.is_finite() {
+                    let height = if builder.text_height.is_finite() && builder.text_height > 0.0 {
+                        builder.text_height
+                    } else {
+                        1.0
+                    };
+                    let rotation_deg = if builder.rotation_deg.is_finite() {
+                        builder.rotation_deg
+                    } else {
+                        0.0
+                    };
+                    data.texts.push(TextAnnotation {
+                        position: pos,
+                        text: cleaned,
+                        height,
+                        rotation_deg,
+                        layer: builder.layer.clone(),
+                    });
+                    report.layers.entry(builder.layer).or_default().texts += 1;
+                }
+            }
+        }
         other => {
             *unsupported
                 .entry((other.to_string(), builder.layer))
@@ -581,4 +656,85 @@ pub fn tessellate_polyline_bulges(
     }
 
     out
+}
+
+/// Strip common DXF `TEXT`/`MTEXT` formatting codes into clean display text.
+fn clean_dxf_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let chars: Vec<char> = raw.chars().collect();
+    let mut i = 0usize;
+
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '{' || ch == '}' {
+            i += 1;
+            continue;
+        }
+        if ch == '\\' && i + 1 < chars.len() {
+            let next = chars[i + 1];
+            match next {
+                'P' => {
+                    out.push(' ');
+                    i += 2;
+                    continue;
+                }
+                '~' => {
+                    out.push(' ');
+                    i += 2;
+                    continue;
+                }
+                '\\' | '{' | '}' => {
+                    out.push(next);
+                    i += 2;
+                    continue;
+                }
+                'L' | 'l' | 'O' | 'o' | 'K' | 'k' => {
+                    i += 2;
+                    continue;
+                }
+                'f' | 'F' | 'H' | 'h' | 'C' | 'c' | 'W' | 'w' | 'Q' | 'q' | 'T' | 't' | 'A'
+                | 'a' | 'S' | 's' | 'p' => {
+                    // Skip formatting token up to terminating ';'.
+                    i += 2;
+                    while i < chars.len() && chars[i] != ';' {
+                        i += 1;
+                    }
+                    if i < chars.len() && chars[i] == ';' {
+                        i += 1;
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        if ch == '%' && i + 2 < chars.len() && chars[i + 1] == '%' {
+            match chars[i + 2].to_ascii_lowercase() {
+                'd' => {
+                    out.push('°');
+                    i += 3;
+                    continue;
+                }
+                'p' => {
+                    out.push('±');
+                    i += 3;
+                    continue;
+                }
+                'c' => {
+                    out.push('Ø');
+                    i += 3;
+                    continue;
+                }
+                '%' => {
+                    out.push('%');
+                    i += 3;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        out.push(ch);
+        i += 1;
+    }
+
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
 }

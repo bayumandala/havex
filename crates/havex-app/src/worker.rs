@@ -5,16 +5,23 @@
 //! Multi-Seam SR, Overdig/Underdig, and cross-section slicing) run off the UI thread so the
 //! 3D viewport stays responsive at 60 FPS and jobs can be cancelled cleanly without panic or deadlock.
 
-use havex_domain::SanitizeConfig;
+use havex_domain::{MultiSeamSrReport, OverdigReport, SanitizeConfig, VolumeReport};
 use havex_geom::{
-    build_cdt, compute_multi_seam_sr, compute_overdig_underdig, compute_tin_volume,
-    slice_multi_seam_section, slice_surface_with_bvh, BoundaryFeature, BoundaryPolygon, FlatBvh,
-    MultiSeamGeomResult, MultiSeamSectionResult, OverdigGeomResult, SeamInput, SeamSectionSpec,
-    SectionPolyline, SurfaceSectionProfile, TinMesh, TinVolumeResult,
+    boundary_polygons_overlap_2d, build_cdt, compute_multi_seam_sr, compute_overdig_underdig,
+    compute_tin_volume, extract_contours, generate_batch_section_lines, slice_multi_seam_section,
+    slice_surface_with_bvh, BatchSectionConfig, BatchSectionItem, BoundaryFeature, BoundaryPolygon,
+    ContourOptions, FlatBvh, MultiSeamGeomResult, MultiSeamSectionResult, OverdigGeomResult,
+    SeamGeomResult, SeamInput, SeamSectionProfile, SeamSectionSpec, SectionPolyline,
+    SurfaceSectionProfile, TextAnnotation, TinMesh, TinVolumeResult, SR_MIN_COAL_TON,
 };
 use havex_io::{
-    extract_boundary_features_with_mode, read_ascii_file, read_dxf_file, sanitize_raw_data,
-    AsciiFormatConfig, BoundaryHoleMode, DxfReadOptions, IoError, RawImportData,
+    compute_file_sha256, extract_boundary_features_with_mode, load_project, read_ascii_file,
+    read_dgn_file, read_dxf_file, sanitize_raw_data, save_project, write_batch_sections_csv,
+    write_batch_sections_dxf, write_contours_dxf_with_mode, write_multi_seam_sr_csv,
+    write_overdig_report_csv, write_section_csv, write_section_dxf,
+    write_tin_dxf_3dface_with_breaklines, write_volume_report_csv, AsciiFormatConfig,
+    BoundaryHoleMode, ContourDxfMode, DgnReadOptions, DiagnosticReport, DxfReadOptions, IoError,
+    ProjectBundle, RawImportData, SectionDxfOptions,
 };
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -29,6 +36,234 @@ pub struct JobProgress {
     pub fraction: f32,
     pub stage: String,
     pub message: String,
+}
+
+/// Named polygon boundary passed to per-polygon volume calculations.
+#[derive(Debug, Clone)]
+pub struct NamedBoundaryInput {
+    pub feature_id: u32,
+    pub name: String,
+    pub polygon: BoundaryPolygon,
+}
+
+/// Per-polygon Cut/Fill result row.
+#[derive(Debug, Clone)]
+pub struct CutFillRowResult {
+    pub feature_id: Option<u32>,
+    pub name: String,
+    pub result: TinVolumeResult,
+}
+
+/// Per-polygon Multi-Seam SR result row.
+#[derive(Debug, Clone)]
+pub struct MultiSeamRowResult {
+    pub feature_id: Option<u32>,
+    pub name: String,
+    pub result: MultiSeamGeomResult,
+}
+
+/// Per-polygon Overdig/Underdig result row.
+#[derive(Debug, Clone)]
+pub struct OverdigRowResult {
+    pub feature_id: Option<u32>,
+    pub name: String,
+    pub result: OverdigGeomResult,
+}
+
+/// Detect all pairwise overlapping 2D boundary polygons (strictly positive interior overlap).
+pub fn detect_boundary_overlaps(boundaries: &[NamedBoundaryInput]) -> Vec<String> {
+    let mut warnings = Vec::new();
+    for i in 0..boundaries.len() {
+        for j in (i + 1)..boundaries.len() {
+            if boundary_polygons_overlap_2d(&boundaries[i].polygon, &boundaries[j].polygon) {
+                warnings.push(format!(
+                    "'{}' (#{}) overlaps '{}' (#{})",
+                    boundaries[i].name,
+                    boundaries[i].feature_id,
+                    boundaries[j].name,
+                    boundaries[j].feature_id
+                ));
+            }
+        }
+    }
+    warnings
+}
+
+/// Aggregate per-polygon Cut/Fill rows into a combined summary total.
+pub fn aggregate_cut_fill_rows(rows: &[CutFillRowResult]) -> TinVolumeResult {
+    let mut total = TinVolumeResult::default();
+    let mut boundary_sum = 0.0;
+    let mut any_boundary = false;
+    for row in rows {
+        let r = row.result;
+        total.cut_volume_bcm += r.cut_volume_bcm;
+        total.fill_volume_bcm += r.fill_volume_bcm;
+        total.net_volume_bcm += r.net_volume_bcm;
+        total.cut_area_m2 += r.cut_area_m2;
+        total.fill_area_m2 += r.fill_area_m2;
+        total.coplanar_area_m2 += r.coplanar_area_m2;
+        total.covered_area_m2 += r.covered_area_m2;
+        if let Some(ba) = r.boundary_area_m2 {
+            boundary_sum += ba;
+            any_boundary = true;
+        }
+        total.uncovered_area_m2 += r.uncovered_area_m2;
+    }
+    if any_boundary {
+        total.boundary_area_m2 = Some(boundary_sum);
+    }
+    total
+}
+
+/// Aggregate per-polygon Multi-Seam SR rows into a combined summary total.
+pub fn aggregate_multi_seam_rows(rows: &[MultiSeamRowResult]) -> MultiSeamGeomResult {
+    let Some(first) = rows.first() else {
+        return MultiSeamGeomResult {
+            total_excavation_bcm: 0.0,
+            total_coal_bcm: 0.0,
+            total_coal_ton: 0.0,
+            waste_bcm: 0.0,
+            stripping_ratio: None,
+            global_covered_area_m2: 0.0,
+            cut_footprint_area_m2: 0.0,
+            boundary_area_m2: None,
+            global_uncovered_area_m2: 0.0,
+            seams: Vec::new(),
+            warnings: Vec::new(),
+        };
+    };
+    if rows.len() == 1 {
+        return first.result.clone();
+    }
+
+    let mut total_excavation_bcm = 0.0;
+    let mut total_coal_bcm = 0.0;
+    let mut total_coal_ton = 0.0;
+    let mut waste_bcm = 0.0;
+    let mut global_covered_area_m2 = 0.0;
+    let mut cut_footprint_area_m2 = 0.0;
+    let mut boundary_sum = 0.0;
+    let mut any_boundary = false;
+    let mut global_uncovered_area_m2 = 0.0;
+    let mut seams: Vec<SeamGeomResult> = first
+        .result
+        .seams
+        .iter()
+        .map(|s| SeamGeomResult {
+            name: s.name.clone(),
+            sg: s.sg,
+            recovery: s.recovery,
+            cot: s.cot,
+            coal_volume_bcm: 0.0,
+            coal_tonnage_mt: 0.0,
+            coal_area_m2: 0.0,
+            below_cot_volume_bcm: 0.0,
+            below_cot_area_m2: 0.0,
+            seam_covered_area_m2: 0.0,
+            seam_uncovered_area_m2: 0.0,
+            inverted_area_m2: 0.0,
+            overlap_clamped_area_m2: 0.0,
+        })
+        .collect();
+    let mut warnings = Vec::new();
+
+    for row in rows {
+        let r = &row.result;
+        total_excavation_bcm += r.total_excavation_bcm;
+        total_coal_bcm += r.total_coal_bcm;
+        total_coal_ton += r.total_coal_ton;
+        waste_bcm += r.waste_bcm;
+        global_covered_area_m2 += r.global_covered_area_m2;
+        cut_footprint_area_m2 += r.cut_footprint_area_m2;
+        if let Some(ba) = r.boundary_area_m2 {
+            boundary_sum += ba;
+            any_boundary = true;
+        }
+        global_uncovered_area_m2 += r.global_uncovered_area_m2;
+        for (acc, s) in seams.iter_mut().zip(r.seams.iter()) {
+            acc.coal_volume_bcm += s.coal_volume_bcm;
+            acc.coal_tonnage_mt += s.coal_tonnage_mt;
+            acc.coal_area_m2 += s.coal_area_m2;
+            acc.below_cot_volume_bcm += s.below_cot_volume_bcm;
+            acc.below_cot_area_m2 += s.below_cot_area_m2;
+            acc.seam_covered_area_m2 += s.seam_covered_area_m2;
+            acc.seam_uncovered_area_m2 += s.seam_uncovered_area_m2;
+            acc.inverted_area_m2 += s.inverted_area_m2;
+            acc.overlap_clamped_area_m2 += s.overlap_clamped_area_m2;
+        }
+        warnings.extend(r.warnings.iter().cloned());
+    }
+
+    let stripping_ratio = if total_coal_ton > SR_MIN_COAL_TON {
+        Some(waste_bcm / total_coal_ton)
+    } else {
+        None
+    };
+
+    MultiSeamGeomResult {
+        total_excavation_bcm,
+        total_coal_bcm,
+        total_coal_ton,
+        waste_bcm,
+        stripping_ratio,
+        global_covered_area_m2,
+        cut_footprint_area_m2,
+        boundary_area_m2: any_boundary.then_some(boundary_sum),
+        global_uncovered_area_m2,
+        seams,
+        warnings,
+    }
+}
+
+/// Aggregate per-polygon Overdig/Underdig rows into a combined summary total.
+pub fn aggregate_overdig_rows(rows: &[OverdigRowResult], tolerance_m: f64) -> OverdigGeomResult {
+    let mut total = OverdigGeomResult {
+        tolerance_m,
+        ..OverdigGeomResult::default()
+    };
+    let mut boundary_sum = 0.0;
+    let mut any_boundary = false;
+    let mut weighted_mean_sum = 0.0;
+    let mut min_dz: Option<f64> = None;
+    let mut max_dz: Option<f64> = None;
+
+    for row in rows {
+        let r = row.result;
+        total.overdig_area_m2 += r.overdig_area_m2;
+        total.overdig_volume_bcm += r.overdig_volume_bcm;
+        total.overdig_excess_beyond_tol_bcm += r.overdig_excess_beyond_tol_bcm;
+        total.on_grade_area_m2 += r.on_grade_area_m2;
+        total.on_grade_net_volume_bcm += r.on_grade_net_volume_bcm;
+        total.underdig_area_m2 += r.underdig_area_m2;
+        total.underdig_volume_bcm += r.underdig_volume_bcm;
+        total.underdig_excess_beyond_tol_bcm += r.underdig_excess_beyond_tol_bcm;
+        total.covered_area_m2 += r.covered_area_m2;
+        if let Some(ba) = r.boundary_area_m2 {
+            boundary_sum += ba;
+            any_boundary = true;
+        }
+        total.uncovered_area_m2 += r.uncovered_area_m2;
+        if let Some(m) = r.mean_dz_m {
+            weighted_mean_sum += m * r.covered_area_m2;
+        }
+        if let Some(lo) = r.min_dz_m {
+            min_dz = Some(min_dz.map_or(lo, |cur| cur.min(lo)));
+        }
+        if let Some(hi) = r.max_dz_m {
+            max_dz = Some(max_dz.map_or(hi, |cur| cur.max(hi)));
+        }
+    }
+    if any_boundary {
+        total.boundary_area_m2 = Some(boundary_sum);
+    }
+    total.min_dz_m = min_dz;
+    total.max_dz_m = max_dz;
+    total.mean_dz_m = if total.covered_area_m2 > 0.0 {
+        Some(weighted_mean_sum / total.covered_area_m2)
+    } else {
+        None
+    };
+    total
 }
 
 /// Owned seam input cloned onto a background worker thread for Multi-Seam SR calculation.
@@ -62,6 +297,48 @@ pub struct OwnedSurfaceSectionInput {
     pub bvh: FlatBvh,
 }
 
+/// Export job payload executed on the background worker (M6.3).
+pub enum ExportJobKind {
+    TinDxf {
+        mesh: TinMesh,
+        layer_name: String,
+        breakline_layer: Option<String>,
+    },
+    ContoursDxf {
+        mesh: TinMesh,
+        options: ContourOptions,
+        major_layer: String,
+        minor_layer: String,
+        mode: ContourDxfMode,
+    },
+    SingleSectionDxf {
+        profiles: Vec<SurfaceSectionProfile>,
+        options: SectionDxfOptions,
+    },
+    BatchSectionsDxf {
+        items: Vec<BatchSectionItem>,
+        options: SectionDxfOptions,
+    },
+    SingleSectionCsv {
+        section_id: String,
+        station_m: Option<f64>,
+        profiles: Vec<SurfaceSectionProfile>,
+        seams: Vec<SeamSectionProfile>,
+    },
+    BatchSectionsCsv {
+        items: Vec<BatchSectionItem>,
+    },
+    CutFillCsv {
+        report: VolumeReport,
+    },
+    MultiSeamSrCsv {
+        report: MultiSeamSrReport,
+    },
+    OverdigCsv {
+        report: OverdigReport,
+    },
+}
+
 /// Request payload dispatched to [`WorkerManager`].
 pub enum JobRequest {
     ImportSurface {
@@ -75,7 +352,7 @@ pub enum JobRequest {
         top: TinMesh,
         bottom_name: String,
         bottom: TinMesh,
-        boundaries: Option<Vec<BoundaryPolygon>>,
+        boundaries: Vec<NamedBoundaryInput>,
     },
     ComputeMultiSeamSr {
         topo_name: String,
@@ -83,7 +360,7 @@ pub enum JobRequest {
         pit_base_name: String,
         pit_base: TinMesh,
         seams: Vec<OwnedSeamSrInput>,
-        boundaries: Option<Vec<BoundaryPolygon>>,
+        boundaries: Vec<NamedBoundaryInput>,
     },
     ComputeOverdig {
         actual_name: String,
@@ -91,7 +368,7 @@ pub enum JobRequest {
         design_name: String,
         design: TinMesh,
         tolerance_m: f64,
-        boundaries: Option<Vec<BoundaryPolygon>>,
+        boundaries: Vec<NamedBoundaryInput>,
     },
     SliceCrossSection {
         line: SectionPolyline,
@@ -100,6 +377,26 @@ pub enum JobRequest {
         seams: Vec<OwnedSeamSectionInput>,
         extra_surfaces: Vec<OwnedSurfaceSectionInput>,
     },
+    RunBatchSection {
+        baseline: SectionPolyline,
+        config: BatchSectionConfig,
+        topo: Option<(String, TinMesh, FlatBvh)>,
+        pit_base: Option<(String, TinMesh, FlatBvh)>,
+        seams: Vec<OwnedSeamSectionInput>,
+        extra_surfaces: Vec<OwnedSurfaceSectionInput>,
+    },
+    SaveProject {
+        project_dir: PathBuf,
+        bundle: Box<ProjectBundle>,
+    },
+    LoadProject {
+        project_dir: PathBuf,
+    },
+    ExportFile {
+        path: PathBuf,
+        description: String,
+        kind: Box<ExportJobKind>,
+    },
 }
 
 /// Successful payload returned by a background job.
@@ -107,7 +404,10 @@ pub enum JobResult {
     SurfaceImported {
         name: String,
         source_path: PathBuf,
+        source_sha256: Option<String>,
         tin: TinMesh,
+        texts: Vec<TextAnnotation>,
+        report: DiagnosticReport,
         warnings: usize,
         hard_warnings: usize,
         elapsed_ms: f64,
@@ -115,30 +415,59 @@ pub enum JobResult {
     BoundaryImported {
         name: String,
         source_path: PathBuf,
+        source_sha256: Option<String>,
         features: Vec<BoundaryFeature>,
+        texts: Vec<TextAnnotation>,
+        report: DiagnosticReport,
         elapsed_ms: f64,
     },
     CutFillComputed {
         top_name: String,
         bottom_name: String,
+        rows: Vec<CutFillRowResult>,
         result: TinVolumeResult,
+        overlap_warnings: Vec<String>,
         elapsed_ms: f64,
     },
     MultiSeamSrComputed {
         topo_name: String,
         pit_base_name: String,
+        rows: Vec<MultiSeamRowResult>,
         result: MultiSeamGeomResult,
+        overlap_warnings: Vec<String>,
         elapsed_ms: f64,
     },
     OverdigComputed {
         actual_name: String,
         design_name: String,
+        rows: Vec<OverdigRowResult>,
         result: OverdigGeomResult,
+        overlap_warnings: Vec<String>,
         elapsed_ms: f64,
     },
     CrossSectionSliced {
         result: MultiSeamSectionResult,
         extra_profiles: Vec<(String, [f32; 4], SurfaceSectionProfile)>,
+        elapsed_ms: f64,
+    },
+    BatchSectionComputed {
+        items: Vec<BatchSectionItem>,
+        extra_profiles_per_item: Vec<Vec<(String, [f32; 4], SurfaceSectionProfile)>>,
+        elapsed_ms: f64,
+    },
+    ProjectSaved {
+        project_dir: PathBuf,
+        layer_count: usize,
+        elapsed_ms: f64,
+    },
+    ProjectLoaded {
+        project_dir: PathBuf,
+        bundle: Box<ProjectBundle>,
+        elapsed_ms: f64,
+    },
+    FileExported {
+        path: PathBuf,
+        description: String,
         elapsed_ms: f64,
     },
 }
@@ -456,16 +785,9 @@ fn execute_job(
                 .unwrap_or("Surface")
                 .to_string();
 
-            let warnings = report
-                .issues
-                .iter()
-                .filter(|i| matches!(i.severity, havex_io::Severity::Warning))
-                .count();
-            let hard_warnings = report
-                .issues
-                .iter()
-                .filter(|i| matches!(i.severity, havex_io::Severity::HardWarning))
-                .count();
+            let source_sha256 = compute_file_sha256(&path).ok();
+            let warnings = report.warning_count();
+            let hard_warnings = report.hard_warning_count();
 
             send_progress(progress_tx, job_id, 1.0, "Complete", "Surface ready.");
             JobOutcome::Completed {
@@ -473,7 +795,10 @@ fn execute_job(
                 result: Box::new(JobResult::SurfaceImported {
                     name,
                     source_path: path,
+                    source_sha256,
                     tin,
+                    texts: raw.texts,
+                    report,
                     warnings,
                     hard_warnings,
                     elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
@@ -495,7 +820,7 @@ fn execute_job(
                 "Reading boundary",
                 format!("Streaming {}", path.display()),
             );
-            let (raw, _report) = match load_raw_file(&path) {
+            let (raw, report) = match load_raw_file(&path) {
                 Ok(v) => v,
                 Err(e) => {
                     return JobOutcome::Failed {
@@ -551,13 +876,17 @@ fn execute_job(
                 .unwrap_or("Boundary")
                 .to_string();
 
+            let source_sha256 = compute_file_sha256(&path).ok();
             send_progress(progress_tx, job_id, 1.0, "Complete", "Boundary ready.");
             JobOutcome::Completed {
                 job_id,
                 result: Box::new(JobResult::BoundaryImported {
                     name,
                     source_path: path,
+                    source_sha256,
                     features,
+                    texts: raw.texts,
+                    report,
                     elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
                 }),
             }
@@ -576,21 +905,75 @@ fn execute_job(
                     stage: "Cut/Fill".to_string(),
                 };
             }
-            send_progress(
-                progress_tx,
-                job_id,
-                0.20,
-                "Cut/Fill Volume",
-                format!("Computing exact TIN-to-TIN ({top_name} vs {bottom_name})..."),
-            );
-            let result = match compute_tin_volume(&top, &bottom, boundaries.as_deref()) {
-                Ok(r) => r,
-                Err(e) => {
-                    return JobOutcome::Failed {
+            let overlap_warnings = detect_boundary_overlaps(&boundaries);
+            let (rows, result) = if boundaries.is_empty() {
+                send_progress(
+                    progress_tx,
+                    job_id,
+                    0.20,
+                    "Cut/Fill Volume",
+                    format!("Computing exact TIN-to-TIN ({top_name} vs {bottom_name})..."),
+                );
+                let r = match compute_tin_volume(&top, &bottom, None) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        return JobOutcome::Failed {
+                            job_id,
+                            error: e.to_string(),
+                        };
+                    }
+                };
+                (
+                    vec![CutFillRowResult {
+                        feature_id: None,
+                        name: "GLOBAL".to_string(),
+                        result: r,
+                    }],
+                    r,
+                )
+            } else {
+                let total_polys = boundaries.len();
+                let mut rows = Vec::with_capacity(total_polys);
+                for (idx, bnd) in boundaries.iter().enumerate() {
+                    if is_cancelled(cancel) {
+                        return JobOutcome::Cancelled {
+                            job_id,
+                            stage: "Cut/Fill".to_string(),
+                        };
+                    }
+                    send_progress(
+                        progress_tx,
                         job_id,
-                        error: e.to_string(),
+                        0.15 + 0.80 * (idx as f32 / total_polys as f32),
+                        "Cut/Fill Volume",
+                        format!(
+                            "Computing polygon {}/{total_polys}: '{}' (#{})...",
+                            idx + 1,
+                            bnd.name,
+                            bnd.feature_id
+                        ),
+                    );
+                    let r = match compute_tin_volume(
+                        &top,
+                        &bottom,
+                        Some(std::slice::from_ref(&bnd.polygon)),
+                    ) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            return JobOutcome::Failed {
+                                job_id,
+                                error: e.to_string(),
+                            };
+                        }
                     };
+                    rows.push(CutFillRowResult {
+                        feature_id: Some(bnd.feature_id),
+                        name: bnd.name.clone(),
+                        result: r,
+                    });
                 }
+                let total = aggregate_cut_fill_rows(&rows);
+                (rows, total)
             };
             if is_cancelled(cancel) {
                 return JobOutcome::Cancelled {
@@ -604,7 +987,9 @@ fn execute_job(
                 result: Box::new(JobResult::CutFillComputed {
                     top_name,
                     bottom_name,
+                    rows,
                     result,
+                    overlap_warnings,
                     elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
                 }),
             }
@@ -624,16 +1009,7 @@ fn execute_job(
                     stage: "Multi-Seam SR".to_string(),
                 };
             }
-            send_progress(
-                progress_tx,
-                job_id,
-                0.20,
-                "Multi-Seam SR",
-                format!(
-                    "Evaluating {} seam(s) between {topo_name} and {pit_base_name}...",
-                    seams.len()
-                ),
-            );
+            let overlap_warnings = detect_boundary_overlaps(&boundaries);
             let seam_inputs: Vec<SeamInput<'_>> = seams
                 .iter()
                 .map(|s| SeamInput {
@@ -646,19 +1022,78 @@ fn execute_job(
                 })
                 .collect();
 
-            let result = match compute_multi_seam_sr(
-                &topo,
-                &pit_base,
-                &seam_inputs,
-                boundaries.as_deref(),
-            ) {
-                Ok(r) => r,
-                Err(e) => {
-                    return JobOutcome::Failed {
+            let (rows, result) = if boundaries.is_empty() {
+                send_progress(
+                    progress_tx,
+                    job_id,
+                    0.20,
+                    "Multi-Seam SR",
+                    format!(
+                        "Evaluating {} seam(s) between {topo_name} and {pit_base_name}...",
+                        seams.len()
+                    ),
+                );
+                let r = match compute_multi_seam_sr(&topo, &pit_base, &seam_inputs, None) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        return JobOutcome::Failed {
+                            job_id,
+                            error: e.to_string(),
+                        };
+                    }
+                };
+                (
+                    vec![MultiSeamRowResult {
+                        feature_id: None,
+                        name: "GLOBAL".to_string(),
+                        result: r.clone(),
+                    }],
+                    r,
+                )
+            } else {
+                let total_polys = boundaries.len();
+                let mut rows = Vec::with_capacity(total_polys);
+                for (idx, bnd) in boundaries.iter().enumerate() {
+                    if is_cancelled(cancel) {
+                        return JobOutcome::Cancelled {
+                            job_id,
+                            stage: "Multi-Seam SR".to_string(),
+                        };
+                    }
+                    send_progress(
+                        progress_tx,
                         job_id,
-                        error: e.to_string(),
+                        0.15 + 0.80 * (idx as f32 / total_polys as f32),
+                        "Multi-Seam SR",
+                        format!(
+                            "Evaluating polygon {}/{total_polys}: '{}' (#{})...",
+                            idx + 1,
+                            bnd.name,
+                            bnd.feature_id
+                        ),
+                    );
+                    let r = match compute_multi_seam_sr(
+                        &topo,
+                        &pit_base,
+                        &seam_inputs,
+                        Some(std::slice::from_ref(&bnd.polygon)),
+                    ) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            return JobOutcome::Failed {
+                                job_id,
+                                error: e.to_string(),
+                            };
+                        }
                     };
+                    rows.push(MultiSeamRowResult {
+                        feature_id: Some(bnd.feature_id),
+                        name: bnd.name.clone(),
+                        result: r,
+                    });
                 }
+                let total = aggregate_multi_seam_rows(&rows);
+                (rows, total)
             };
             if is_cancelled(cancel) {
                 return JobOutcome::Cancelled {
@@ -678,7 +1113,9 @@ fn execute_job(
                 result: Box::new(JobResult::MultiSeamSrComputed {
                     topo_name,
                     pit_base_name,
+                    rows,
                     result,
+                    overlap_warnings,
                     elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
                 }),
             }
@@ -698,26 +1135,76 @@ fn execute_job(
                     stage: "Overdig/Underdig".to_string(),
                 };
             }
-            send_progress(
-                progress_tx,
-                job_id,
-                0.20,
-                "Overdig / Underdig",
-                format!("Comparing {actual_name} vs {design_name} (±{tolerance_m:.3} m)..."),
-            );
-            let result = match compute_overdig_underdig(
-                &actual,
-                &design,
-                tolerance_m,
-                boundaries.as_deref(),
-            ) {
-                Ok(r) => r,
-                Err(e) => {
-                    return JobOutcome::Failed {
+            let overlap_warnings = detect_boundary_overlaps(&boundaries);
+            let (rows, result) = if boundaries.is_empty() {
+                send_progress(
+                    progress_tx,
+                    job_id,
+                    0.20,
+                    "Overdig / Underdig",
+                    format!("Comparing {actual_name} vs {design_name} (±{tolerance_m:.3} m)..."),
+                );
+                let r = match compute_overdig_underdig(&actual, &design, tolerance_m, None) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        return JobOutcome::Failed {
+                            job_id,
+                            error: e.to_string(),
+                        };
+                    }
+                };
+                (
+                    vec![OverdigRowResult {
+                        feature_id: None,
+                        name: "GLOBAL".to_string(),
+                        result: r,
+                    }],
+                    r,
+                )
+            } else {
+                let total_polys = boundaries.len();
+                let mut rows = Vec::with_capacity(total_polys);
+                for (idx, bnd) in boundaries.iter().enumerate() {
+                    if is_cancelled(cancel) {
+                        return JobOutcome::Cancelled {
+                            job_id,
+                            stage: "Overdig/Underdig".to_string(),
+                        };
+                    }
+                    send_progress(
+                        progress_tx,
                         job_id,
-                        error: e.to_string(),
+                        0.15 + 0.80 * (idx as f32 / total_polys as f32),
+                        "Overdig / Underdig",
+                        format!(
+                            "Comparing polygon {}/{total_polys}: '{}' (#{})...",
+                            idx + 1,
+                            bnd.name,
+                            bnd.feature_id
+                        ),
+                    );
+                    let r = match compute_overdig_underdig(
+                        &actual,
+                        &design,
+                        tolerance_m,
+                        Some(std::slice::from_ref(&bnd.polygon)),
+                    ) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            return JobOutcome::Failed {
+                                job_id,
+                                error: e.to_string(),
+                            };
+                        }
                     };
+                    rows.push(OverdigRowResult {
+                        feature_id: Some(bnd.feature_id),
+                        name: bnd.name.clone(),
+                        result: r,
+                    });
                 }
+                let total = aggregate_overdig_rows(&rows, tolerance_m);
+                (rows, total)
             };
             if is_cancelled(cancel) {
                 return JobOutcome::Cancelled {
@@ -737,7 +1224,9 @@ fn execute_job(
                 result: Box::new(JobResult::OverdigComputed {
                     actual_name,
                     design_name,
+                    rows,
                     result,
+                    overlap_warnings,
                     elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
                 }),
             }
@@ -830,12 +1319,354 @@ fn execute_job(
                 }),
             }
         }
+
+        JobRequest::RunBatchSection {
+            baseline,
+            config,
+            topo,
+            pit_base,
+            seams,
+            extra_surfaces,
+        } => {
+            if is_cancelled(cancel) {
+                return JobOutcome::Cancelled {
+                    job_id,
+                    stage: "Batch Section".to_string(),
+                };
+            }
+            send_progress(
+                progress_tx,
+                job_id,
+                0.08,
+                "Generating stations",
+                format!(
+                    "Generating perpendicular stations every {:.1} m along {:.1} m baseline...",
+                    config.interval_m,
+                    baseline.total_length()
+                ),
+            );
+            let lines = match generate_batch_section_lines(&baseline, &config) {
+                Ok(l) => l,
+                Err(e) => {
+                    return JobOutcome::Failed {
+                        job_id,
+                        error: e.to_string(),
+                    };
+                }
+            };
+
+            let topo_ref = topo
+                .as_ref()
+                .map(|(name, mesh, bvh)| (name.as_str(), mesh, bvh));
+            let base_ref = pit_base
+                .as_ref()
+                .map(|(name, mesh, bvh)| (name.as_str(), mesh, bvh));
+            let seam_specs: Vec<SeamSectionSpec<'_>> = seams
+                .iter()
+                .map(|s| SeamSectionSpec {
+                    name: s.name.as_str(),
+                    roof: &s.roof,
+                    roof_bvh: &s.roof_bvh,
+                    floor: &s.floor,
+                    floor_bvh: &s.floor_bvh,
+                })
+                .collect();
+
+            let total = lines.len().max(1);
+            let mut items = Vec::with_capacity(lines.len());
+            let mut extra_profiles_per_item = Vec::with_capacity(lines.len());
+
+            for (idx, section_line) in lines.into_iter().enumerate() {
+                if is_cancelled(cancel) {
+                    return JobOutcome::Cancelled {
+                        job_id,
+                        stage: format!("Batch Section ({}/{})", idx, total),
+                    };
+                }
+                let frac = 0.10 + 0.88 * ((idx + 1) as f32 / total as f32);
+                send_progress(
+                    progress_tx,
+                    job_id,
+                    frac,
+                    "Slicing stations",
+                    format!(
+                        "Slicing {} (Ch {:.1} m) [{}/{}]",
+                        section_line.id,
+                        section_line.station_m,
+                        idx + 1,
+                        total
+                    ),
+                );
+
+                let ms =
+                    slice_multi_seam_section(&section_line.line, topo_ref, base_ref, &seam_specs);
+                let mut profiles = Vec::with_capacity(
+                    usize::from(ms.topo.is_some())
+                        + usize::from(ms.pit_base.is_some())
+                        + ms.seam_roofs.len()
+                        + ms.seam_floors.len()
+                        + extra_surfaces.len(),
+                );
+                if let Some(ref p) = ms.topo {
+                    profiles.push(p.clone());
+                }
+                if let Some(ref p) = ms.pit_base {
+                    profiles.push(p.clone());
+                }
+                profiles.extend(ms.seam_roofs.iter().cloned());
+                profiles.extend(ms.seam_floors.iter().cloned());
+
+                let mut extras = Vec::with_capacity(extra_surfaces.len());
+                for surf in &extra_surfaces {
+                    let prof = slice_surface_with_bvh(
+                        &surf.name,
+                        &surf.mesh,
+                        &surf.bvh,
+                        &section_line.line,
+                    );
+                    profiles.push(prof.clone());
+                    extras.push((surf.name.clone(), surf.color, prof));
+                }
+
+                items.push(BatchSectionItem {
+                    section_line,
+                    profiles,
+                    multi_seam: Some(ms),
+                });
+                extra_profiles_per_item.push(extras);
+            }
+
+            if is_cancelled(cancel) {
+                return JobOutcome::Cancelled {
+                    job_id,
+                    stage: "Batch Section".to_string(),
+                };
+            }
+            send_progress(
+                progress_tx,
+                job_id,
+                1.0,
+                "Complete",
+                format!("Sliced {} batch section(s).", items.len()),
+            );
+            JobOutcome::Completed {
+                job_id,
+                result: Box::new(JobResult::BatchSectionComputed {
+                    items,
+                    extra_profiles_per_item,
+                    elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+                }),
+            }
+        }
+
+        JobRequest::SaveProject {
+            project_dir,
+            bundle,
+        } => {
+            if is_cancelled(cancel) {
+                return JobOutcome::Cancelled {
+                    job_id,
+                    stage: "Save Project".to_string(),
+                };
+            }
+            send_progress(
+                progress_tx,
+                job_id,
+                0.25,
+                "Saving project",
+                format!(
+                    "Writing {} layer(s) to {}...",
+                    bundle.project.layers.len(),
+                    project_dir.display()
+                ),
+            );
+            let layer_count = bundle.project.layers.len();
+            if let Err(e) = save_project(&project_dir, &bundle) {
+                return JobOutcome::Failed {
+                    job_id,
+                    error: e.to_string(),
+                };
+            }
+            if is_cancelled(cancel) {
+                return JobOutcome::Cancelled {
+                    job_id,
+                    stage: "Save Project".to_string(),
+                };
+            }
+            send_progress(progress_tx, job_id, 1.0, "Complete", "Project saved.");
+            JobOutcome::Completed {
+                job_id,
+                result: Box::new(JobResult::ProjectSaved {
+                    project_dir,
+                    layer_count,
+                    elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+                }),
+            }
+        }
+
+        JobRequest::LoadProject { project_dir } => {
+            if is_cancelled(cancel) {
+                return JobOutcome::Cancelled {
+                    job_id,
+                    stage: "Load Project".to_string(),
+                };
+            }
+            send_progress(
+                progress_tx,
+                job_id,
+                0.25,
+                "Loading project",
+                format!("Reading {}...", project_dir.display()),
+            );
+            let bundle = match load_project(&project_dir) {
+                Ok(b) => b,
+                Err(e) => {
+                    return JobOutcome::Failed {
+                        job_id,
+                        error: e.to_string(),
+                    };
+                }
+            };
+            if is_cancelled(cancel) {
+                return JobOutcome::Cancelled {
+                    job_id,
+                    stage: "Load Project".to_string(),
+                };
+            }
+            send_progress(progress_tx, job_id, 1.0, "Complete", "Project loaded.");
+            JobOutcome::Completed {
+                job_id,
+                result: Box::new(JobResult::ProjectLoaded {
+                    project_dir,
+                    bundle: Box::new(bundle),
+                    elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+                }),
+            }
+        }
+
+        JobRequest::ExportFile {
+            path,
+            description,
+            kind,
+        } => {
+            if is_cancelled(cancel) {
+                return JobOutcome::Cancelled {
+                    job_id,
+                    stage: "Export".to_string(),
+                };
+            }
+            send_progress(
+                progress_tx,
+                job_id,
+                0.25,
+                "Exporting",
+                format!("Writing {description} to {}...", path.display()),
+            );
+
+            let res: Result<(), String> = match *kind {
+                ExportJobKind::TinDxf {
+                    mesh,
+                    layer_name,
+                    breakline_layer,
+                } => write_tin_dxf_3dface_with_breaklines(
+                    &path,
+                    &mesh,
+                    &layer_name,
+                    breakline_layer.as_deref(),
+                )
+                .map_err(|e| e.to_string()),
+                ExportJobKind::ContoursDxf {
+                    mesh,
+                    options,
+                    major_layer,
+                    minor_layer,
+                    mode,
+                } => match extract_contours(&mesh, &options) {
+                    Ok(c_res) => {
+                        if is_cancelled(cancel) {
+                            return JobOutcome::Cancelled {
+                                job_id,
+                                stage: "Export Contours".to_string(),
+                            };
+                        }
+                        send_progress(
+                            progress_tx,
+                            job_id,
+                            0.70,
+                            "Writing DXF",
+                            format!("Writing {} contour polyline(s)...", c_res.polylines.len()),
+                        );
+                        write_contours_dxf_with_mode(
+                            &path,
+                            &c_res.polylines,
+                            &major_layer,
+                            &minor_layer,
+                            mode,
+                        )
+                        .map_err(|e| e.to_string())
+                    }
+                    Err(e) => Err(e.to_string()),
+                },
+                ExportJobKind::SingleSectionDxf { profiles, options } => {
+                    write_section_dxf(&path, &profiles, &options).map_err(|e| e.to_string())
+                }
+                ExportJobKind::BatchSectionsDxf { items, options } => {
+                    write_batch_sections_dxf(&path, &items, &options).map_err(|e| e.to_string())
+                }
+                ExportJobKind::SingleSectionCsv {
+                    section_id,
+                    station_m,
+                    profiles,
+                    seams,
+                } => write_section_csv(&path, &section_id, station_m, &profiles, &seams)
+                    .map_err(|e| e.to_string()),
+                ExportJobKind::BatchSectionsCsv { items } => {
+                    write_batch_sections_csv(&path, &items).map_err(|e| e.to_string())
+                }
+                ExportJobKind::CutFillCsv { report } => {
+                    write_volume_report_csv(&path, &report).map_err(|e| e.to_string())
+                }
+                ExportJobKind::MultiSeamSrCsv { report } => {
+                    write_multi_seam_sr_csv(&path, &report).map_err(|e| e.to_string())
+                }
+                ExportJobKind::OverdigCsv { report } => {
+                    write_overdig_report_csv(&path, &report).map_err(|e| e.to_string())
+                }
+            };
+
+            if let Err(error) = res {
+                return JobOutcome::Failed { job_id, error };
+            }
+            if is_cancelled(cancel) {
+                return JobOutcome::Cancelled {
+                    job_id,
+                    stage: "Export".to_string(),
+                };
+            }
+            send_progress(progress_tx, job_id, 1.0, "Complete", "Export complete.");
+            JobOutcome::Completed {
+                job_id,
+                result: Box::new(JobResult::FileExported {
+                    path,
+                    description,
+                    elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+                }),
+            }
+        }
     }
 }
 
 /// Shared file loader for DXF / CSV / `.dat` used by both synchronous helpers and background jobs.
 pub(crate) fn load_raw_file(
     path: &Path,
+) -> Result<(RawImportData, havex_io::DiagnosticReport), IoError> {
+    load_raw_file_layer(path, None)
+}
+
+/// Shared file loader with optional layer filter (used for multi-layer formats like `.dgn`).
+pub(crate) fn load_raw_file_layer(
+    path: &Path,
+    layer_name: Option<&str>,
 ) -> Result<(RawImportData, havex_io::DiagnosticReport), IoError> {
     let ext = path
         .extension()
@@ -845,6 +1676,12 @@ pub(crate) fn load_raw_file(
 
     match ext.as_str() {
         "dxf" => read_dxf_file(path, &DxfReadOptions::default()),
+        "dgn" => read_dgn_file(
+            path,
+            &DgnReadOptions {
+                layer_filter: layer_name.map(|l| vec![l.to_string()]),
+            },
+        ),
         "dat" => read_ascii_file(path, &AsciiFormatConfig::dat_survey()),
         _ => read_ascii_file(path, &AsciiFormatConfig::csv_xyz()),
     }

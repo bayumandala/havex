@@ -4,7 +4,7 @@ use crate::math::{triangle_area_2d_local, LocalFrame, Vec2, Vec3};
 use crate::predicates::{incircle_raw, orient2d_raw, segment_intersects_strict_raw};
 use crate::tin::{canonical_ccw_triangle, canonical_edge, TinMesh};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 const NONE: u32 = u32::MAX;
 
@@ -17,6 +17,18 @@ pub enum EdgeLengthMode {
     Plan2D,
     /// Full 3D slope distance.
     Slope3D,
+}
+
+/// Scope of triangle removal when filtering by maximum edge length.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EdgeTrimScope {
+    /// Iteratively peel only exterior triangles whose boundary edge exceeds `max_edge_length`
+    /// (removes concave-bay bridge triangles without punching interior holes).
+    #[default]
+    BoundaryPeel,
+    /// Remove any triangle anywhere in the mesh with an edge exceeding `max_edge_length`.
+    AllTriangles,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -984,6 +996,28 @@ pub fn filter_max_edge_length_with_options(
     mode: EdgeLengthMode,
     preserve_breaklines: bool,
 ) -> Result<TinMesh, GeomError> {
+    filter_max_edge_length_scoped(
+        mesh,
+        max_edge_length,
+        mode,
+        preserve_breaklines,
+        EdgeTrimScope::AllTriangles,
+    )
+}
+
+/// Remove triangles exceeding `max_edge_length` with configurable `scope`:
+/// - [`EdgeTrimScope::BoundaryPeel`]: iteratively peels only exterior triangles whose exposed
+///   boundary edge exceeds `max_edge_length`, eliminating concave-hull bridge triangles without
+///   punching holes in sparse interior regions.
+/// - [`EdgeTrimScope::AllTriangles`]: removes any triangle anywhere in the mesh with an edge
+///   exceeding `max_edge_length`.
+pub fn filter_max_edge_length_scoped(
+    mesh: &TinMesh,
+    max_edge_length: f64,
+    mode: EdgeLengthMode,
+    preserve_breaklines: bool,
+    scope: EdgeTrimScope,
+) -> Result<TinMesh, GeomError> {
     if !max_edge_length.is_finite() || max_edge_length <= 0.0 {
         return Err(GeomError::InvalidParameter(format!(
             "max_edge_length must be finite and > 0, got {max_edge_length}"
@@ -1011,20 +1045,121 @@ pub fn filter_max_edge_length_with_options(
         d_sq <= max_len_sq
     };
 
-    let mut kept_tris: Vec<[u32; 3]> = Vec::with_capacity(mesh.triangles.len());
-    for &[i0, i1, i2] in &mesh.triangles {
-        let (Some(a), Some(b), Some(c)) = (
-            mesh.vertex_vec3(i0),
-            mesh.vertex_vec3(i1),
-            mesh.vertex_vec3(i2),
-        ) else {
-            continue;
-        };
-
-        if edge_ok(i0, i1, a, b) && edge_ok(i1, i2, b, c) && edge_ok(i2, i0, c, a) {
-            kept_tris.push([i0, i1, i2]);
+    let kept_tris: Vec<[u32; 3]> = match scope {
+        EdgeTrimScope::AllTriangles => {
+            let mut kept = Vec::with_capacity(mesh.triangles.len());
+            for &[i0, i1, i2] in &mesh.triangles {
+                let (Some(a), Some(b), Some(c)) = (
+                    mesh.vertex_vec3(i0),
+                    mesh.vertex_vec3(i1),
+                    mesh.vertex_vec3(i2),
+                ) else {
+                    continue;
+                };
+                if edge_ok(i0, i1, a, b) && edge_ok(i1, i2, b, c) && edge_ok(i2, i0, c, a) {
+                    kept.push([i0, i1, i2]);
+                }
+            }
+            kept
         }
-    }
+        EdgeTrimScope::BoundaryPeel => {
+            let tri_count = mesh.triangles.len();
+            let mut tri_edges: Vec<[[u32; 2]; 3]> = Vec::with_capacity(tri_count);
+            let mut tri_edge_long: Vec<[bool; 3]> = Vec::with_capacity(tri_count);
+            let mut valid_tri = vec![false; tri_count];
+            let mut edge_tris: HashMap<[u32; 2], Vec<usize>> =
+                HashMap::with_capacity(tri_count.saturating_mul(2));
+
+            for (ti, &[i0, i1, i2]) in mesh.triangles.iter().enumerate() {
+                let (Some(a), Some(b), Some(c)) = (
+                    mesh.vertex_vec3(i0),
+                    mesh.vertex_vec3(i1),
+                    mesh.vertex_vec3(i2),
+                ) else {
+                    tri_edges.push([[0, 0]; 3]);
+                    tri_edge_long.push([false; 3]);
+                    continue;
+                };
+                valid_tri[ti] = true;
+                let edges = [
+                    canonical_edge(i0, i1),
+                    canonical_edge(i1, i2),
+                    canonical_edge(i2, i0),
+                ];
+                let longs = [
+                    !edge_ok(i0, i1, a, b),
+                    !edge_ok(i1, i2, b, c),
+                    !edge_ok(i2, i0, c, a),
+                ];
+                for e in edges {
+                    edge_tris.entry(e).or_default().push(ti);
+                }
+                tri_edges.push(edges);
+                tri_edge_long.push(longs);
+            }
+
+            let mut live_count: HashMap<[u32; 2], u32> = edge_tris
+                .iter()
+                .map(|(&e, tris)| (e, tris.len() as u32))
+                .collect();
+
+            let mut removed = vec![false; tri_count];
+            let mut queued = vec![false; tri_count];
+            let mut queue: VecDeque<usize> = VecDeque::new();
+
+            for ti in 0..tri_count {
+                if !valid_tri[ti] {
+                    removed[ti] = true;
+                    continue;
+                }
+                let peelable = (0..3).any(|k| {
+                    tri_edge_long[ti][k]
+                        && live_count.get(&tri_edges[ti][k]).copied().unwrap_or(0) == 1
+                });
+                if peelable {
+                    queued[ti] = true;
+                    queue.push_back(ti);
+                }
+            }
+
+            while let Some(ti) = queue.pop_front() {
+                if removed[ti] {
+                    continue;
+                }
+                removed[ti] = true;
+                for &e in &tri_edges[ti] {
+                    let new_cnt = if let Some(cnt) = live_count.get_mut(&e) {
+                        *cnt = cnt.saturating_sub(1);
+                        *cnt
+                    } else {
+                        0
+                    };
+                    if new_cnt == 1 {
+                        if let Some(nbs) = edge_tris.get(&e) {
+                            for &nb in nbs {
+                                if !removed[nb] && !queued[nb] {
+                                    let nb_peelable = (0..3)
+                                        .any(|k| tri_edges[nb][k] == e && tri_edge_long[nb][k]);
+                                    if nb_peelable {
+                                        queued[nb] = true;
+                                        queue.push_back(nb);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let mut kept = Vec::with_capacity(tri_count);
+            for (ti, &tri) in mesh.triangles.iter().enumerate() {
+                if !removed[ti] {
+                    kept.push(tri);
+                }
+            }
+            kept
+        }
+    };
 
     if kept_tris.is_empty() {
         return Err(GeomError::DegenerateMesh(format!(
