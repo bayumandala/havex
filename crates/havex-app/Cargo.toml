@@ -4,6 +4,18 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+havex-geom.workspace = true
+havex-io.workspace = true
+havex-domain.workspace = true
+havex-render.workspace = true
+thiserror.workspace = true
+wgpu.workspace = true
+egui.workspace = true
+eframe.workspace = true
+egui-wgpu.workspace = true
+egui_dock.workspace = true
+rfd.workspace = true
+glam.workspace = true
 
 [lints]
 workspace = true

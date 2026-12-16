@@ -1,5 +1,5 @@
-//! Havex desktop GUI application (implemented in Milestone 4).
+//! Havex desktop GUI application entrypoint (`eframe`/`egui` + `egui_dock` + `havex-render`).
 
-fn main() {
-    println!("havex-app desktop UI is scheduled for Milestone 4.");
+fn main() -> Result<(), eframe::Error> {
+    havex_app::app::run_desktop_app()
 }
