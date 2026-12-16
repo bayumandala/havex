@@ -1,10 +1,12 @@
 mod cmd_benchmark;
+mod cmd_contour;
 mod cmd_inspect;
 mod cmd_tin;
 mod cmd_volume;
 
 use clap::{Parser, Subcommand};
 use cmd_benchmark::{run_verify_benchmark, VerifyBenchmarkArgs};
+use cmd_contour::{run_contour, run_pick, ContourArgs, PickArgs};
 use cmd_inspect::{run_inspect, run_sanitize, InspectArgs, SanitizeArgs};
 use cmd_tin::{run_build_tin, BuildTinArgs};
 use cmd_volume::{run_overdig, run_sr, run_volume, OverdigArgs, SrArgs, VolumeArgs};
@@ -37,6 +39,10 @@ enum Commands {
     Overdig(Box<OverdigArgs>),
     /// Run a golden benchmark suite manifest and emit Phase 1 Gate verification reports.
     VerifyBenchmark(VerifyBenchmarkArgs),
+    /// Extract vector elevation contours (isolines) from a surface TIN and optionally export to DXF.
+    Contour(Box<ContourArgs>),
+    /// Perform exact `f64` CPU raycast picking (vertical or 3D ray) against a surface TIN.
+    Pick(Box<PickArgs>),
 }
 
 fn main() -> ExitCode {
@@ -49,6 +55,8 @@ fn main() -> ExitCode {
         Commands::Sr(args) => run_sr(args).map(|()| true),
         Commands::Overdig(args) => run_overdig(args).map(|()| true),
         Commands::VerifyBenchmark(args) => run_verify_benchmark(args),
+        Commands::Contour(args) => run_contour(args).map(|()| true),
+        Commands::Pick(args) => run_pick(args).map(|()| true),
     };
     match result {
         Ok(true) => ExitCode::SUCCESS,

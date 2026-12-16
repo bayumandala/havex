@@ -4,6 +4,7 @@ pub mod aabb;
 pub mod bvh;
 pub mod cdt;
 pub mod clip;
+pub mod contour;
 pub mod convex_clip;
 pub mod error;
 pub mod grid_check;
@@ -12,6 +13,7 @@ pub mod multi_seam;
 pub mod overdig;
 pub mod predicates;
 pub mod primitives;
+pub mod raycast;
 pub mod tin;
 pub mod volume;
 
@@ -21,6 +23,7 @@ pub use cdt::{
     build_cdt, filter_max_edge_length, filter_max_edge_length_with_options, EdgeLengthMode,
 };
 pub use clip::{clip_tin_to_boundaries, clip_tin_to_boundary};
+pub use contour::{extract_contours, ContourOptions, ContourPolyline, ContourResult};
 pub use convex_clip::{
     clean_convex_poly_local, clip_convex_by_convex_local, integrate_linear_prism_volume,
     polygon_area_2d_local, split_convex_by_linear_threshold, PlaneZ, StackPoly2D, SLIVER_AREA_EPS,
@@ -40,6 +43,10 @@ pub use predicates::{
 };
 pub use primitives::{
     BoundaryFeature, BoundaryPolygon, PointCloud, Polyline3D, RawTriangleMesh, StringSet,
+};
+pub use raycast::{
+    pick_boundary_2d, pick_boundary_nearest_2d, pick_vertical, ray_intersects_aabb_3d_local,
+    raycast_all, raycast_nearest, raycast_nearest_multi, Ray3D, RaycastHit,
 };
 pub use tin::{canonical_edge, TinMesh};
 pub use volume::{compute_tin_volume, TinVolumeResult, COPLANAR_DZ_EPS};

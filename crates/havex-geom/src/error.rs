@@ -44,4 +44,16 @@ pub enum GeomError {
 
     #[error("invalid cut-off thickness (CoT): {0} (must be finite and >= 0)")]
     InvalidCutOffThickness(f64),
+
+    #[error("invalid contour interval: {0} (must be finite and > 0)")]
+    InvalidContourInterval(f64),
+
+    #[error("invalid major contour interval: {0} (must be finite and > 0)")]
+    InvalidMajorContourInterval(f64),
+
+    #[error("invalid contour elevation range: z_min ({z_min}) > z_max ({z_max}) or non-finite")]
+    InvalidContourRange { z_min: f64, z_max: f64 },
+
+    #[error("invalid ray direction: ({0}, {1}, {2}) (must be finite and non-zero)")]
+    InvalidRayDirection(f64, f64, f64),
 }

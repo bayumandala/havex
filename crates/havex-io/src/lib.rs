@@ -30,8 +30,9 @@ pub use dxf_reader::{
 };
 pub use dxf_writer::{
     extract_boundary_features, extract_boundary_features_with_mode, extract_boundary_polygon,
-    write_tin_dxf_3dface, write_tin_dxf_3dface_with_breaklines,
-    write_tin_dxf_3dface_with_breaklines_writer, write_tin_dxf_3dface_writer, BoundaryHoleMode,
+    write_contours_dxf, write_contours_dxf_writer, write_tin_dxf_3dface,
+    write_tin_dxf_3dface_with_breaklines, write_tin_dxf_3dface_with_breaklines_writer,
+    write_tin_dxf_3dface_writer, BoundaryHoleMode,
 };
 pub use error::IoError;
 pub use sanitize::{sanitize_raw_data, SanitizedData};

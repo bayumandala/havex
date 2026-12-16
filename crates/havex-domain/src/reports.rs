@@ -1,7 +1,7 @@
-use crate::recipe::{MultiSeamSrRecipe, OverdigRecipe, VolumeRecipe};
+use crate::recipe::{ContourRecipe, MultiSeamSrRecipe, OverdigRecipe, VolumeRecipe};
 use havex_geom::{
-    GridDiffResult, MultiSeamGeomResult, OverdigGeomResult, SeamGeomResult, SeamWarning,
-    SeamWarningSeverity, TinVolumeResult,
+    ContourResult, GridDiffResult, MultiSeamGeomResult, OverdigGeomResult, SeamGeomResult,
+    SeamWarning, SeamWarningSeverity, TinVolumeResult,
 };
 use serde::{Deserialize, Serialize};
 
@@ -281,4 +281,37 @@ pub struct OverdigReport {
     pub total: OverdigRowReport,
     pub grid_sanity: Option<GridSanitySummary>,
     pub elapsed_ms: f64,
+}
+
+/// Serializable summary of an elevation contour extraction run.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ContourSummary {
+    pub recipe: ContourRecipe,
+    pub level_count: usize,
+    pub polyline_count: usize,
+    pub major_count: usize,
+    pub minor_count: usize,
+    pub closed_count: usize,
+    pub total_length_2d_m: f64,
+    pub min_level_z: Option<f64>,
+    pub max_level_z: Option<f64>,
+    pub elapsed_ms: f64,
+}
+
+impl ContourSummary {
+    /// Build a [`ContourSummary`] from a [`ContourResult`] and its audit [`ContourRecipe`].
+    pub fn from_result(recipe: ContourRecipe, result: &ContourResult, elapsed_ms: f64) -> Self {
+        Self {
+            recipe,
+            level_count: result.levels.len(),
+            polyline_count: result.polylines.len(),
+            major_count: result.major_count(),
+            minor_count: result.minor_count(),
+            closed_count: result.closed_count(),
+            total_length_2d_m: result.total_length_2d(),
+            min_level_z: result.levels.first().copied(),
+            max_level_z: result.levels.last().copied(),
+            elapsed_ms,
+        }
+    }
 }

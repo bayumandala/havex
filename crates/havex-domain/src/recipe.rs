@@ -159,3 +159,35 @@ pub struct BenchmarkRecipe {
     pub check_determinism: bool,
     pub strict: bool,
 }
+
+/// Deterministic parameters for extracting vector elevation contours from a TIN surface.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ContourConfig {
+    pub interval: f64,
+    pub major_interval: Option<f64>,
+    pub z_min: Option<f64>,
+    pub z_max: Option<f64>,
+    pub major_layer: String,
+    pub minor_layer: String,
+}
+
+impl Default for ContourConfig {
+    fn default() -> Self {
+        Self {
+            interval: 1.0,
+            major_interval: Some(5.0),
+            z_min: None,
+            z_max: None,
+            major_layer: "CONTOUR_MAJOR".to_string(),
+            minor_layer: "CONTOUR_MINOR".to_string(),
+        }
+    }
+}
+
+/// Audit recipe tracking how a `ContourSummary` / contour DXF export was generated.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ContourRecipe {
+    pub source_path: String,
+    pub generated_at_unix: u64,
+    pub config: ContourConfig,
+}

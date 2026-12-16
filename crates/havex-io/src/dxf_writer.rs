@@ -1,6 +1,8 @@
 use crate::dxf_reader::RawImportData;
 use crate::error::IoError;
-use havex_geom::{Aabb2, BoundaryFeature, BoundaryPolygon, LocalFrame, TinMesh, Vec2, Vec3};
+use havex_geom::{
+    Aabb2, BoundaryFeature, BoundaryPolygon, ContourPolyline, LocalFrame, TinMesh, Vec2, Vec3,
+};
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
@@ -94,6 +96,66 @@ pub fn write_tin_dxf_3dface_with_breaklines_writer<W: Write>(
                 p0[0], p0[1], p0[2],
                 p1[0], p1[1], p1[2],
             )?;
+        }
+    }
+
+    writeln!(writer, "  0\nENDSEC\n  0\nEOF")?;
+    writer.flush()?;
+    Ok(())
+}
+
+/// Export contour polylines to an ASCII DXF file (`LWPOLYLINE` entities with group code `38`
+/// elevation and major/minor layer separation, formatted to 6 decimal places per `DEC-005`).
+pub fn write_contours_dxf(
+    path: &Path,
+    contours: &[ContourPolyline],
+    major_layer: &str,
+    minor_layer: &str,
+) -> Result<(), IoError> {
+    let file = File::create(path)?;
+    let writer = BufWriter::with_capacity(256 * 1024, file);
+    write_contours_dxf_writer(writer, contours, major_layer, minor_layer)
+}
+
+/// Write contour polylines as ASCII DXF `LWPOLYLINE` entities to any `Write` sink.
+pub fn write_contours_dxf_writer<W: Write>(
+    mut writer: W,
+    contours: &[ContourPolyline],
+    major_layer: &str,
+    minor_layer: &str,
+) -> Result<(), IoError> {
+    let maj_layer = if major_layer.trim().is_empty() {
+        "CONTOUR_MAJOR"
+    } else {
+        major_layer.trim()
+    };
+    let min_layer = if minor_layer.trim().is_empty() {
+        "CONTOUR_MINOR"
+    } else {
+        minor_layer.trim()
+    };
+
+    // ASCII DXF R2000 (AC1015) header for native LWPOLYLINE support.
+    writeln!(writer, "  0\nSECTION\n  2\nHEADER")?;
+    writeln!(writer, "  9\n$ACADVER\n  1\nAC1015")?;
+    writeln!(writer, "  0\nENDSEC")?;
+
+    writeln!(writer, "  0\nSECTION\n  2\nENTITIES")?;
+
+    for poly in contours {
+        if poly.points.len() < 2 {
+            continue;
+        }
+        let layer = if poly.is_major { maj_layer } else { min_layer };
+        let flags = if poly.is_closed { 1 } else { 0 };
+        writeln!(
+            writer,
+            "  0\nLWPOLYLINE\n  8\n{layer}\n 90\n{}\n 70\n{flags}\n 38\n{:.6}",
+            poly.points.len(),
+            poly.elevation
+        )?;
+        for pt in &poly.points {
+            writeln!(writer, " 10\n{:.6}\n 20\n{:.6}", pt.x, pt.y)?;
         }
     }
 
@@ -425,4 +487,65 @@ fn point_in_ring(pt: Vec2, ring: &[Vec2]) -> bool {
         j = i;
     }
     inside
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::dxf_reader::{read_dxf_reader, DxfReadOptions};
+    use std::io::Cursor;
+
+    #[test]
+    fn write_contours_dxf_roundtrip_and_determinism() {
+        let contours = vec![
+            ContourPolyline {
+                elevation: 15.0,
+                is_major: true,
+                is_closed: false,
+                points: vec![
+                    Vec3::new(500_010.123456, 9_000_000.0, 15.0),
+                    Vec3::new(500_010.123456, 9_000_010.654321, 15.0),
+                ],
+            },
+            ContourPolyline {
+                elevation: 12.5,
+                is_major: false,
+                is_closed: true,
+                points: vec![
+                    Vec3::new(500_000.0, 9_000_000.0, 12.5),
+                    Vec3::new(500_005.0, 9_000_000.0, 12.5),
+                    Vec3::new(500_005.0, 9_000_005.0, 12.5),
+                    Vec3::new(500_000.0, 9_000_005.0, 12.5),
+                ],
+            },
+        ];
+
+        let mut buf1 = Vec::new();
+        let mut buf2 = Vec::new();
+        write_contours_dxf_writer(&mut buf1, &contours, "CONTOUR_MAJOR", "CONTOUR_MINOR").unwrap();
+        write_contours_dxf_writer(&mut buf2, &contours, "CONTOUR_MAJOR", "CONTOUR_MINOR").unwrap();
+        assert_eq!(buf1, buf2, "DXF contour output must be bit-deterministic");
+
+        let (raw, _diag) = read_dxf_reader(Cursor::new(&buf1), &DxfReadOptions::default()).unwrap();
+        assert_eq!(raw.strings.polylines.len(), 2);
+
+        let p0 = &raw.strings.polylines[0];
+        assert_eq!(p0.layer, "CONTOUR_MAJOR");
+        assert!(!p0.closed);
+        assert_eq!(p0.vertices.len(), 2);
+        for v in &p0.vertices {
+            assert!((v.z - 15.0).abs() < 1e-6);
+        }
+        assert!((p0.vertices[0].x - 500_010.123456).abs() < 1e-6);
+        assert!((p0.vertices[1].y - 9_000_010.654321).abs() < 1e-6);
+
+        let p1 = &raw.strings.polylines[1];
+        assert_eq!(p1.layer, "CONTOUR_MINOR");
+        assert!(p1.closed);
+        assert_eq!(p1.vertices.len(), 4);
+        for v in &p1.vertices {
+            assert!((v.z - 12.5).abs() < 1e-6);
+        }
+    }
 }
