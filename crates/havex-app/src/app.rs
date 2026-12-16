@@ -1,16 +1,20 @@
+use crate::panels::cross_section::show_cross_section_panel;
 use crate::panels::layer_tree::{show_layer_tree, LayerTreeAction};
 use crate::panels::viewport3d::{show_viewport3d, ViewportFrameOutput};
+use crate::panels::volume_panel::show_volume_panel;
 use crate::state::{AppState, InteractionMode};
 use egui::{Color32, RichText, TextureId};
 use egui_dock::{DockArea, DockState, NodeIndex, Style, TabViewer};
 use havex_render::{OffscreenRenderTarget, RenderPipelines};
 use std::time::Instant;
 
-/// Dockable panel tab identifiers for Milestone 4.3.
+/// Dockable panel tab identifiers for Milestone 4.3 & Milestone 5.2.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PanelTab {
     LayerTree,
     Viewport3D,
+    CrossSection,
+    VolumeSr,
 }
 
 /// GPU resources owned by the desktop app, bound to `eframe`'s `egui_wgpu::RenderState`.
@@ -142,10 +146,15 @@ pub struct HavexApp {
 impl HavexApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let mut dock_state = DockState::new(vec![PanelTab::Viewport3D]);
-        let _ = dock_state.main_surface_mut().split_left(
+        let [viewport_node, _left_node] = dock_state.main_surface_mut().split_left(
             NodeIndex::root(),
-            0.24,
-            vec![PanelTab::LayerTree],
+            0.25,
+            vec![PanelTab::LayerTree, PanelTab::VolumeSr],
+        );
+        let _ = dock_state.main_surface_mut().split_below(
+            viewport_node,
+            0.66,
+            vec![PanelTab::CrossSection],
         );
 
         let gpu = cc.wgpu_render_state.clone().map(GpuViewportBridge::new);
@@ -169,13 +178,7 @@ impl HavexApp {
             .add_filter("Spatial Survey", &["dxf", "csv", "dat", "txt"])
             .pick_file()
         {
-            if let Err(err) = self.state.import_surface_file(&path) {
-                self.state.last_error = Some(err.to_string());
-            } else {
-                let _ = self
-                    .state
-                    .fit_camera_to_visible(self.viewport_output.aspect);
-            }
+            self.state.dispatch_import_surface(path);
         }
     }
 
@@ -185,9 +188,7 @@ impl HavexApp {
             .add_filter("Boundary Files", &["dxf", "csv", "dat", "txt"])
             .pick_file()
         {
-            if let Err(err) = self.state.import_boundary_file(&path) {
-                self.state.last_error = Some(err.to_string());
-            }
+            self.state.dispatch_import_boundary(path);
         }
     }
 
@@ -226,6 +227,8 @@ impl TabViewer for HavexTabViewer<'_> {
         match tab {
             PanelTab::LayerTree => egui::Id::unique("havex_tab_layer_tree"),
             PanelTab::Viewport3D => egui::Id::unique("havex_tab_viewport_3d"),
+            PanelTab::CrossSection => egui::Id::unique("havex_tab_cross_section"),
+            PanelTab::VolumeSr => egui::Id::unique("havex_tab_volume_sr"),
         }
     }
 
@@ -233,6 +236,8 @@ impl TabViewer for HavexTabViewer<'_> {
         match tab {
             PanelTab::LayerTree => "Layer Tree".into(),
             PanelTab::Viewport3D => "Viewport 3D".into(),
+            PanelTab::CrossSection => "Cross-Section 2D".into(),
+            PanelTab::VolumeSr => "Volume & SR".into(),
         }
     }
 
@@ -243,6 +248,12 @@ impl TabViewer for HavexTabViewer<'_> {
             }
             PanelTab::Viewport3D => {
                 self.viewport_output = show_viewport3d(ui, self.state, self.texture_id);
+            }
+            PanelTab::CrossSection => {
+                show_cross_section_panel(ui, self.state);
+            }
+            PanelTab::VolumeSr => {
+                show_volume_panel(ui, self.state);
             }
         }
     }
@@ -267,16 +278,26 @@ impl eframe::App for HavexApp {
             };
         }
 
+        // Poll background worker channels non-blockingly every frame.
+        self.state.poll_worker(self.viewport_output.aspect);
+
         // Top Toolbar
         egui::Panel::top("havex_toolbar").show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.strong("HAVEX");
                 ui.separator();
 
-                if ui.button("Import Surface...").clicked() {
+                let busy = self.state.worker.is_busy();
+                if ui
+                    .add_enabled(!busy, egui::Button::new("Import Surface..."))
+                    .clicked()
+                {
                     self.trigger_import_surface();
                 }
-                if ui.button("Import Boundary...").clicked() {
+                if ui
+                    .add_enabled(!busy, egui::Button::new("Import Boundary..."))
+                    .clicked()
+                {
                     self.trigger_import_boundary();
                 }
                 if ui.button("Fit to Bounds").clicked() {
@@ -301,12 +322,48 @@ impl eframe::App for HavexApp {
                 if ui.selectable_label(meas_active, "Measure 3D").clicked() {
                     self.state.interaction_mode = InteractionMode::Measure3D;
                 }
+                let sec_line_active =
+                    self.state.interaction_mode == InteractionMode::DrawSectionLine;
+                if ui
+                    .selectable_label(sec_line_active, "Section Line")
+                    .clicked()
+                {
+                    self.state.section.draft_points.clear();
+                    self.state.interaction_mode = InteractionMode::DrawSectionLine;
+                }
+                let sec_poly_active =
+                    self.state.interaction_mode == InteractionMode::DrawSectionPolyline;
+                if ui
+                    .selectable_label(sec_poly_active, "Section Polyline")
+                    .clicked()
+                {
+                    self.state.section.draft_points.clear();
+                    self.state.interaction_mode = InteractionMode::DrawSectionPolyline;
+                }
                 if (self.state.measure_start.is_some() || self.state.measure_result.is_some())
                     && ui.button("Clear Measure").clicked()
                 {
                     self.state.clear_measurement();
                 }
             });
+
+            if let Some(job) = self.state.active_job.clone() {
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.strong(&job.label);
+                    ui.add(
+                        egui::ProgressBar::new(job.fraction)
+                            .desired_width(220.0)
+                            .text(format!("{} — {}", job.stage, job.message)),
+                    );
+                    if ui
+                        .add_enabled(!job.cancel_requested, egui::Button::new("Cancel"))
+                        .clicked()
+                    {
+                        self.state.cancel_active_job();
+                    }
+                });
+            }
         });
 
         // Bottom Status Bar (UTM f64 readout to 0.001 m precision)

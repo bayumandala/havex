@@ -9,6 +9,7 @@ havex-io.workspace = true
 havex-domain.workspace = true
 havex-render.workspace = true
 thiserror.workspace = true
+rayon.workspace = true
 wgpu.workspace = true
 egui.workspace = true
 eframe.workspace = true

@@ -14,6 +14,7 @@ pub mod overdig;
 pub mod predicates;
 pub mod primitives;
 pub mod raycast;
+pub mod section;
 pub mod tin;
 pub mod volume;
 
@@ -47,6 +48,12 @@ pub use primitives::{
 pub use raycast::{
     pick_boundary_2d, pick_boundary_nearest_2d, pick_vertical, ray_intersects_aabb_3d_local,
     raycast_all, raycast_nearest, raycast_nearest_multi, Ray3D, RaycastHit,
+};
+pub use section::{
+    evaluate_seam_sections, slice_multi_seam_section, slice_surface_with_bvh, slice_surfaces,
+    MultiSeamSectionResult, SeamSectionInterval, SeamSectionProfile, SeamSectionSample,
+    SeamSectionSpec, SectionPolyline, SectionProfileSegment, SectionSample, SurfaceSectionInput,
+    SurfaceSectionProfile,
 };
 pub use tin::{canonical_edge, TinMesh};
 pub use volume::{compute_tin_volume, TinVolumeResult, COPLANAR_DZ_EPS};

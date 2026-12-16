@@ -97,7 +97,21 @@ pub fn show_viewport3d(
                                         state.last_error = Some(err.to_string());
                                     }
                                 }
+                                InteractionMode::DrawSectionLine
+                                | InteractionMode::DrawSectionPolyline => {
+                                    state.record_section_point(pick.point, true);
+                                }
                             }
+                        }
+                    }
+                    if response.clicked_by(egui::PointerButton::Secondary)
+                        && state.interaction_mode == InteractionMode::DrawSectionPolyline
+                        && state.section.draft_points.len() >= 2
+                    {
+                        if let Err(err) = state.finalize_section_draft(true) {
+                            state.last_error = Some(err.to_string());
+                        } else {
+                            state.interaction_mode = InteractionMode::Navigate;
                         }
                     }
                 }
@@ -108,8 +122,19 @@ pub fn show_viewport3d(
         }
     }
 
-    // 4. Draw 3D measurement markers & distance HUD projected from f64 world space.
+    if ui.input(|i| i.key_pressed(egui::Key::Escape))
+        && matches!(
+            state.interaction_mode,
+            InteractionMode::DrawSectionLine | InteractionMode::DrawSectionPolyline
+        )
+    {
+        state.interaction_mode = InteractionMode::Navigate;
+        state.status_message = "Exited section drawing mode.".to_string();
+    }
+
+    // 4. Draw 3D measurement markers & cross-section cut-line preview projected from f64 world space.
     draw_measure_overlay(ui, state, rect);
+    draw_section_overlay(ui, state, rect);
 
     // 5. Draw compact top-left performance & telemetry HUD.
     draw_stats_hud(ui, state, rect);
@@ -183,12 +208,65 @@ fn draw_measure_overlay(ui: &egui::Ui, state: &AppState, rect: Rect) {
     }
 }
 
+fn draw_section_overlay(ui: &egui::Ui, state: &AppState, rect: Rect) {
+    if state.section.draft_points.is_empty() {
+        return;
+    }
+    let painter = ui.painter_at(rect);
+    let vw = f64::from(rect.width());
+    let vh = f64::from(rect.height());
+    let cyan = Color32::from_rgb(56, 228, 245);
+
+    let mut screen_pts: Vec<(usize, Pos2)> = Vec::with_capacity(state.section.draft_points.len());
+    for (idx, &p) in state.section.draft_points.iter().enumerate() {
+        if let Some((x, y)) = state.project_world_to_screen(p, vw, vh) {
+            screen_pts.push((idx, Pos2::new(rect.min.x + x, rect.min.y + y)));
+        }
+    }
+
+    for win in screen_pts.windows(2) {
+        if win[1].0 == win[0].0 + 1 {
+            painter.line_segment([win[0].1, win[1].1], Stroke::new(2.2, cyan));
+        }
+    }
+
+    // Live rubber-band preview from last drafted vertex to hovered 3D surface point.
+    if matches!(
+        state.interaction_mode,
+        InteractionMode::DrawSectionLine | InteractionMode::DrawSectionPolyline
+    ) {
+        if let (Some(&(_, last_pos)), Some(ref hover)) = (screen_pts.last(), &state.hover_pick) {
+            if let Some((hx, hy)) = state.project_world_to_screen(hover.point, vw, vh) {
+                let hp = Pos2::new(rect.min.x + hx, rect.min.y + hy);
+                painter.line_segment(
+                    [last_pos, hp],
+                    Stroke::new(1.5, Color32::from_rgba_unmultiplied(56, 228, 245, 160)),
+                );
+            }
+        }
+    }
+
+    for (idx, pos) in screen_pts {
+        painter.circle_filled(pos, 4.5, cyan);
+        painter.circle_stroke(pos, 4.5, Stroke::new(1.2, Color32::BLACK));
+        painter.text(
+            pos + EguiVec2::new(7.0, -7.0),
+            egui::Align2::LEFT_BOTTOM,
+            format!("S{idx}"),
+            FontId::monospace(11.0),
+            cyan,
+        );
+    }
+}
+
 fn draw_stats_hud(ui: &egui::Ui, state: &AppState, rect: Rect) {
     let painter = ui.painter_at(rect);
     let mode_label = match &state.interaction_mode {
         InteractionMode::Navigate => "Navigate",
         InteractionMode::Measure3D => "Measure 3D",
         InteractionMode::PickBoundary { .. } => "Pick Boundary",
+        InteractionMode::DrawSectionLine => "Section Line",
+        InteractionMode::DrawSectionPolyline => "Section Polyline",
     };
 
     let stats = state.frame_stats;

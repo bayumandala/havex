@@ -1575,6 +1575,7 @@ dependencies = [
  "havex-geom",
  "havex-io",
  "havex-render",
+ "rayon",
  "rfd",
  "thiserror 2.0.21",
  "wgpu",
