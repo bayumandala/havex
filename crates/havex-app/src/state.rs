@@ -1,8 +1,9 @@
 use crate::worker::{
     aggregate_cut_fill_rows, aggregate_multi_seam_rows, aggregate_overdig_rows,
-    detect_boundary_overlaps, load_raw_file, ActiveJobStatus, CutFillRowResult, ExportJobKind,
-    JobOutcome, JobRequest, JobResult, MultiSeamRowResult, NamedBoundaryInput, OverdigRowResult,
-    OwnedSeamSectionInput, OwnedSeamSrInput, OwnedSurfaceSectionInput, WorkerManager,
+    detect_boundary_overlaps, load_raw_file, split_raw_data_by_layer, ActiveJobStatus,
+    CadLayerPayload, CutFillRowResult, ExportJobKind, JobOutcome, JobRequest, JobResult,
+    MultiSeamRowResult, NamedBoundaryInput, OverdigRowResult, OwnedSeamSectionInput,
+    OwnedSeamSrInput, OwnedSurfaceSectionInput, WorkerManager,
 };
 use havex_domain::{
     BoundarySelection, CrsInfo, LayerAuditRecipe, LayerKind, LayerMeta, MultiSeamConfig,
@@ -22,8 +23,8 @@ use havex_geom::{
 use havex_io::{
     compute_file_sha256, extract_boundary_features_with_mode, inspect_dgn_file, read_dgn_file,
     sanitize_raw_data, BoundaryHoleMode, ContourDxfMode, DgnFileSummary, DgnReadOptions,
-    DiagnosticReport, HvxGeometry, IoError, ProjectBundle, SectionDxfMode, SectionDxfOptions,
-    Severity as DiagSeverity,
+    DiagnosticReport, HvxGeometry, IoError, ProjectBundle, RawImportData, SectionDxfMode,
+    SectionDxfOptions, Severity as DiagSeverity,
 };
 use havex_render::{
     build_boundary_lines, build_breakline_lines, build_contour_lines, build_spatial_chunks,
@@ -73,6 +74,22 @@ pub enum AppError {
     LayerNotFound(String),
     #[error("invalid parameter: {0}")]
     InvalidParameter(String),
+}
+
+/// Modifier mode for marquee box selection during polygon picking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PickBoxMode {
+    /// Shift + drag: add all crossed/touched polygons in drag sweep order.
+    Add,
+    /// Ctrl + drag: remove all crossed/touched polygons.
+    Remove,
+}
+
+/// Active viewport-local marquee drag state during polygon picking.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PickBoxDrag {
+    pub start: [f32; 2],
+    pub mode: PickBoxMode,
 }
 
 /// Active viewport interaction mode.
@@ -731,18 +748,227 @@ impl SurfaceLayerState {
     }
 }
 
-/// State for an imported closed 2D boundary polygon layer (used for display and non-destructive cropping).
+/// Active selection in the Layer Tree panel, driving the bottom Properties inspector.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SelectedTreeItem {
+    CadFile(String),
+    CadLayer(String),
+    Surface(String),
+}
+
+/// State for an imported CAD / boundary vector layer (Group 1: actual DXF/DGN/CSV data,
+/// closed polygons pickable for cropping & volume, and on-demand TIN surface building).
 pub struct BoundaryLayerState {
     pub id: String,
     pub name: String,
     pub source_path: Option<PathBuf>,
+    /// Parent file group label shown in the Layer Tree (e.g. `"pit08.dxf"`).
+    pub file_group_name: Option<String>,
     pub features: Vec<BoundaryFeature>,
+    /// Original raw CAD geometry (points, strings, 3DFACE, texts) for direct viewing & TIN building.
+    pub raw_data: Option<RawImportData>,
+    /// Cached 3D AABB covering both raw CAD entities and extracted polygons.
+    pub bounds_aabb: Option<Aabb3>,
+    /// Optional ID of the `SurfaceLayerState` last built from this CAD layer.
+    pub built_surface_id: Option<String>,
     pub visible: bool,
     pub color: [f32; 4],
     pub elevation_z: f64,
     pub show_texts: bool,
     pub texts: Vec<TextAnnotation>,
     pub audit_recipe: Option<LayerAuditRecipe>,
+}
+
+impl BoundaryLayerState {
+    /// Display label of the parent file group in the Layer Tree.
+    pub fn resolved_file_group(&self) -> String {
+        if let Some(ref g) = self.file_group_name {
+            if !g.trim().is_empty() {
+                return g.clone();
+            }
+        }
+        if let Some(ref p) = self.source_path {
+            if let Some(fname) = p.file_name().and_then(|s| s.to_str()) {
+                return fname.to_string();
+            }
+        }
+        "Imported Layers".to_string()
+    }
+
+    /// Returns `true` if this CAD layer contains enough geometry to build a TIN surface.
+    pub fn can_build_surface(&self) -> bool {
+        let Some(ref raw) = self.raw_data else {
+            return false;
+        };
+        if !raw.mesh.triangles.is_empty() {
+            return true;
+        }
+        let vtx_count = raw.points.len() + raw.strings.total_vertices();
+        vtx_count >= 3
+    }
+
+    /// Short 1-line summary badge for the compact Layer Tree row.
+    pub fn entity_summary_badge(&self) -> String {
+        if !self.features.is_empty() {
+            return format!("{} poly", self.features.len());
+        }
+        if let Some(ref raw) = self.raw_data {
+            if !raw.mesh.triangles.is_empty() {
+                return format!("{} 3DF", raw.mesh.triangles.len());
+            }
+            if !raw.strings.polylines.is_empty() {
+                return format!("{} str", raw.strings.polylines.len());
+            }
+            if !raw.points.is_empty() {
+                return format!("{} pts", raw.points.len());
+            }
+        }
+        if !self.texts.is_empty() {
+            return format!("{} txt", self.texts.len());
+        }
+        "empty".to_string()
+    }
+
+    /// 3D bounding box of all geometry in this CAD layer.
+    pub fn aabb_3d(&self) -> Option<Aabb3> {
+        if let Some(bb) = self.bounds_aabb {
+            return Some(bb);
+        }
+        let mut union: Option<Aabb3> = None;
+        for feat in &self.features {
+            let b = feat.aabb_3d(self.elevation_z);
+            union = Some(match union {
+                None => b,
+                Some(mut cur) => {
+                    cur.expand_aabb(b);
+                    cur
+                }
+            });
+        }
+        union
+    }
+}
+
+fn compute_raw_data_aabb(raw: &RawImportData) -> Option<Aabb3> {
+    let mut union: Option<Aabb3> = None;
+    let mut include_pt = |pt: Vec3| {
+        if !pt.is_finite() {
+            return;
+        }
+        match &mut union {
+            None => union = Some(Aabb3::new(pt, pt)),
+            Some(cur) => cur.expand_point(pt),
+        }
+    };
+    for &pt in &raw.points.points {
+        include_pt(pt);
+    }
+    for poly in &raw.strings.polylines {
+        for &pt in &poly.vertices {
+            include_pt(pt);
+        }
+    }
+    for &pt in &raw.mesh.vertices {
+        include_pt(pt);
+    }
+    for txt in &raw.texts {
+        include_pt(txt.position);
+    }
+    union
+}
+
+fn build_cad_layer_lines(bnd: &BoundaryLayerState, origin: [f64; 3]) -> LineGeometry {
+    let Some(ref raw) = bnd.raw_data else {
+        return build_boundary_lines(&bnd.features, origin, bnd.elevation_z, bnd.color);
+    };
+
+    let mut vertices: Vec<LineVertex> = Vec::new();
+    let mut min_rtc = [f64::INFINITY; 3];
+    let mut max_rtc = [f64::NEG_INFINITY; 3];
+    let mut push_seg = |a: Vec3, b: Vec3, color: [f32; 4]| {
+        if !a.is_finite() || !b.is_finite() {
+            return;
+        }
+        let ra = [a.x - origin[0], a.y - origin[1], a.z - origin[2]];
+        let rb = [b.x - origin[0], b.y - origin[1], b.z - origin[2]];
+        for r in [ra, rb] {
+            for axis in 0..3 {
+                min_rtc[axis] = min_rtc[axis].min(r[axis]);
+                max_rtc[axis] = max_rtc[axis].max(r[axis]);
+            }
+        }
+        let pa = world_to_rtc_f32([a.x, a.y, a.z], origin);
+        let pb = world_to_rtc_f32([b.x, b.y, b.z], origin);
+        vertices.push(LineVertex {
+            position_rtc: pa,
+            color,
+        });
+        vertices.push(LineVertex {
+            position_rtc: pb,
+            color,
+        });
+    };
+
+    // 1. All 3D polylines / strings (includes closed polygons at true 3D elevation).
+    for poly in &raw.strings.polylines {
+        if poly.vertices.len() < 2 {
+            continue;
+        }
+        for pair in poly.vertices.windows(2) {
+            push_seg(pair[0], pair[1], bnd.color);
+        }
+        if poly.closed && poly.vertices.len() >= 3 {
+            if let (Some(&last), Some(&first)) = (poly.vertices.last(), poly.vertices.first()) {
+                push_seg(last, first, bnd.color);
+            }
+        }
+    }
+
+    // 2. 3DFACE triangle edges.
+    for &[i0, i1, i2] in &raw.mesh.triangles {
+        if let (Some(&v0), Some(&v1), Some(&v2)) = (
+            raw.mesh.vertices.get(i0 as usize),
+            raw.mesh.vertices.get(i1 as usize),
+            raw.mesh.vertices.get(i2 as usize),
+        ) {
+            push_seg(v0, v1, bnd.color);
+            push_seg(v1, v2, bnd.color);
+            push_seg(v2, v0, bnd.color);
+        }
+    }
+
+    // 3. Point markers as compact 3D cross ticks when points exist.
+    if !raw.points.points.is_empty() {
+        let tick = 0.35;
+        for &pt in &raw.points.points {
+            push_seg(
+                Vec3::new(pt.x - tick, pt.y, pt.z),
+                Vec3::new(pt.x + tick, pt.y, pt.z),
+                bnd.color,
+            );
+            push_seg(
+                Vec3::new(pt.x, pt.y - tick, pt.z),
+                Vec3::new(pt.x, pt.y + tick, pt.z),
+                bnd.color,
+            );
+        }
+    }
+
+    // Fallback to extracted polygons if raw_data had no strings/mesh/points.
+    if vertices.is_empty() && !bnd.features.is_empty() {
+        return build_boundary_lines(&bnd.features, origin, bnd.elevation_z, bnd.color);
+    }
+
+    if vertices.is_empty() {
+        min_rtc = [0.0; 3];
+        max_rtc = [0.0; 3];
+    }
+
+    LineGeometry {
+        vertices,
+        local_aabb_min: min_rtc,
+        local_aabb_max: max_rtc,
+    }
 }
 
 /// Modal state for selecting layers to import from a MineScape / Mincom `.dgn` file.
@@ -763,6 +989,7 @@ pub struct AppState {
     pub camera: Camera64,
     pub surfaces: Vec<SurfaceLayerState>,
     pub boundaries: Vec<BoundaryLayerState>,
+    pub selected_tree_item: Option<SelectedTreeItem>,
     pub mesh_manager: MeshLayerManager,
     pub line_manager: LineLayerManager,
     pub interaction_mode: InteractionMode,
@@ -772,6 +999,8 @@ pub struct AppState {
     pub is_orbiting: bool,
     /// Viewport-local drag start `[x, y]` while dragging a `W` Zoom Window rectangle.
     pub zoom_window_start: Option<[f32; 2]>,
+    /// Active Shift+drag (add) / Ctrl+drag (remove) marquee state during polygon picking.
+    pub pick_box_drag: Option<PickBoxDrag>,
     pub hover_pick: Option<PickResult>,
     pub last_click_pick: Option<PickResult>,
     pub measure_start: Option<Vec3>,
@@ -821,6 +1050,7 @@ impl AppState {
             camera,
             surfaces: Vec::new(),
             boundaries: Vec::new(),
+            selected_tree_item: None,
             mesh_manager: MeshLayerManager::new(),
             line_manager: LineLayerManager::new(),
             interaction_mode: InteractionMode::Navigate,
@@ -828,6 +1058,7 @@ impl AppState {
             show_pivot_axis: false,
             is_orbiting: false,
             zoom_window_start: None,
+            pick_box_drag: None,
             hover_pick: None,
             last_click_pick: None,
             measure_start: None,
@@ -1253,11 +1484,20 @@ impl AppState {
         self.line_manager
             .upsert_overlay(id.clone(), LineKind::Boundary, geom, true);
 
+        let file_group_name = source_path
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            .map(ToOwned::to_owned);
         self.boundaries.push(BoundaryLayerState {
             id: id.clone(),
             name: name.into(),
             source_path,
+            file_group_name,
             features,
+            raw_data: None,
+            bounds_aabb: Some(union_aabb),
+            built_surface_id: None,
             visible: true,
             color,
             elevation_z: elev_z,
@@ -1266,6 +1506,342 @@ impl AppState {
             audit_recipe: None,
         });
         Ok(id)
+    }
+
+    /// Register a single CAD sub-layer (points, strings, 3DFACE, texts, and extracted closed polygons)
+    /// into Group 1 (`CAD Layers`) and upload its 3D vector overlay to `LineLayerManager`.
+    pub fn add_cad_layer(
+        &mut self,
+        file_group_name: impl Into<String>,
+        layer_name: impl Into<String>,
+        raw_data: RawImportData,
+        features: Vec<BoundaryFeature>,
+        source_path: Option<PathBuf>,
+        audit_recipe: Option<LayerAuditRecipe>,
+    ) -> Result<String, AppError> {
+        let elev_z = self
+            .surfaces
+            .first()
+            .map_or(0.0, |s| s.active_tin().aabb.max.z + 0.25);
+
+        let mut union_aabb = compute_raw_data_aabb(&raw_data);
+        for feat in &features {
+            let b = feat.aabb_3d(elev_z);
+            union_aabb = Some(match union_aabb {
+                None => b,
+                Some(mut cur) => {
+                    cur.expand_aabb(b);
+                    cur
+                }
+            });
+        }
+
+        let origin = if let Some(bb) = union_aabb {
+            self.ensure_project_origin(bb)?
+        } else {
+            self.project_origin.unwrap_or([0.0, 0.0, 0.0])
+        };
+
+        let id = self.alloc_layer_id("cad");
+        let color = self.next_palette_color();
+        let texts = raw_data.texts.clone();
+        let show_texts = !texts.is_empty();
+
+        let bnd = BoundaryLayerState {
+            id: id.clone(),
+            name: layer_name.into(),
+            source_path,
+            file_group_name: Some(file_group_name.into()),
+            features,
+            raw_data: Some(raw_data),
+            bounds_aabb: union_aabb,
+            built_surface_id: None,
+            visible: true,
+            color,
+            elevation_z: elev_z,
+            show_texts,
+            texts,
+            audit_recipe,
+        };
+        let geom = build_cad_layer_lines(&bnd, origin);
+        self.line_manager
+            .upsert_overlay(id.clone(), LineKind::Boundary, geom, true);
+        self.boundaries.push(bnd);
+        Ok(id)
+    }
+
+    /// Synchronously import a DXF / CSV / `.dat` file into Group 1 (`CAD Layers`), split per CAD layer.
+    pub fn import_cad_file(&mut self, path: &Path) -> Result<Vec<String>, AppError> {
+        let (raw, report) = load_raw_file(path)?;
+        let file_name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("CAD File")
+            .to_string();
+        let fallback_name = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Layer")
+            .to_string();
+        let split = split_raw_data_by_layer(raw, &fallback_name);
+        if split.is_empty() {
+            return Err(AppError::NoGeometryInFile(path.display().to_string()));
+        }
+
+        let sha = compute_file_sha256(path).ok();
+        let now_unix = current_unix_timestamp();
+        let mut ids = Vec::with_capacity(split.len());
+        for (layer_name, layer_raw) in split {
+            let features = extract_boundary_features_with_mode(
+                &layer_raw,
+                None,
+                0.001,
+                BoundaryHoleMode::Independent,
+            )
+            .unwrap_or_default();
+            let recipe = Some(LayerAuditRecipe {
+                source_path: Some(path.display().to_string()),
+                source_sha256: sha.clone(),
+                imported_at_unix: Some(now_unix),
+                ..LayerAuditRecipe::default()
+            });
+            let id = self.add_cad_layer(
+                file_name.clone(),
+                layer_name,
+                layer_raw,
+                features,
+                Some(path.to_path_buf()),
+                recipe,
+            )?;
+            ids.push(id);
+        }
+
+        if let Some(first_id) = ids.first() {
+            self.selected_tree_item = Some(SelectedTreeItem::CadLayer(first_id.clone()));
+        }
+        self.last_import_report = Some(report);
+        self.status_message = format!("Imported '{}' ({} CAD layer(s)).", file_name, ids.len());
+        self.last_error = None;
+        Ok(ids)
+    }
+
+    /// Import selected layers from a MineScape `.dgn` file directly into Group 1 (`CAD Layers`).
+    pub fn import_dgn_cad_layers(
+        &mut self,
+        path: &Path,
+        layer_names: &[String],
+    ) -> Result<usize, AppError> {
+        if layer_names.is_empty() {
+            return Err(AppError::InvalidParameter(
+                "select at least one .dgn layer to import".to_string(),
+            ));
+        }
+
+        let file_name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("design.dgn")
+            .to_string();
+        let sha = compute_file_sha256(path).ok();
+        let now_unix = current_unix_timestamp();
+        let mut imported = 0usize;
+        let mut first_id: Option<String> = None;
+        let mut last_report: Option<DiagnosticReport> = None;
+
+        for layer_name in layer_names {
+            let (raw, report) = read_dgn_file(
+                path,
+                &DgnReadOptions {
+                    layer_filter: Some(vec![layer_name.clone()]),
+                },
+            )?;
+            let features = extract_boundary_features_with_mode(
+                &raw,
+                None,
+                0.001,
+                BoundaryHoleMode::Independent,
+            )
+            .unwrap_or_default();
+            let recipe = Some(LayerAuditRecipe {
+                source_path: Some(path.display().to_string()),
+                source_sha256: sha.clone(),
+                imported_at_unix: Some(now_unix),
+                ..LayerAuditRecipe::default()
+            });
+            let id = self.add_cad_layer(
+                file_name.clone(),
+                layer_name.clone(),
+                raw,
+                features,
+                Some(path.to_path_buf()),
+                recipe,
+            )?;
+            if first_id.is_none() {
+                first_id = Some(id);
+            }
+            imported += 1;
+            last_report = Some(report);
+        }
+
+        if let Some(rep) = last_report {
+            self.last_import_report = Some(rep);
+        }
+        if let Some(fid) = first_id {
+            self.selected_tree_item = Some(SelectedTreeItem::CadLayer(fid));
+        }
+        self.status_message = format!("Imported {imported} .dgn CAD layer(s) from '{file_name}'.");
+        self.last_error = None;
+        Ok(imported)
+    }
+
+    /// Build a TIN `SurfaceLayerState` (Group 2) from a single CAD layer in Group 1 (`CAD Layers`).
+    pub fn build_surface_from_cad_layer(&mut self, cad_layer_id: &str) -> Result<String, AppError> {
+        let idx = self
+            .boundaries
+            .iter()
+            .position(|b| b.id == cad_layer_id)
+            .ok_or_else(|| AppError::LayerNotFound(cad_layer_id.to_string()))?;
+
+        let raw = self.boundaries[idx]
+            .raw_data
+            .clone()
+            .ok_or_else(|| AppError::NoGeometryInFile(self.boundaries[idx].name.clone()))?;
+        let name = self.boundaries[idx].name.clone();
+        let source_path = self.boundaries[idx].source_path.clone();
+        let has_polygons = !self.boundaries[idx].features.is_empty();
+        let source_sha = self.boundaries[idx]
+            .audit_recipe
+            .as_ref()
+            .and_then(|r| r.source_sha256.clone());
+
+        let sanitize_cfg = SanitizeConfig::default();
+        let mut report = DiagnosticReport::new("CAD");
+        let sanitized = sanitize_raw_data(&raw, &sanitize_cfg, &mut report)?;
+
+        let tin = if !sanitized.mesh.triangles.is_empty() {
+            TinMesh::from_raw_mesh(
+                &sanitized.mesh,
+                sanitize_cfg.snap_tolerance,
+                sanitize_cfg.min_triangle_area,
+            )?
+        } else if sanitized.vertices.len() >= 3 {
+            build_cdt(
+                &sanitized.vertices,
+                &sanitized.breaklines,
+                sanitize_cfg.min_triangle_area,
+            )?
+        } else {
+            return Err(AppError::NoGeometryInFile(name));
+        };
+
+        let warnings = report.warning_count();
+        let hard_warnings = report.hard_warning_count();
+        let now_unix = current_unix_timestamp();
+        let sid = self.add_surface_tin(name.clone(), tin, source_path.clone())?;
+
+        if let Some(surf) = self.surfaces.iter_mut().find(|s| s.id == sid) {
+            surf.source_layer_name = Some(name.clone());
+            if has_polygons {
+                surf.own_boundary_layer_id = Some(cad_layer_id.to_string());
+                surf.crop_boundary_layer_id = Some(cad_layer_id.to_string());
+            }
+            surf.diagnostics_warnings = warnings;
+            surf.diagnostics_hard_warnings = hard_warnings;
+            surf.audit_recipe = Some(LayerAuditRecipe {
+                source_path: source_path.as_ref().map(|p| p.display().to_string()),
+                source_sha256: source_sha.clone(),
+                imported_at_unix: Some(now_unix),
+                sanitize: Some(SanitizeRecipe {
+                    source_path: source_path
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| name.clone()),
+                    source_sha256: source_sha,
+                    imported_at_unix: now_unix,
+                    config: sanitize_cfg,
+                }),
+                ..LayerAuditRecipe::default()
+            });
+        }
+
+        if let Some(cad) = self.boundaries.iter_mut().find(|b| b.id == cad_layer_id) {
+            cad.built_surface_id = Some(sid.clone());
+        }
+
+        self.selected_tree_item = Some(SelectedTreeItem::Surface(sid.clone()));
+        self.last_import_report = Some(report);
+        self.status_message = format!(
+            "Built surface '{name}' (warnings: {warnings}, hard warnings: {hard_warnings})."
+        );
+        self.last_error = None;
+        Ok(sid)
+    }
+
+    /// Unload all CAD layers belonging to a file group in Group 1 (`CAD Layers`).
+    pub fn unload_cad_file_group(&mut self, file_group_name: &str) -> usize {
+        let ids: Vec<String> = self
+            .boundaries
+            .iter()
+            .filter(|b| b.resolved_file_group() == file_group_name)
+            .map(|b| b.id.clone())
+            .collect();
+        let mut removed = 0usize;
+        for id in ids {
+            if self.unload_boundary(&id).is_ok() {
+                removed += 1;
+            }
+        }
+        if matches!(
+            &self.selected_tree_item,
+            Some(SelectedTreeItem::CadFile(g)) if g == file_group_name
+        ) {
+            self.selected_tree_item = None;
+        }
+        if removed > 0 {
+            self.status_message =
+                format!("Unloaded CAD file '{file_group_name}' ({removed} layer(s)).");
+        }
+        removed
+    }
+
+    /// Rebuild a CAD layer's line geometry in `LineLayerManager` after a color change.
+    pub fn sync_boundary_layer_color(&mut self, boundary_id: &str) -> Result<(), AppError> {
+        let origin = self.project_origin.unwrap_or([0.0, 0.0, 0.0]);
+        let bnd = self
+            .boundaries
+            .iter()
+            .find(|b| b.id == boundary_id)
+            .ok_or_else(|| AppError::LayerNotFound(boundary_id.to_string()))?;
+        let geom = build_cad_layer_lines(bnd, origin);
+        let visible = bnd.visible;
+        self.line_manager
+            .upsert_overlay(bnd.id.clone(), LineKind::Boundary, geom, visible);
+        Ok(())
+    }
+
+    /// Fit camera cleanly to a single closed polygon feature inside a CAD layer.
+    pub fn zoom_to_boundary_feature(
+        &mut self,
+        boundary_id: &str,
+        feature_id: u32,
+        aspect: f64,
+    ) -> Result<(), AppError> {
+        let bnd = self
+            .boundaries
+            .iter()
+            .find(|b| b.id == boundary_id)
+            .ok_or_else(|| AppError::LayerNotFound(boundary_id.to_string()))?;
+        let feat = bnd
+            .features
+            .iter()
+            .find(|f| f.id == feature_id)
+            .ok_or_else(|| {
+                AppError::InvalidParameter(format!("polygon #{feature_id} not found"))
+            })?;
+        let bounds = feat.aabb_3d(bnd.elevation_z);
+        self.camera.fit_to_bounds(bounds, aspect)?;
+        self.status_message = format!("Zoomed to polygon #{} '{}'.", feat.id, feat.label);
+        Ok(())
     }
 
     /// Unload a single imported surface layer, releasing its GPU mesh/line buffers and clearing
@@ -1361,6 +1937,17 @@ impl AppState {
             self.volume.overdig_design_id = None;
         }
 
+        for bnd in &mut self.boundaries {
+            if bnd.built_surface_id.as_deref() == Some(removed.id.as_str()) {
+                bnd.built_surface_id = None;
+            }
+        }
+        if matches!(
+            &self.selected_tree_item,
+            Some(SelectedTreeItem::Surface(id)) if id == &removed.id
+        ) {
+            self.selected_tree_item = None;
+        }
         if self.surfaces.is_empty() && self.boundaries.is_empty() {
             self.reset_empty_scene_state();
         }
@@ -1424,10 +2011,16 @@ impl AppState {
             .entries
             .retain(|e| e.boundary_layer_id != removed.id);
 
+        if matches!(
+            &self.selected_tree_item,
+            Some(SelectedTreeItem::CadLayer(id)) if id == &removed.id
+        ) {
+            self.selected_tree_item = None;
+        }
         if self.surfaces.is_empty() && self.boundaries.is_empty() {
             self.reset_empty_scene_state();
         }
-        self.status_message = format!("Unloaded boundary '{}'.", removed.name);
+        self.status_message = format!("Unloaded CAD layer '{}'.", removed.name);
         self.last_error = None;
         Ok(removed.name)
     }
@@ -1438,6 +2031,7 @@ impl AppState {
         let boundary_count = self.boundaries.len();
         self.surfaces.clear();
         self.boundaries.clear();
+        self.selected_tree_item = None;
         self.mesh_manager = MeshLayerManager::new();
         self.line_manager = LineLayerManager::new();
         self.reset_empty_scene_state();
@@ -1458,6 +2052,7 @@ impl AppState {
         self.show_pivot_axis = false;
         self.is_orbiting = false;
         self.zoom_window_start = None;
+        self.pick_box_drag = None;
         self.hover_pick = None;
         self.last_click_pick = None;
         self.measure_start = None;
@@ -1522,10 +2117,11 @@ impl AppState {
 
     /// Set the 3D orbit pivot from a viewport screen coordinate (`C` key) by snapping to visible 3D
     /// entities under the cursor with strict priority:
-    /// 1. Nearest visible vertex (TIN surface vertex or boundary vertex) within screen snap radius
+    /// 1. Nearest visible vertex/point (TIN surface, boundary polygon, or raw CAD points/strings/3DFACE) within screen snap radius
     /// 2. Exact `f64` 3D surface triangle hit
-    /// 3. Nearest visible boundary edge within screen snap radius
-    /// 4. Fallback horizontal plane at current pivot elevation `Z`
+    /// 3. Nearest visible segment/edge (boundary polygon or raw CAD strings/3DFACE) within screen snap radius
+    /// 4. When no visible surface exists: nearest visible CAD vertex/point or segment/polygon edge anywhere in view
+    /// 5. Fallback horizontal plane at current pivot elevation `Z`
     pub fn set_pivot_from_screen_f64(
         &mut self,
         screen_x: f64,
@@ -1535,6 +2131,7 @@ impl AppState {
     ) -> Result<Vec3, AppError> {
         const VERTEX_SNAP_RADIUS_PX: f64 = 16.0;
         const EDGE_SNAP_RADIUS_PX: f64 = 12.0;
+        const VERTEX_OVER_EDGE_BIAS_PX: f64 = 4.0;
 
         if !viewport_w.is_finite()
             || !viewport_h.is_finite()
@@ -1546,6 +2143,10 @@ impl AppState {
             ));
         }
 
+        let has_visible_surface = self
+            .surfaces
+            .iter()
+            .any(|s| s.visible && (s.show_mesh || s.show_wireframe || s.show_breaklines));
         let surface_hit = self.pick_screen_f64(screen_x, screen_y, viewport_w, viewport_h)?;
         let vp = self
             .camera
@@ -1569,39 +2170,51 @@ impl AppState {
             Some((sx, sy))
         };
 
-        // Priority 1: Visible vertex snap (surfaces + boundaries).
+        // Priority 1: Visible vertex/point snap (surfaces + boundaries + raw CAD entities).
         let snap_r2 = VERTEX_SNAP_RADIUS_PX * VERTEX_SNAP_RADIUS_PX;
         let mut best_vertex: Option<(Vec3, f64, f64)> = None; // (world, screen_dist_sq, eye_dist)
+        let mut best_any_vertex: Option<(Vec3, f64, f64)> = None;
 
-        let mut consider_vertex = |w: Vec3| {
+        let update_vertex =
+            |slot: &mut Option<(Vec3, f64, f64)>, w: Vec3, d2: f64, eye_dist: f64| {
+                let better = match *slot {
+                    None => true,
+                    Some((_, best_d2, best_eye)) => {
+                        if (d2 - best_d2).abs() < 1.0 {
+                            eye_dist < best_eye
+                        } else {
+                            d2 < best_d2
+                        }
+                    }
+                };
+                if better {
+                    *slot = Some((w, d2, eye_dist));
+                }
+            };
+
+        let mut consider_vertex = |w: Vec3, track_unbounded: bool| {
+            if !w.is_finite() {
+                return;
+            }
             let Some((sx, sy)) = project_f64(w) else {
                 return;
             };
             let dx = sx - screen_x;
             let dy = sy - screen_y;
             let d2 = dx * dx + dy * dy;
+            let eye_dist = w.distance_3d(eye_world);
+            if track_unbounded {
+                update_vertex(&mut best_any_vertex, w, d2, eye_dist);
+            }
             if d2 > snap_r2 {
                 return;
             }
-            let eye_dist = w.distance_3d(eye_world);
             if let Some(limit) = max_eye_dist {
                 if eye_dist > limit {
                     return;
                 }
             }
-            let better = match best_vertex {
-                None => true,
-                Some((_, best_d2, best_eye)) => {
-                    if (d2 - best_d2).abs() < 1.0 {
-                        eye_dist < best_eye
-                    } else {
-                        d2 < best_d2
-                    }
-                }
-            };
-            if better {
-                best_vertex = Some((w, d2, eye_dist));
-            }
+            update_vertex(&mut best_vertex, w, d2, eye_dist);
         };
 
         for surf in &self.surfaces {
@@ -1609,7 +2222,7 @@ impl AppState {
                 continue;
             }
             for &[x, y, z] in &surf.active_tin().vertices {
-                consider_vertex(Vec3::new(x, y, z));
+                consider_vertex(Vec3::new(x, y, z), false);
             }
         }
         for bnd in &self.boundaries {
@@ -1618,20 +2231,31 @@ impl AppState {
             }
             for feat in &bnd.features {
                 for (i, &p) in feat.polygon.exterior.iter().enumerate() {
-                    consider_vertex(Vec3::new(
-                        p.x,
-                        p.y,
-                        feat.exterior_vertex_z(i, bnd.elevation_z),
-                    ));
+                    consider_vertex(
+                        Vec3::new(p.x, p.y, feat.exterior_vertex_z(i, bnd.elevation_z)),
+                        !has_visible_surface,
+                    );
                 }
                 for (hole_idx, hole) in feat.polygon.holes.iter().enumerate() {
                     for (i, &p) in hole.iter().enumerate() {
-                        consider_vertex(Vec3::new(
-                            p.x,
-                            p.y,
-                            feat.hole_vertex_z(hole_idx, i, bnd.elevation_z),
-                        ));
+                        consider_vertex(
+                            Vec3::new(p.x, p.y, feat.hole_vertex_z(hole_idx, i, bnd.elevation_z)),
+                            !has_visible_surface,
+                        );
                     }
+                }
+            }
+            if let Some(ref raw) = bnd.raw_data {
+                for &pt in &raw.points.points {
+                    consider_vertex(pt, !has_visible_surface);
+                }
+                for poly in &raw.strings.polylines {
+                    for &pt in &poly.vertices {
+                        consider_vertex(pt, !has_visible_surface);
+                    }
+                }
+                for &pt in &raw.mesh.vertices {
+                    consider_vertex(pt, !has_visible_surface);
                 }
             }
         }
@@ -1647,60 +2271,114 @@ impl AppState {
             return Ok(hit.point);
         }
 
-        // Priority 3: Nearest visible boundary edge segment.
+        // Priority 3: Nearest visible segment/edge (boundary polygons + raw CAD strings/3DFACE).
         let edge_r2 = EDGE_SNAP_RADIUS_PX * EDGE_SNAP_RADIUS_PX;
         let mut best_edge: Option<(Vec3, f64)> = None;
-        let mut consider_ring = |ring: &[Vec2], ring_z: &[f64], fallback_z: f64| {
-            if ring.len() < 2 {
+        let mut best_any_edge: Option<(Vec3, f64)> = None;
+        let mut consider_segment = |a3: Vec3, b3: Vec3| {
+            if !a3.is_finite() || !b3.is_finite() {
                 return;
             }
-            let z_at = |idx: usize| {
-                ring_z
-                    .get(idx)
-                    .copied()
-                    .filter(|z| z.is_finite())
-                    .unwrap_or(fallback_z)
+            let (Some((ax, ay)), Some((bx, by))) = (project_f64(a3), project_f64(b3)) else {
+                return;
             };
-            for i in 0..ring.len() {
-                let next = (i + 1) % ring.len();
-                let a2 = ring[i];
-                let b2 = ring[next];
-                let a3 = Vec3::new(a2.x, a2.y, z_at(i));
-                let b3 = Vec3::new(b2.x, b2.y, z_at(next));
-                let (Some((ax, ay)), Some((bx, by))) = (project_f64(a3), project_f64(b3)) else {
-                    continue;
-                };
-                let abx = bx - ax;
-                let aby = by - ay;
-                let len2 = abx * abx + aby * aby;
-                let u = if len2 > 1e-12 {
-                    (((screen_x - ax) * abx + (screen_y - ay) * aby) / len2).clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
-                let px = ax + abx * u;
-                let py = ay + aby * u;
-                let d2 = (px - screen_x).powi(2) + (py - screen_y).powi(2);
-                if d2 <= edge_r2 && best_edge.is_none_or(|(_, bd2)| d2 < bd2) {
-                    let pt = Vec3::new(
-                        a3.x + (b3.x - a3.x) * u,
-                        a3.y + (b3.y - a3.y) * u,
-                        a3.z + (b3.z - a3.z) * u,
-                    );
-                    best_edge = Some((pt, d2));
-                }
+            let abx = bx - ax;
+            let aby = by - ay;
+            let len2 = abx * abx + aby * aby;
+            let u = if len2 > 1e-12 {
+                (((screen_x - ax) * abx + (screen_y - ay) * aby) / len2).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let px = ax + abx * u;
+            let py = ay + aby * u;
+            let d2 = (px - screen_x).powi(2) + (py - screen_y).powi(2);
+            let need_pt = d2 <= edge_r2
+                || (!has_visible_surface && best_any_edge.is_none_or(|(_, bd2)| d2 < bd2));
+            if !need_pt {
+                return;
+            }
+            let pt = Vec3::new(
+                a3.x + (b3.x - a3.x) * u,
+                a3.y + (b3.y - a3.y) * u,
+                a3.z + (b3.z - a3.z) * u,
+            );
+            if !has_visible_surface && best_any_edge.is_none_or(|(_, bd2)| d2 < bd2) {
+                best_any_edge = Some((pt, d2));
+            }
+            if d2 <= edge_r2 && best_edge.is_none_or(|(_, bd2)| d2 < bd2) {
+                best_edge = Some((pt, d2));
             }
         };
+
+        let consider_ring =
+            |ring: &[Vec2],
+             ring_z: &[f64],
+             fallback_z: f64,
+             consider_segment: &mut dyn FnMut(Vec3, Vec3)| {
+                if ring.len() < 2 {
+                    return;
+                }
+                let z_at = |idx: usize| {
+                    ring_z
+                        .get(idx)
+                        .copied()
+                        .filter(|z| z.is_finite())
+                        .unwrap_or(fallback_z)
+                };
+                for i in 0..ring.len() {
+                    let next = (i + 1) % ring.len();
+                    let a2 = ring[i];
+                    let b2 = ring[next];
+                    consider_segment(
+                        Vec3::new(a2.x, a2.y, z_at(i)),
+                        Vec3::new(b2.x, b2.y, z_at(next)),
+                    );
+                }
+            };
 
         for bnd in &self.boundaries {
             if !bnd.visible {
                 continue;
             }
             for feat in &bnd.features {
-                consider_ring(&feat.polygon.exterior, &feat.exterior_z, bnd.elevation_z);
+                consider_ring(
+                    &feat.polygon.exterior,
+                    &feat.exterior_z,
+                    bnd.elevation_z,
+                    &mut consider_segment,
+                );
                 for (hole_idx, hole) in feat.polygon.holes.iter().enumerate() {
                     let hole_z = feat.holes_z.get(hole_idx).map(Vec::as_slice).unwrap_or(&[]);
-                    consider_ring(hole, hole_z, bnd.elevation_z);
+                    consider_ring(hole, hole_z, bnd.elevation_z, &mut consider_segment);
+                }
+            }
+            if let Some(ref raw) = bnd.raw_data {
+                for poly in &raw.strings.polylines {
+                    if poly.vertices.len() < 2 {
+                        continue;
+                    }
+                    for pair in poly.vertices.windows(2) {
+                        consider_segment(pair[0], pair[1]);
+                    }
+                    if poly.closed && poly.vertices.len() >= 3 {
+                        if let (Some(&last), Some(&first)) =
+                            (poly.vertices.last(), poly.vertices.first())
+                        {
+                            consider_segment(last, first);
+                        }
+                    }
+                }
+                for &[i0, i1, i2] in &raw.mesh.triangles {
+                    if let (Some(&v0), Some(&v1), Some(&v2)) = (
+                        raw.mesh.vertices.get(i0 as usize),
+                        raw.mesh.vertices.get(i1 as usize),
+                        raw.mesh.vertices.get(i2 as usize),
+                    ) {
+                        consider_segment(v0, v1);
+                        consider_segment(v1, v2);
+                        consider_segment(v2, v0);
+                    }
                 }
             }
         }
@@ -1710,7 +2388,30 @@ impl AppState {
             return Ok(pt);
         }
 
-        // Priority 4: Fallback horizontal plane at active pivot elevation Z.
+        // Priority 4: No visible surface — auto-snap to nearest visible CAD vertex/point or segment.
+        if !has_visible_surface {
+            match (best_any_vertex, best_any_edge) {
+                (Some((v, vd2, _)), Some((e, ed2))) => {
+                    if vd2.sqrt() <= ed2.sqrt() + VERTEX_OVER_EDGE_BIAS_PX {
+                        self.set_pivot_center_world_with_kind(v, "vertex");
+                        return Ok(v);
+                    }
+                    self.set_pivot_center_world_with_kind(e, "edge");
+                    return Ok(e);
+                }
+                (Some((v, _, _)), None) => {
+                    self.set_pivot_center_world_with_kind(v, "vertex");
+                    return Ok(v);
+                }
+                (None, Some((e, _))) => {
+                    self.set_pivot_center_world_with_kind(e, "edge");
+                    return Ok(e);
+                }
+                (None, None) => {}
+            }
+        }
+
+        // Priority 5: Fallback horizontal plane at active pivot elevation Z.
         let ray = self
             .camera
             .screen_to_world_ray(screen_x, screen_y, viewport_w, viewport_h)?;
@@ -2517,12 +3218,187 @@ impl AppState {
         cfg.enabled = true;
         cfg.entries = new_entries;
         self.interaction_mode = InteractionMode::Navigate;
+        self.pick_box_drag = None;
         self.status_message = if count == 0 {
             "Volume boundary list cleared (Full Overlap).".to_string()
         } else {
             format!("Selected {count} boundary polygon(s) for calculation.")
         };
         Ok(true)
+    }
+
+    /// Apply a crossing marquee box selection (`Shift+Drag` to add, `Ctrl+Drag` to remove)
+    /// during [`InteractionMode::PickBoundary`] or [`InteractionMode::PickVolumeBoundary`].
+    ///
+    /// Any visible polygon whose boundary edges or vertices touch or intersect the screen
+    /// rectangle is matched; a box drawn strictly inside a polygon without touching its edges
+    /// does not match. Newly added polygons are appended in spatial drag-sweep order (projected
+    /// along the drag vector from `(x0, y0)` to `(x1, y1)`), preserving existing order.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_pick_box_screen_f64(
+        &mut self,
+        x0: f64,
+        y0: f64,
+        x1: f64,
+        y1: f64,
+        viewport_w: f64,
+        viewport_h: f64,
+        mode: PickBoxMode,
+    ) -> Result<usize, AppError> {
+        let is_crop_pick = matches!(self.interaction_mode, InteractionMode::PickBoundary { .. });
+        let is_vol_pick = matches!(
+            self.interaction_mode,
+            InteractionMode::PickVolumeBoundary { .. }
+        );
+        if !is_crop_pick && !is_vol_pick {
+            return Ok(0);
+        }
+        if viewport_w <= 0.0 || viewport_h <= 0.0 {
+            return Ok(0);
+        }
+
+        let min_x = x0.min(x1);
+        let max_x = x0.max(x1);
+        let min_y = y0.min(y1);
+        let max_y = y0.max(y1);
+
+        let dx = x1 - x0;
+        let dy = y1 - y0;
+        let drag_len = dx.hypot(dy);
+        let (ux, uy) = if drag_len > 1e-6 {
+            (dx / drag_len, dy / drag_len)
+        } else {
+            (1.0, 0.0)
+        };
+
+        let locked_bnd_id = match &self.interaction_mode {
+            InteractionMode::PickBoundary {
+                boundary_layer_id, ..
+            } => boundary_layer_id.clone(),
+            _ => None,
+        };
+
+        // Collect all visible candidate polygons crossing the screen-space marquee rect.
+        let mut hits: Vec<(f64, usize, String, u32)> = Vec::new();
+        for (layer_idx, bnd) in self.boundaries.iter().enumerate() {
+            if let Some(ref locked) = locked_bnd_id {
+                if &bnd.id != locked {
+                    continue;
+                }
+            } else if !bnd.visible {
+                continue;
+            }
+            if bnd.features.is_empty() {
+                continue;
+            }
+
+            for feat in &bnd.features {
+                let ring = &feat.polygon.exterior;
+                if ring.len() < 3 {
+                    continue;
+                }
+                let mut screen_ring: Vec<(f64, f64)> = Vec::with_capacity(ring.len());
+                let mut sum_x = 0.0;
+                let mut sum_y = 0.0;
+                for (i, &p) in ring.iter().enumerate() {
+                    let z = feat.exterior_vertex_z(i, bnd.elevation_z);
+                    if let Some((sx, sy)) =
+                        self.project_world_to_screen(Vec3::new(p.x, p.y, z), viewport_w, viewport_h)
+                    {
+                        let sx64 = f64::from(sx);
+                        let sy64 = f64::from(sy);
+                        screen_ring.push((sx64, sy64));
+                        sum_x += sx64;
+                        sum_y += sy64;
+                    }
+                }
+                if screen_ring.len() < 2 {
+                    continue;
+                }
+                if polygon_crosses_rect_2d(&screen_ring, min_x, min_y, max_x, max_y) {
+                    let inv = 1.0 / (screen_ring.len() as f64);
+                    let cx = sum_x * inv;
+                    let cy = sum_y * inv;
+                    let order_key = (cx - x0) * ux + (cy - y0) * uy;
+                    hits.push((order_key, layer_idx, bnd.id.clone(), feat.id));
+                }
+            }
+        }
+
+        // Order matched polygons along drag direction (ties broken deterministically by layer & ID).
+        hits.sort_by(|a, b| {
+            a.0.total_cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.3.cmp(&b.3))
+        });
+
+        let mut changed = 0usize;
+        let total_selected = match &mut self.interaction_mode {
+            InteractionMode::PickBoundary {
+                boundary_layer_id,
+                selected_feature_ids,
+                ..
+            } => {
+                // If not yet locked to a layer, lock to the first matched layer on Add.
+                if boundary_layer_id.is_none() && mode == PickBoxMode::Add {
+                    if let Some((_, _, first_bid, _)) = hits.first() {
+                        *boundary_layer_id = Some(first_bid.clone());
+                    }
+                }
+                let active_bid = boundary_layer_id.clone();
+                for (_, _, bid, fid) in hits {
+                    if active_bid.as_deref().is_some_and(|ab| ab != bid) {
+                        continue;
+                    }
+                    match mode {
+                        PickBoxMode::Add => {
+                            if !selected_feature_ids.contains(&fid) {
+                                selected_feature_ids.push(fid);
+                                changed += 1;
+                            }
+                        }
+                        PickBoxMode::Remove => {
+                            if let Some(pos) = selected_feature_ids.iter().position(|&id| id == fid)
+                            {
+                                selected_feature_ids.remove(pos);
+                                changed += 1;
+                            }
+                        }
+                    }
+                }
+                selected_feature_ids.len()
+            }
+            InteractionMode::PickVolumeBoundary { selected, .. } => {
+                for (_, _, bid, fid) in hits {
+                    let key = (bid, fid);
+                    match mode {
+                        PickBoxMode::Add => {
+                            if !selected.contains(&key) {
+                                selected.push(key);
+                                changed += 1;
+                            }
+                        }
+                        PickBoxMode::Remove => {
+                            if let Some(pos) = selected.iter().position(|k| k == &key) {
+                                selected.remove(pos);
+                                changed += 1;
+                            }
+                        }
+                    }
+                }
+                selected.len()
+            }
+            _ => return Ok(0),
+        };
+
+        let verb = match mode {
+            PickBoxMode::Add => "Added",
+            PickBoxMode::Remove => "Deselected",
+        };
+        self.status_message = format!(
+            "{verb} {changed} polygon(s) via box ({total_selected} selected) — Enter to confirm, Esc to cancel."
+        );
+        Ok(changed)
     }
 
     /// Cancel [`InteractionMode::PickVolumeBoundary`] without modifying the list (`Esc` key).
@@ -2693,8 +3569,8 @@ impl AppState {
             expand_union(&mut union, surf.active_tin().aabb);
         }
         for bnd in self.boundaries.iter().filter(|b| b.visible) {
-            for feat in &bnd.features {
-                expand_union(&mut union, feat.aabb_3d(bnd.elevation_z));
+            if let Some(bb) = bnd.aabb_3d() {
+                expand_union(&mut union, bb);
             }
         }
         if union.is_none() {
@@ -2702,8 +3578,8 @@ impl AppState {
                 expand_union(&mut union, surf.active_tin().aabb);
             }
             for bnd in &self.boundaries {
-                for feat in &bnd.features {
-                    expand_union(&mut union, feat.aabb_3d(bnd.elevation_z));
+                if let Some(bb) = bnd.aabb_3d() {
+                    expand_union(&mut union, bb);
                 }
             }
         }
@@ -3657,6 +4533,20 @@ impl AppState {
         self.active_job = Some(status);
     }
 
+    /// Dispatch a CAD file import (DXF / CSV / `.dat`) into Group 1 (`CAD Layers`) onto the background worker.
+    pub fn dispatch_import_cad_file(&mut self, path: PathBuf) {
+        let label = format!(
+            "Import {}",
+            path.file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("CAD File")
+        );
+        let status = self
+            .worker
+            .submit(label, JobRequest::ImportCadFile { path });
+        self.active_job = Some(status);
+    }
+
     /// Dispatch a boundary file import onto the background worker.
     pub fn dispatch_import_boundary(&mut self, path: PathBuf) {
         let label = format!(
@@ -3704,6 +4594,62 @@ impl AppState {
         self.active_job = None;
         match outcome {
             JobOutcome::Completed { result, .. } => match *result {
+                JobResult::CadFileImported {
+                    file_name,
+                    source_path,
+                    source_sha256,
+                    layers,
+                    report,
+                    elapsed_ms,
+                } => {
+                    let now_unix = current_unix_timestamp();
+                    let mut first_id: Option<String> = None;
+                    let mut imported = 0usize;
+                    let mut total_polys = 0usize;
+                    let mut last_err: Option<String> = None;
+                    for CadLayerPayload {
+                        layer_name,
+                        raw_data,
+                        features,
+                    } in layers
+                    {
+                        total_polys += features.len();
+                        let recipe = Some(LayerAuditRecipe {
+                            source_path: Some(source_path.display().to_string()),
+                            source_sha256: source_sha256.clone(),
+                            imported_at_unix: Some(now_unix),
+                            ..LayerAuditRecipe::default()
+                        });
+                        match self.add_cad_layer(
+                            file_name.clone(),
+                            layer_name,
+                            raw_data,
+                            features,
+                            Some(source_path.clone()),
+                            recipe,
+                        ) {
+                            Ok(id) => {
+                                if first_id.is_none() {
+                                    first_id = Some(id);
+                                }
+                                imported += 1;
+                            }
+                            Err(err) => {
+                                last_err = Some(err.to_string());
+                            }
+                        }
+                    }
+                    if let Some(fid) = first_id {
+                        self.selected_tree_item = Some(SelectedTreeItem::CadLayer(fid));
+                    }
+                    self.last_import_report = Some(report);
+                    let _ = self.fit_camera_to_visible(viewport_aspect);
+                    self.status_message = format!(
+                        "Imported '{file_name}' in {elapsed_ms:.0} ms ({imported} CAD layer(s), {total_polys} polygon(s))."
+                    );
+                    self.last_error = last_err;
+                    return imported > 0;
+                }
                 JobResult::SurfaceImported {
                     name,
                     source_path,
@@ -4574,11 +5520,20 @@ impl AppState {
                             .as_ref()
                             .and_then(|r| r.source_path.as_ref())
                             .map(PathBuf::from);
+                        let file_group_name = source_path
+                            .as_ref()
+                            .and_then(|p| p.file_name())
+                            .and_then(|s| s.to_str())
+                            .map(ToOwned::to_owned);
                         self.boundaries.push(BoundaryLayerState {
                             id: meta.id.clone(),
                             name: meta.name.clone(),
                             source_path,
+                            file_group_name,
                             features: vec![feature],
+                            raw_data: None,
+                            bounds_aabb: Some(union_aabb),
+                            built_surface_id: None,
                             visible: meta.visible,
                             color,
                             elevation_z: elev_z,
@@ -5015,4 +5970,83 @@ fn current_unix_timestamp() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+/// Liang-Barsky 2D segment vs axis-aligned rectangle intersection test (`[min_x, max_x] x [min_y, max_y]`).
+#[allow(clippy::too_many_arguments)]
+fn segment_intersects_rect_2d(
+    ax: f64,
+    ay: f64,
+    bx: f64,
+    by: f64,
+    min_x: f64,
+    min_y: f64,
+    max_x: f64,
+    max_y: f64,
+) -> bool {
+    let dx = bx - ax;
+    let dy = by - ay;
+    let mut t0 = 0.0_f64;
+    let mut t1 = 1.0_f64;
+
+    let clip = |p: f64, q: f64, t0: &mut f64, t1: &mut f64| -> bool {
+        if p.abs() <= 1e-15 {
+            return q >= 0.0;
+        }
+        let r = q / p;
+        if p < 0.0 {
+            if r > *t1 {
+                return false;
+            }
+            if r > *t0 {
+                *t0 = r;
+            }
+        } else {
+            if r < *t0 {
+                return false;
+            }
+            if r < *t1 {
+                *t1 = r;
+            }
+        }
+        true
+    };
+
+    clip(-dx, ax - min_x, &mut t0, &mut t1)
+        && clip(dx, max_x - ax, &mut t0, &mut t1)
+        && clip(-dy, ay - min_y, &mut t0, &mut t1)
+        && clip(dy, max_y - ay, &mut t0, &mut t1)
+}
+
+/// Returns `true` if any vertex or boundary edge of a 2D screen-space polygon touches or
+/// intersects the axis-aligned rectangle `[min_x, max_x] x [min_y, max_y]`.
+///
+/// A rectangle lying strictly inside the polygon interior without touching any boundary edge
+/// returns `false`.
+fn polygon_crosses_rect_2d(
+    ring: &[(f64, f64)],
+    min_x: f64,
+    min_y: f64,
+    max_x: f64,
+    max_y: f64,
+) -> bool {
+    if ring.is_empty() {
+        return false;
+    }
+    // 1. Any vertex inside or on the rectangle.
+    for &(vx, vy) in ring {
+        if vx >= min_x && vx <= max_x && vy >= min_y && vy <= max_y {
+            return true;
+        }
+    }
+    // 2. Any polygon edge crosses or touches the rectangle.
+    let n = ring.len();
+    for i in 0..n {
+        let (ax, ay) = ring[i];
+        let (bx, by) = ring[(i + 1) % n];
+        if segment_intersects_rect_2d(ax, ay, bx, by, min_x, min_y, max_x, max_y) {
+            return true;
+        }
+    }
+    false
 }

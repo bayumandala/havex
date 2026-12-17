@@ -69,7 +69,10 @@ fn show_boundary_calc_section(ui: &mut egui::Ui, state: &mut AppState, tab: Volu
         state.interaction_mode,
         InteractionMode::PickVolumeBoundary { tab: active, .. } if active == tab
     );
-    let has_visible_boundaries = state.boundaries.iter().any(|b| b.visible);
+    let has_visible_boundaries = state
+        .boundaries
+        .iter()
+        .any(|b| b.visible && !b.features.is_empty());
     let multi_layer = state.boundaries.len() > 1;
     let layer_names: Vec<(String, String)> = state
         .boundaries
@@ -101,7 +104,9 @@ fn show_boundary_calc_section(ui: &mut egui::Ui, state: &mut AppState, tab: Volu
                     has_visible_boundaries,
                     egui::Button::new("Pick Polygons"),
                 )
-                .on_disabled_hover_text("Load and show at least one boundary layer first")
+                .on_disabled_hover_text(
+                    "Load and show at least one CAD layer with closed polygons first",
+                )
                 .clicked()
             {
                 start_pick = true;

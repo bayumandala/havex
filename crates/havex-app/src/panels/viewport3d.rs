@@ -1,4 +1,4 @@
-use crate::state::{AppState, InteractionMode};
+use crate::state::{AppState, InteractionMode, PickBoxDrag, PickBoxMode};
 use egui::{Color32, FontId, Pos2, Rect, Sense, Stroke, TextureId, Vec2 as EguiVec2};
 use havex_geom::Vec3;
 
@@ -40,11 +40,24 @@ pub fn show_viewport3d(
     }
 
     // 2. Camera64 orbit / pan / zoom controls (full f64).
-    //    - Primary (left) drag in Navigate mode: Pan
+    //    - Primary (left) drag: Pan in Navigate immediately, or after drag/long-press in click modes
+    //      (disabled in ZoomWindow where primary drag draws the zoom box)
     //    - Middle drag: Orbit (3D rotate around pivot)
     //    - Secondary (right) drag: Disabled (reserved for future context menu)
     let delta = response.drag_delta();
     let is_navigate = state.interaction_mode == InteractionMode::Navigate;
+    let is_pick_mode = matches!(
+        state.interaction_mode,
+        InteractionMode::PickBoundary { .. } | InteractionMode::PickVolumeBoundary { .. }
+    );
+    let (mod_shift, mod_ctrl) =
+        ui.input(|i| (i.modifiers.shift, i.modifiers.ctrl || i.modifiers.command));
+    let is_pick_box_gesture =
+        is_pick_mode && (mod_shift || mod_ctrl || state.pick_box_drag.is_some());
+    let can_primary_pan = is_navigate
+        || (state.interaction_mode != InteractionMode::ZoomWindow
+            && !is_pick_box_gesture
+            && !ui.input(|i| i.pointer.could_any_button_be_click()));
 
     if response.dragged_by(egui::PointerButton::Middle) {
         const ORBIT_SENSITIVITY: f64 = 0.006;
@@ -55,7 +68,7 @@ pub fn show_viewport3d(
         );
     } else {
         state.is_orbiting = false;
-        if response.dragged_by(egui::PointerButton::Primary) && is_navigate {
+        if response.dragged_by(egui::PointerButton::Primary) && can_primary_pan {
             state.camera.pan_screen(
                 f64::from(delta.x),
                 f64::from(delta.y),
@@ -153,6 +166,47 @@ pub fn show_viewport3d(
         }
     } else {
         state.zoom_window_start = None;
+    }
+
+    // 2d. Shift+Drag (box select / add) and Ctrl+Drag (box deselect / remove) during polygon picking.
+    if is_pick_mode {
+        if response.drag_started_by(egui::PointerButton::Primary) && (mod_shift || mod_ctrl) {
+            if let Some(pos) = response.interact_pointer_pos() {
+                let mode = if mod_ctrl {
+                    PickBoxMode::Remove
+                } else {
+                    PickBoxMode::Add
+                };
+                state.pick_box_drag = Some(PickBoxDrag {
+                    start: [
+                        (pos.x - rect.min.x).clamp(0.0, rect.width()),
+                        (pos.y - rect.min.y).clamp(0.0, rect.height()),
+                    ],
+                    mode,
+                });
+            }
+        }
+        if response.drag_stopped_by(egui::PointerButton::Primary) {
+            if let Some(drag) = state.pick_box_drag.take() {
+                if let Some(end_pos) = response.interact_pointer_pos() {
+                    let x1 = (end_pos.x - rect.min.x).clamp(0.0, rect.width());
+                    let y1 = (end_pos.y - rect.min.y).clamp(0.0, rect.height());
+                    if let Err(err) = state.apply_pick_box_screen_f64(
+                        f64::from(drag.start[0]),
+                        f64::from(drag.start[1]),
+                        f64::from(x1),
+                        f64::from(y1),
+                        f64::from(rect.width()),
+                        f64::from(rect.height()),
+                        drag.mode,
+                    ) {
+                        state.last_error = Some(err.to_string());
+                    }
+                }
+            }
+        }
+    } else {
+        state.pick_box_drag = None;
     }
 
     // 3. Exact f64 CPU raycast picking on hover & click (never reads f32 GPU depth buffer).
@@ -260,6 +314,7 @@ pub fn show_viewport3d(
     draw_measure_overlay(ui, state, rect);
     draw_section_overlay(ui, state, rect);
     draw_zoom_window_overlay(ui, state, rect, response.interact_pointer_pos());
+    draw_pick_box_overlay(ui, state, rect, response.interact_pointer_pos());
 
     // 5. Draw compact top-left performance & telemetry HUD.
     draw_stats_hud(ui, state, rect);
@@ -288,14 +343,14 @@ fn draw_boundary_pick_overlay(ui: &egui::Ui, state: &AppState, rect: Rect) {
                 })
                 .unwrap_or_default();
             let banner = format!(
-                "PICK POLYGONS: {} selected  |  Click: toggle  |  Enter: apply crop  |  Esc: cancel",
+                "PICK POLYGONS: {} selected  |  Click: toggle  |  Shift+Drag: box select  |  Ctrl+Drag: deselect  |  Enter: apply crop  |  Esc: cancel",
                 selected_feature_ids.len()
             );
             (pairs, banner)
         }
         InteractionMode::PickVolumeBoundary { selected, .. } => {
             let banner = format!(
-                "PICK VOLUME BOUNDARIES: {} selected  |  Click: toggle  |  Enter: confirm  |  Esc: cancel",
+                "PICK VOLUME BOUNDARIES: {} selected  |  Click: toggle  |  Shift+Drag: box select  |  Ctrl+Drag: deselect  |  Enter: confirm  |  Esc: cancel",
                 selected.len()
             );
             (selected.clone(), banner)
@@ -308,7 +363,7 @@ fn draw_boundary_pick_overlay(ui: &egui::Ui, state: &AppState, rect: Rect) {
     let vh = f64::from(rect.height());
     let highlight = Color32::from_rgb(0, 255, 224);
 
-    for (bid, fid) in &selected_pairs {
+    for (order_idx, (bid, fid)) in selected_pairs.iter().enumerate() {
         let Some(bnd) = state.boundaries.iter().find(|b| b.id == *bid) else {
             continue;
         };
@@ -320,20 +375,44 @@ fn draw_boundary_pick_overlay(ui: &egui::Ui, state: &AppState, rect: Rect) {
             continue;
         }
         let mut pts: Vec<Pos2> = Vec::with_capacity(ring.len() + 1);
+        let mut sum_x = 0.0_f32;
+        let mut sum_y = 0.0_f32;
         for (i, &p) in ring.iter().enumerate() {
             let z = feat.exterior_vertex_z(i, bnd.elevation_z);
             let world = havex_geom::Vec3::new(p.x, p.y, z);
             if let Some((sx, sy)) = state.project_world_to_screen(world, vw, vh) {
-                pts.push(Pos2::new(rect.min.x + sx, rect.min.y + sy));
+                let pt = Pos2::new(rect.min.x + sx, rect.min.y + sy);
+                sum_x += pt.x;
+                sum_y += pt.y;
+                pts.push(pt);
             }
         }
-        if pts.len() >= 2 {
+        let orig_len = pts.len();
+        if orig_len >= 2 {
+            let center = Pos2::new(sum_x / orig_len as f32, sum_y / orig_len as f32);
             if pts.first() != pts.last() {
                 if let Some(&first) = pts.first() {
                     pts.push(first);
                 }
             }
             painter.add(egui::Shape::line(pts, Stroke::new(3.0, highlight)));
+            // Draw 1-based selection order badge at polygon centroid.
+            let num_text = format!("{}", order_idx + 1);
+            let galley = painter.layout_no_wrap(
+                num_text,
+                FontId::monospace(11.0),
+                Color32::from_rgb(10, 16, 22),
+            );
+            let pill = Rect::from_center_size(center, galley.size() + egui::vec2(8.0, 4.0));
+            painter.rect_filled(pill, 3.0, highlight);
+            painter.galley(
+                Pos2::new(
+                    center.x - galley.size().x * 0.5,
+                    center.y - galley.size().y * 0.5,
+                ),
+                galley,
+                Color32::from_rgb(10, 16, 22),
+            );
         }
     }
 
@@ -684,4 +763,211 @@ fn draw_zoom_window_overlay(
         Stroke::new(1.6, Color32::from_rgb(96, 224, 255)),
         egui::StrokeKind::Middle,
     );
+}
+
+fn draw_pick_box_overlay(ui: &egui::Ui, state: &AppState, rect: Rect, pointer_pos: Option<Pos2>) {
+    let Some(drag) = state.pick_box_drag else {
+        return;
+    };
+    let Some(cur) = pointer_pos else {
+        return;
+    };
+    let p0 = Pos2::new(rect.min.x + drag.start[0], rect.min.y + drag.start[1]);
+    let p1 = Pos2::new(
+        cur.x.clamp(rect.min.x, rect.max.x),
+        cur.y.clamp(rect.min.y, rect.max.y),
+    );
+    let box_rect = Rect::from_two_pos(p0, p1);
+    let (fill, stroke, label) = match drag.mode {
+        PickBoxMode::Add => (
+            Color32::from_rgba_unmultiplied(0, 235, 210, 38),
+            Color32::from_rgb(0, 255, 224),
+            "+ Select (Shift)",
+        ),
+        PickBoxMode::Remove => (
+            Color32::from_rgba_unmultiplied(255, 85, 85, 42),
+            Color32::from_rgb(255, 110, 110),
+            "- Deselect (Ctrl)",
+        ),
+    };
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(box_rect, 0.0, fill);
+    painter.rect_stroke(
+        box_rect,
+        0.0,
+        Stroke::new(1.6, stroke),
+        egui::StrokeKind::Middle,
+    );
+    painter.text(
+        Pos2::new(
+            box_rect.min.x + 4.0,
+            (box_rect.min.y - 4.0).max(rect.min.y + 12.0),
+        ),
+        egui::Align2::LEFT_BOTTOM,
+        label,
+        FontId::proportional(11.0),
+        stroke,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn step_viewport(
+        ctx: &egui::Context,
+        state: &mut AppState,
+        time: f64,
+        events: Vec<egui::Event>,
+    ) {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, EguiVec2::new(800.0, 600.0))),
+            time: Some(time),
+            events,
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let _ = show_viewport3d(ui, state, None);
+            });
+        });
+        out.textures_delta.clear();
+    }
+
+    fn pick_boundary_mode() -> InteractionMode {
+        InteractionMode::PickBoundary {
+            target_surface_id: "surf_1".to_string(),
+            boundary_layer_id: None,
+            selected_feature_ids: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn primary_drag_pans_in_pick_boundary_mode() {
+        let ctx = egui::Context::default();
+        let mut state = AppState::new();
+        state.interaction_mode = pick_boundary_mode();
+        let initial_target = state.camera.target_world();
+
+        // Warm-up frame so viewport widget exists.
+        step_viewport(&ctx, &mut state, 0.0, vec![]);
+        // Press primary at (200, 200), then drag beyond click threshold.
+        step_viewport(
+            &ctx,
+            &mut state,
+            0.05,
+            vec![
+                egui::Event::PointerMoved(Pos2::new(200.0, 200.0)),
+                egui::Event::PointerButton {
+                    pos: Pos2::new(200.0, 200.0),
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        step_viewport(
+            &ctx,
+            &mut state,
+            0.10,
+            vec![egui::Event::PointerMoved(Pos2::new(260.0, 240.0))],
+        );
+        step_viewport(
+            &ctx,
+            &mut state,
+            0.15,
+            vec![egui::Event::PointerButton {
+                pos: Pos2::new(260.0, 240.0),
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+
+        let moved = state.camera.target_world().distance_3d(initial_target);
+        assert!(
+            moved > 1e-3,
+            "expected camera target to pan during primary drag in PickBoundary mode, moved={moved}"
+        );
+    }
+
+    #[test]
+    fn quick_click_with_tiny_jitter_does_not_pan_in_pick_boundary_mode() {
+        let ctx = egui::Context::default();
+        let mut state = AppState::new();
+        state.interaction_mode = pick_boundary_mode();
+        let initial_target = state.camera.target_world();
+
+        step_viewport(&ctx, &mut state, 0.0, vec![]);
+        step_viewport(
+            &ctx,
+            &mut state,
+            0.05,
+            vec![
+                egui::Event::PointerMoved(Pos2::new(200.0, 200.0)),
+                egui::Event::PointerButton {
+                    pos: Pos2::new(200.0, 200.0),
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        step_viewport(
+            &ctx,
+            &mut state,
+            0.08,
+            vec![
+                egui::Event::PointerMoved(Pos2::new(201.0, 201.0)),
+                egui::Event::PointerButton {
+                    pos: Pos2::new(201.0, 201.0),
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+
+        let moved = state.camera.target_world().distance_3d(initial_target);
+        assert!(
+            moved < 1e-9,
+            "expected no pan on quick click in PickBoundary mode, moved={moved}"
+        );
+    }
+
+    #[test]
+    fn primary_drag_does_not_pan_in_zoom_window_mode() {
+        let ctx = egui::Context::default();
+        let mut state = AppState::new();
+        state.interaction_mode = InteractionMode::ZoomWindow;
+        let initial_target = state.camera.target_world();
+
+        step_viewport(&ctx, &mut state, 0.0, vec![]);
+        step_viewport(
+            &ctx,
+            &mut state,
+            0.05,
+            vec![
+                egui::Event::PointerMoved(Pos2::new(200.0, 200.0)),
+                egui::Event::PointerButton {
+                    pos: Pos2::new(200.0, 200.0),
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        step_viewport(
+            &ctx,
+            &mut state,
+            0.10,
+            vec![egui::Event::PointerMoved(Pos2::new(300.0, 280.0))],
+        );
+
+        let moved = state.camera.target_world().distance_3d(initial_target);
+        assert!(
+            moved < 1e-9,
+            "expected no pan during ZoomWindow drag, moved={moved}"
+        );
+    }
 }

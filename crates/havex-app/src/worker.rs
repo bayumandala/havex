@@ -339,8 +339,102 @@ pub enum ExportJobKind {
     },
 }
 
+/// Per-CAD-layer payload produced when importing a DXF/CSV/`.dat` file into `CAD Layers`.
+#[derive(Debug, Clone)]
+pub struct CadLayerPayload {
+    pub layer_name: String,
+    pub raw_data: RawImportData,
+    pub features: Vec<BoundaryFeature>,
+}
+
+/// Split a parsed [`RawImportData`] deterministically by CAD layer name.
+pub fn split_raw_data_by_layer(
+    raw: RawImportData,
+    fallback_name: &str,
+) -> Vec<(String, RawImportData)> {
+    use std::collections::{BTreeMap, HashMap};
+
+    let norm = |name: &str| -> String {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            fallback_name.to_string()
+        } else {
+            trimmed.to_string()
+        }
+    };
+
+    let mut by_layer: BTreeMap<String, RawImportData> = BTreeMap::new();
+
+    for (idx, pt) in raw.points.points.into_iter().enumerate() {
+        let lname = raw
+            .points
+            .layers
+            .get(idx)
+            .map(|s| norm(s))
+            .unwrap_or_else(|| fallback_name.to_string());
+        by_layer
+            .entry(lname.clone())
+            .or_default()
+            .points
+            .push(pt, lname);
+    }
+
+    for poly in raw.strings.polylines {
+        let lname = norm(&poly.layer);
+        by_layer
+            .entry(lname)
+            .or_default()
+            .strings
+            .polylines
+            .push(poly);
+    }
+
+    if !raw.mesh.triangles.is_empty() {
+        let mut layer_vtx_maps: HashMap<String, HashMap<u32, u32>> = HashMap::new();
+        for (tri_idx, tri) in raw.mesh.triangles.into_iter().enumerate() {
+            let lname = raw
+                .mesh
+                .layers
+                .get(tri_idx)
+                .map(|s| norm(s))
+                .unwrap_or_else(|| fallback_name.to_string());
+            let entry = by_layer.entry(lname.clone()).or_default();
+            let vmap = layer_vtx_maps.entry(lname.clone()).or_default();
+            let mut mapped = [0u32; 3];
+            let mut valid = true;
+            for (slot, &old_v) in tri.iter().enumerate() {
+                if let Some(&new_v) = vmap.get(&old_v) {
+                    mapped[slot] = new_v;
+                } else if let Some(&pt) = raw.mesh.vertices.get(old_v as usize) {
+                    let new_v = entry.mesh.vertices.len() as u32;
+                    entry.mesh.vertices.push(pt);
+                    vmap.insert(old_v, new_v);
+                    mapped[slot] = new_v;
+                } else {
+                    valid = false;
+                    break;
+                }
+            }
+            if valid {
+                entry.mesh.triangles.push(mapped);
+                entry.mesh.layers.push(lname);
+            }
+        }
+    }
+
+    for txt in raw.texts {
+        let lname = norm(&txt.layer);
+        by_layer.entry(lname).or_default().texts.push(txt);
+    }
+
+    by_layer.into_iter().collect()
+}
+
 /// Request payload dispatched to [`WorkerManager`].
 pub enum JobRequest {
+    ImportCadFile {
+        path: PathBuf,
+    },
     ImportSurface {
         path: PathBuf,
     },
@@ -401,6 +495,14 @@ pub enum JobRequest {
 
 /// Successful payload returned by a background job.
 pub enum JobResult {
+    CadFileImported {
+        file_name: String,
+        source_path: PathBuf,
+        source_sha256: Option<String>,
+        layers: Vec<CadLayerPayload>,
+        report: DiagnosticReport,
+        elapsed_ms: f64,
+    },
     SurfaceImported {
         name: String,
         source_path: PathBuf,
@@ -676,6 +778,94 @@ fn execute_job(
 ) -> JobOutcome {
     let start = Instant::now();
     match request {
+        JobRequest::ImportCadFile { path } => {
+            if is_cancelled(cancel) {
+                return JobOutcome::Cancelled {
+                    job_id,
+                    stage: "Read file".to_string(),
+                };
+            }
+            send_progress(
+                progress_tx,
+                job_id,
+                0.20,
+                "Reading CAD file",
+                format!("Parsing {}...", path.display()),
+            );
+            let (raw, report) = match load_raw_file(&path) {
+                Ok(v) => v,
+                Err(e) => {
+                    return JobOutcome::Failed {
+                        job_id,
+                        error: e.to_string(),
+                    };
+                }
+            };
+            if is_cancelled(cancel) {
+                return JobOutcome::Cancelled {
+                    job_id,
+                    stage: "Split layers".to_string(),
+                };
+            }
+            send_progress(
+                progress_tx,
+                job_id,
+                0.60,
+                "Extracting CAD layers & polygons",
+                "Grouping entities by layer...",
+            );
+            let file_name = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("CAD File")
+                .to_string();
+            let fallback_name = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("Layer")
+                .to_string();
+            let split = split_raw_data_by_layer(raw, &fallback_name);
+            let mut layers = Vec::with_capacity(split.len());
+            for (layer_name, layer_raw) in split {
+                if is_cancelled(cancel) {
+                    return JobOutcome::Cancelled {
+                        job_id,
+                        stage: "Extract polygons".to_string(),
+                    };
+                }
+                let features = extract_boundary_features_with_mode(
+                    &layer_raw,
+                    None,
+                    0.001,
+                    BoundaryHoleMode::Independent,
+                )
+                .unwrap_or_default();
+                layers.push(CadLayerPayload {
+                    layer_name,
+                    raw_data: layer_raw,
+                    features,
+                });
+            }
+            if layers.is_empty() {
+                return JobOutcome::Failed {
+                    job_id,
+                    error: format!("no geometry found in '{}'", path.display()),
+                };
+            }
+            let source_sha256 = compute_file_sha256(&path).ok();
+            send_progress(progress_tx, job_id, 1.0, "Completed", "CAD file imported.");
+            JobOutcome::Completed {
+                job_id,
+                result: Box::new(JobResult::CadFileImported {
+                    file_name,
+                    source_path: path,
+                    source_sha256,
+                    layers,
+                    report,
+                    elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+                }),
+            }
+        }
         JobRequest::ImportSurface { path } => {
             if is_cancelled(cancel) {
                 return JobOutcome::Cancelled {

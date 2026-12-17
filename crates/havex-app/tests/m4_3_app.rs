@@ -719,3 +719,90 @@ fn non_destructive_edge_trim_updates_active_tin_area_and_restores_on_disable() {
     assert_eq!(state.surfaces[0].active_tin().triangle_count(), base_tris);
     assert!((state.surfaces[0].active_area_2d_m2 - 8_200.0).abs() < 1e-6);
 }
+
+#[test]
+fn centre_pivot_c_key_without_surface_auto_snaps_nearest_cad_point_line_or_polygon() {
+    let mut state = AppState::new();
+    let vw = 1280.0;
+    let vh = 720.0;
+
+    // 1. CAD layer with an isolated 3D point + an open 3D string (no surface loaded).
+    let isolated_pt = Vec3::new(UTM_E + 10.0, UTM_N + 10.0, 125.5);
+    let line_a = Vec3::new(UTM_E + 100.0, UTM_N + 0.0, 110.0);
+    let line_b = Vec3::new(UTM_E + 100.0, UTM_N + 200.0, 130.0);
+    let mut raw = havex_io::RawImportData::default();
+    raw.points.push(isolated_pt, "PT");
+    raw.strings.polylines.push(havex_geom::Polyline3D {
+        string_id: Some("S1".to_string()),
+        layer: "STR".to_string(),
+        vertices: vec![line_a, line_b],
+        closed: false,
+    });
+    let _cad_id = state
+        .add_cad_layer("CadFile", "CadStrings", raw, Vec::new(), None, None)
+        .unwrap();
+
+    // 2. Boundary polygon at a separate region.
+    let poly_corner = Vec2::new(UTM_E + 250.0, UTM_N + 50.0);
+    let poly = BoundaryPolygon {
+        exterior: vec![
+            poly_corner,
+            Vec2::new(UTM_E + 310.0, UTM_N + 50.0),
+            Vec2::new(UTM_E + 310.0, UTM_N + 130.0),
+            Vec2::new(UTM_E + 250.0, UTM_N + 130.0),
+        ],
+        holes: Vec::new(),
+    };
+    let feat = BoundaryFeature {
+        id: 1,
+        label: "P1".to_string(),
+        source_layer: "POLY".to_string(),
+        aabb: poly.aabb().unwrap(),
+        area_2d: poly.area_2d(),
+        polygon: poly,
+        exterior_z: vec![140.0; 4],
+        holes_z: Vec::new(),
+    };
+    let _bnd_id = state
+        .add_boundary_features("PitPoly", vec![feat], None)
+        .unwrap();
+
+    assert!(state.surfaces.is_empty());
+    state.set_top_view_north_up();
+    state.fit_camera_to_visible(vw / vh).unwrap();
+
+    // Cursor 50 px away from the isolated 3D point (outside 16 px radius) -> auto-snaps to exact point.
+    let (px, py) = state.project_world_to_screen(isolated_pt, vw, vh).unwrap();
+    let snapped_pt = state
+        .set_pivot_from_screen_f64(f64::from(px) - 50.0, f64::from(py) + 30.0, vw, vh)
+        .unwrap();
+    assert!(
+        snapped_pt.distance_3d(isolated_pt) < 1e-9,
+        "expected auto-snap to nearest CAD point, got {snapped_pt:?} vs {isolated_pt:?}"
+    );
+
+    // Cursor 45 px horizontally off the midpoint of the open 3D line -> auto-snaps onto segment midpoint with interpolated Z=120.
+    let line_mid = Vec3::new(UTM_E + 100.0, UTM_N + 100.0, 120.0);
+    let (mx, my) = state.project_world_to_screen(line_mid, vw, vh).unwrap();
+    let snapped_seg = state
+        .set_pivot_from_screen_f64(f64::from(mx) + 45.0, f64::from(my), vw, vh)
+        .unwrap();
+    let expected_z = 110.0 + 0.1 * (snapped_seg.y - UTM_N);
+    assert!(
+        (snapped_seg.x - (UTM_E + 100.0)).abs() < 1e-9
+            && (snapped_seg.y - (UTM_N + 100.0)).abs() < 5.0
+            && (snapped_seg.z - expected_z).abs() < 1e-9,
+        "expected auto-snap onto 3D string segment, got {snapped_seg:?}"
+    );
+
+    // Cursor 40 px away from polygon corner -> auto-snaps to exact polygon corner vertex at Z=140.
+    let corner_world = Vec3::new(poly_corner.x, poly_corner.y, 140.0);
+    let (cx, cy) = state.project_world_to_screen(corner_world, vw, vh).unwrap();
+    let snapped_poly = state
+        .set_pivot_from_screen_f64(f64::from(cx) - 25.0, f64::from(cy) + 25.0, vw, vh)
+        .unwrap();
+    assert!(
+        snapped_poly.distance_3d(corner_world) < 1e-9,
+        "expected auto-snap to nearest polygon vertex, got {snapped_poly:?} vs {corner_world:?}"
+    );
+}

@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used)]
 
-use havex_app::state::{AppState, InteractionMode};
+use havex_app::state::{AppState, InteractionMode, PickBoxMode, SelectedTreeItem, VolumeCalcTab};
 use havex_domain::BoundarySelection;
 use havex_geom::Vec2;
 use std::fs;
@@ -147,6 +147,206 @@ fn own_polygon_crop_on_demand_and_multi_pick_enter() {
         (area_both - 9600.0).abs() < 1e-3,
         "expected 2-polygon cropped area 9600 m^2, got {area_both}"
     );
+
+    let _ = fs::remove_file(&path);
+}
+
+#[test]
+fn box_pick_shift_add_preserves_drag_order_and_ctrl_removes_crossing_polygons() {
+    let e0 = 500_000.0;
+    let n0 = 9_800_000.0;
+    let path = temp_test_path("box_pick_crossing_order.dxf");
+    write_surface_with_embedded_polygons_dxf(&path, e0, n0);
+
+    let mut state = AppState::new();
+    state.import_cad_file(&path).unwrap();
+    // Top-down view so East maps left-to-right on screen cleanly.
+    state.set_top_view_north_up();
+    state.fit_camera_to_visible(16.0 / 9.0).unwrap();
+
+    let vw = 1000.0;
+    let vh = 600.0;
+    // Project corners of BLK_1 (left: E in [10, 70]) and BLK_2 (right: E in [130, 190]).
+    let (blk1_right_x, blk1_mid_y) = state
+        .project_world_to_screen(havex_geom::Vec3::new(e0 + 70.0, n0 + 50.0, 50.0), vw, vh)
+        .unwrap();
+    let (blk2_left_x, blk2_mid_y) = state
+        .project_world_to_screen(havex_geom::Vec3::new(e0 + 130.0, n0 + 50.0, 50.0), vw, vh)
+        .unwrap();
+    assert!(
+        blk1_right_x < blk2_left_x,
+        "expected BLK_1 left of BLK_2 in top-down North-up view"
+    );
+
+    // Enter Volume Boundary pick mode.
+    state
+        .begin_pick_volume_boundary(VolumeCalcTab::CutFill)
+        .unwrap();
+
+    // 0. Box strictly inside BLK_1 interior (not touching any edge) must NOT select BLK_1.
+    let (blk1_center_x, blk1_center_y) = state
+        .project_world_to_screen(havex_geom::Vec3::new(e0 + 40.0, n0 + 50.0, 50.0), vw, vh)
+        .unwrap();
+    let added_interior = state
+        .apply_pick_box_screen_f64(
+            f64::from(blk1_center_x) - 3.0,
+            f64::from(blk1_center_y) - 3.0,
+            f64::from(blk1_center_x) + 3.0,
+            f64::from(blk1_center_y) + 3.0,
+            vw,
+            vh,
+            PickBoxMode::Add,
+        )
+        .unwrap();
+    assert_eq!(
+        added_interior, 0,
+        "box strictly inside polygon interior without touching edges must not select it"
+    );
+
+    // 1. Shift+Drag right-to-left crossing just the inner edges of BLK_2 then BLK_1 (partial touch!).
+    let added = state
+        .apply_pick_box_screen_f64(
+            f64::from(blk2_left_x) + 4.0,
+            f64::from(blk2_mid_y) - 5.0,
+            f64::from(blk1_right_x) - 4.0,
+            f64::from(blk1_mid_y) + 5.0,
+            vw,
+            vh,
+            PickBoxMode::Add,
+        )
+        .unwrap();
+    assert_eq!(added, 2);
+
+    // Commit and verify Volume entries match the right-to-left sweep order: BLK_2 first, then BLK_1!
+    assert!(state.commit_pick_volume_boundary().unwrap());
+    let first_names: Vec<String> = state
+        .volume
+        .cut_fill_boundaries
+        .entries
+        .iter()
+        .map(|e| {
+            state
+                .boundaries
+                .iter()
+                .find(|b| b.id == e.boundary_layer_id)
+                .unwrap()
+                .name
+                .clone()
+        })
+        .collect();
+    assert_eq!(first_names, vec!["BLK_2".to_string(), "BLK_1".to_string()]);
+
+    // 2. Re-enter pick mode (pre-populated with [BLK_2, BLK_1]):
+    //    (a) Ctrl+Drag strictly inside BLK_2 interior without touching edges must NOT deselect it.
+    state
+        .begin_pick_volume_boundary(VolumeCalcTab::CutFill)
+        .unwrap();
+    let (blk2_center_x, blk2_center_y) = state
+        .project_world_to_screen(havex_geom::Vec3::new(e0 + 160.0, n0 + 50.0, 50.0), vw, vh)
+        .unwrap();
+    let removed_interior = state
+        .apply_pick_box_screen_f64(
+            f64::from(blk2_center_x) - 3.0,
+            f64::from(blk2_center_y) - 3.0,
+            f64::from(blk2_center_x) + 3.0,
+            f64::from(blk2_center_y) + 3.0,
+            vw,
+            vh,
+            PickBoxMode::Remove,
+        )
+        .unwrap();
+    assert_eq!(
+        removed_interior, 0,
+        "box strictly inside polygon interior without touching edges must not deselect it"
+    );
+
+    //    (b) Ctrl+Drag touching only BLK_2 edge deselects BLK_2.
+    let removed = state
+        .apply_pick_box_screen_f64(
+            f64::from(blk2_left_x) - 2.0,
+            f64::from(blk2_mid_y) - 5.0,
+            f64::from(blk2_left_x) + 4.0,
+            f64::from(blk2_mid_y) + 5.0,
+            vw,
+            vh,
+            PickBoxMode::Remove,
+        )
+        .unwrap();
+    assert_eq!(removed, 1);
+    assert!(state.commit_pick_volume_boundary().unwrap());
+    let remaining_names: Vec<String> = state
+        .volume
+        .cut_fill_boundaries
+        .entries
+        .iter()
+        .map(|e| {
+            state
+                .boundaries
+                .iter()
+                .find(|b| b.id == e.boundary_layer_id)
+                .unwrap()
+                .name
+                .clone()
+        })
+        .collect();
+    assert_eq!(remaining_names, vec!["BLK_1".to_string()]);
+
+    let _ = fs::remove_file(&path);
+}
+
+#[test]
+fn cad_layers_import_splits_by_layer_and_builds_surface_on_demand() {
+    let e0 = 500_000.0;
+    let n0 = 9_800_000.0;
+    let path = temp_test_path("cad_layers_split_and_build.dxf");
+    write_surface_with_embedded_polygons_dxf(&path, e0, n0);
+
+    let mut state = AppState::new();
+    let cad_ids = state.import_cad_file(&path).unwrap();
+    // DXF has 3 distinct CAD layers: "BLK_1" (1 poly), "BLK_2" (1 poly), and "TOPO" (2 3DFACEs).
+    assert_eq!(cad_ids.len(), 3);
+    assert_eq!(state.boundaries.len(), 3);
+    assert!(state.surfaces.is_empty());
+
+    let blk1_cad = state.boundaries.iter().find(|b| b.name == "BLK_1").unwrap();
+    assert_eq!(blk1_cad.features.len(), 1);
+    assert_eq!(
+        blk1_cad.resolved_file_group(),
+        "cad_layers_split_and_build.dxf"
+    );
+    let blk1_id = blk1_cad.id.clone();
+
+    let topo_cad = state.boundaries.iter().find(|b| b.name == "TOPO").unwrap();
+    assert!(topo_cad.can_build_surface());
+    let topo_id = topo_cad.id.clone();
+
+    // Build 1-to-1 Surface (Group 2) from the TOPO CAD layer.
+    let sid = state.build_surface_from_cad_layer(&topo_id).unwrap();
+    assert_eq!(state.surfaces.len(), 1);
+    assert_eq!(
+        state.selected_tree_item,
+        Some(SelectedTreeItem::Surface(sid.clone()))
+    );
+
+    // Crop the built surface using the polygon from the BLK_1 CAD layer.
+    state
+        .apply_surface_crop(
+            &sid,
+            true,
+            Some(blk1_id),
+            BoundarySelection::SelectedFeatures {
+                layer_id: String::new(),
+                feature_ids: vec![1],
+            },
+        )
+        .unwrap();
+    let surf = state.surfaces.iter().find(|s| s.id == sid).unwrap();
+    assert!((surf.active_tin().area_2d() - 4800.0).abs() < 1e-3);
+
+    // Unload the entire CAD file group cleanly.
+    let removed = state.unload_cad_file_group("cad_layers_split_and_build.dxf");
+    assert_eq!(removed, 3);
+    assert!(state.boundaries.is_empty());
 
     let _ = fs::remove_file(&path);
 }

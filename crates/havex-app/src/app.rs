@@ -181,10 +181,10 @@ impl HavexApp {
         }
     }
 
-    fn trigger_import_surface(&mut self) {
+    fn trigger_import_file(&mut self) {
         if let Some(path) = rfd::FileDialog::new()
-            .set_title("Import Surface (DXF / DGN / CSV / .dat)")
-            .add_filter("Spatial Survey", &["dxf", "dgn", "csv", "dat", "txt"])
+            .set_title("Import Spatial Data (DXF / DGN / CSV / .dat)")
+            .add_filter("Spatial Survey & CAD", &["dxf", "dgn", "csv", "dat", "txt"])
             .pick_file()
         {
             if is_dgn_path(&path) {
@@ -192,23 +192,7 @@ impl HavexApp {
                     self.state.last_error = Some(err.to_string());
                 }
             } else {
-                self.state.dispatch_import_surface(path);
-            }
-        }
-    }
-
-    fn trigger_import_boundary(&mut self) {
-        if let Some(path) = rfd::FileDialog::new()
-            .set_title("Import Boundary Polygon (DXF / DGN / CSV / .dat)")
-            .add_filter("Boundary Files", &["dxf", "dgn", "csv", "dat", "txt"])
-            .pick_file()
-        {
-            if is_dgn_path(&path) {
-                if let Err(err) = self.state.open_dgn_import_dialog(path, true) {
-                    self.state.last_error = Some(err.to_string());
-                }
-            } else {
-                self.state.dispatch_import_boundary(path);
+                self.state.dispatch_import_cad_file(path);
             }
         }
     }
@@ -529,22 +513,16 @@ impl HavexApp {
     }
 
     fn handle_layer_action(&mut self, action: LayerTreeAction) {
-        if action.import_surface {
-            self.trigger_import_surface();
+        if action.evict_hidden {
+            self.state.evict_hidden_vram();
         }
-        if action.import_boundary {
-            self.trigger_import_boundary();
-        }
-        if action.fit_bounds {
-            if let Err(err) = self
-                .state
-                .fit_camera_to_visible(self.viewport_output.aspect)
+        if let Some((cad_id, feat_id)) = action.zoom_to_polygon {
+            if let Err(err) =
+                self.state
+                    .zoom_to_boundary_feature(&cad_id, feat_id, self.viewport_output.aspect)
             {
                 self.state.last_error = Some(err.to_string());
             }
-        }
-        if action.evict_hidden {
-            self.state.evict_hidden_vram();
         }
     }
 }
@@ -661,16 +639,11 @@ impl eframe::App for HavexApp {
                 ui.separator();
 
                 if ui
-                    .add_enabled(!busy, egui::Button::new("Import Surface..."))
+                    .add_enabled(!busy, egui::Button::new("Import..."))
+                    .on_hover_text("Import DXF, DGN, CSV, or .dat into CAD Layers")
                     .clicked()
                 {
-                    self.trigger_import_surface();
-                }
-                if ui
-                    .add_enabled(!busy, egui::Button::new("Import Boundary..."))
-                    .clicked()
-                {
-                    self.trigger_import_boundary();
+                    self.trigger_import_file();
                 }
                 if ui
                     .button("Fit (F)")
@@ -855,7 +828,7 @@ fn is_dgn_path(path: &std::path::Path) -> bool {
 
 impl HavexApp {
     fn show_dgn_import_modal(&mut self, ctx: &egui::Context) {
-        let mut do_import: Option<(std::path::PathBuf, Vec<String>, bool)> = None;
+        let mut do_import: Option<(std::path::PathBuf, Vec<String>)> = None;
         let mut close_modal = false;
 
         if let Some(modal) = self.state.dgn_import_modal.as_mut() {
@@ -877,15 +850,7 @@ impl HavexApp {
                     ui.small(format!(
                         "Design Origin (UTM): E={ox:.3} m, N={oy:.3} m, Z={oz:.3} m"
                     ));
-                    ui.horizontal(|ui| {
-                        ui.label("Import as:");
-                        ui.selectable_value(&mut modal.import_as_boundary, false, "Surface (TIN)");
-                        ui.selectable_value(
-                            &mut modal.import_as_boundary,
-                            true,
-                            "Boundary Polygons",
-                        );
-                    });
+                    ui.small("Selected layers will be imported into CAD Layers.");
                     ui.horizontal(|ui| {
                         if ui.small_button("Select All").clicked() {
                             modal.selected.fill(true);
@@ -941,11 +906,7 @@ impl HavexApp {
                             )
                             .clicked()
                         {
-                            do_import = Some((
-                                modal.path.clone(),
-                                selected_names,
-                                modal.import_as_boundary,
-                            ));
+                            do_import = Some((modal.path.clone(), selected_names));
                             close_modal = true;
                         }
                         if ui.button("Cancel").clicked() {
@@ -962,8 +923,8 @@ impl HavexApp {
         if close_modal {
             self.state.dgn_import_modal = None;
         }
-        if let Some((path, layers, as_boundary)) = do_import {
-            if let Err(err) = self.state.import_dgn_layers(&path, &layers, as_boundary) {
+        if let Some((path, layers)) = do_import {
+            if let Err(err) = self.state.import_dgn_cad_layers(&path, &layers) {
                 self.state.last_error = Some(err.to_string());
             } else {
                 let _ = self
