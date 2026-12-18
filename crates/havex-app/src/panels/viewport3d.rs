@@ -598,12 +598,16 @@ fn draw_text_annotations(ui: &egui::Ui, state: &AppState, rect: Rect) {
     let vw = f64::from(rect.width());
     let vh = f64::from(rect.height());
     let cull_rect = rect.expand(40.0);
-    let font = FontId::monospace(11.5);
+    let text_font = FontId::monospace(11.5);
+    let anno_font = FontId::proportional(11.0);
     let text_color = Color32::from_rgb(245, 248, 255);
     let shadow_color = Color32::from_black_alpha(200);
+    let anno_bg = Color32::from_rgba_unmultiplied(30, 36, 46, 205);
+    let anno_border = Stroke::new(1.0, Color32::from_rgb(245, 190, 75));
+    let anno_color = Color32::from_rgb(255, 224, 138);
 
     let mut drawn = 0usize;
-    let mut draw_one = |pos_world: Vec3, label: &str| -> bool {
+    let mut draw_one = |pos_world: Vec3, label: &str, is_annotation: bool| -> bool {
         if drawn >= MAX_VISIBLE_LABELS {
             return false;
         }
@@ -612,40 +616,69 @@ fn draw_text_annotations(ui: &egui::Ui, state: &AppState, rect: Rect) {
             if !cull_rect.contains(p) {
                 return true;
             }
-            painter.text(
-                p + EguiVec2::new(1.0, 1.0),
-                egui::Align2::CENTER_CENTER,
-                label,
-                font.clone(),
-                shadow_color,
-            );
-            painter.text(
-                p,
-                egui::Align2::CENTER_CENTER,
-                label,
-                font.clone(),
-                text_color,
-            );
+            if is_annotation {
+                let galley =
+                    painter.layout_no_wrap(label.to_string(), anno_font.clone(), anno_color);
+                let pad = EguiVec2::new(5.0, 2.0);
+                let bg = Rect::from_center_size(p, galley.size() + pad * 2.0);
+                painter.rect(bg, 3.0, anno_bg, anno_border, egui::StrokeKind::Outside);
+                painter.galley(bg.min + pad, galley, anno_color);
+            } else {
+                painter.text(
+                    p + EguiVec2::new(1.0, 1.0),
+                    egui::Align2::CENTER_CENTER,
+                    label,
+                    text_font.clone(),
+                    shadow_color,
+                );
+                painter.text(
+                    p,
+                    egui::Align2::CENTER_CENTER,
+                    label,
+                    text_font.clone(),
+                    text_color,
+                );
+            }
             drawn += 1;
         }
         drawn < MAX_VISIBLE_LABELS
     };
 
     for surf in &state.surfaces {
-        if surf.visible && surf.show_texts {
-            for ann in &surf.texts {
-                if !draw_one(ann.position, &ann.text) {
-                    return;
-                }
+        if !surf.is_displayed() {
+            continue;
+        }
+        let show_txt = surf.show_texts;
+        let show_ann = state.show_annotations && surf.show_annotations;
+        if !show_txt && !show_ann {
+            continue;
+        }
+        for ann in &surf.texts {
+            let is_ann = ann.is_annotation();
+            if (is_ann && !show_ann) || (!is_ann && !show_txt) {
+                continue;
+            }
+            if !draw_one(ann.position, &ann.text, is_ann) {
+                return;
             }
         }
     }
     for bnd in &state.boundaries {
-        if bnd.visible && bnd.show_texts {
-            for ann in &bnd.texts {
-                if !draw_one(ann.position, &ann.text) {
-                    return;
-                }
+        if !bnd.is_displayed() {
+            continue;
+        }
+        let show_txt = bnd.show_texts;
+        let show_ann = state.show_annotations && bnd.show_annotations;
+        if !show_txt && !show_ann {
+            continue;
+        }
+        for ann in &bnd.texts {
+            let is_ann = ann.is_annotation();
+            if (is_ann && !show_ann) || (!is_ann && !show_txt) {
+                continue;
+            }
+            if !draw_one(ann.position, &ann.text, is_ann) {
+                return;
             }
         }
     }

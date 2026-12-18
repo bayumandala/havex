@@ -82,10 +82,11 @@ impl FlatBvh {
         }
         let n = prims.len();
         let mut bvh = Self {
-            nodes: Vec::with_capacity(2 * n),
+            nodes: Vec::with_capacity((n / 2).max(1) + 16),
             prim_indices: Vec::with_capacity(n),
         };
         bvh.build_recursive(&mut prims);
+        bvh.nodes.shrink_to_fit();
         bvh
     }
 
@@ -327,4 +328,22 @@ pub fn segment_intersects_aabb_2d_local(a: Vec2, b: Vec2, bb: Aabb2) -> bool {
     }
 
     t_min <= t_max
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flat_bvh_nodes_are_shrunk_to_fit() {
+        let aabbs: Vec<Aabb3> = (0..1_000)
+            .map(|i| {
+                let x = i as f64;
+                Aabb3::new(Vec3::new(x, 0.0, 0.0), Vec3::new(x + 1.0, 1.0, 1.0))
+            })
+            .collect();
+        let bvh = FlatBvh::build_from_aabbs(&aabbs);
+        assert_eq!(bvh.nodes.capacity(), bvh.nodes.len());
+        assert!(bvh.nodes.len() < aabbs.len());
+    }
 }

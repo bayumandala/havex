@@ -2,6 +2,7 @@
 
 pub mod ascii_reader;
 pub mod benchmark_io;
+pub mod cad_style;
 pub mod csv_writer;
 pub mod dgn_reader;
 pub mod diagnostics;
@@ -20,6 +21,10 @@ pub use benchmark_io::{
     write_benchmark_report_csv_writer, write_benchmark_report_markdown,
     write_benchmark_report_markdown_writer,
 };
+pub use cad_style::{
+    aci_to_rgba, dxf_lineweight_to_mm, lineweight_mm_to_px, mincom_dgn_color_to_rgba,
+    truecolor_to_rgba, CadEntityStyle, CadLayerStyle, LineTypePattern,
+};
 pub use csv_writer::{
     write_batch_sections_csv, write_batch_sections_csv_writer, write_multi_seam_sr_csv,
     write_multi_seam_sr_csv_writer, write_overdig_report_csv, write_overdig_report_csv_writer,
@@ -27,8 +32,9 @@ pub use csv_writer::{
     write_volume_report_csv_writer,
 };
 pub use dgn_reader::{
-    inspect_dgn_bytes, inspect_dgn_file, read_dgn_bytes, read_dgn_file, DgnFileSummary,
-    DgnLayerSummary, DgnReadOptions, MINCOM_DGN_SIGNATURE,
+    index_dgn_bytes, index_dgn_file, inspect_dgn_bytes, inspect_dgn_file, read_dgn_bytes,
+    read_dgn_file, read_dgn_layer_from_index, DgnFileIndex, DgnFileSummary, DgnLayerIndex,
+    DgnLayerSummary, DgnReadOptions, DgnRecordSlice, MINCOM_DGN_SIGNATURE,
 };
 pub use diagnostics::{
     DiagnosticIssue, DiagnosticReport, LayerStats, QuarantinedPoint, Severity,

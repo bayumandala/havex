@@ -6,20 +6,24 @@
 //! (`1 = POINTS`, `2 = LINES`, `3 = POLYGON`, `4 = TEXT`) whose relative `f32` SoA coordinates
 //! are promoted to full `f64` UTM coordinates on load.
 
+use crate::cad_style::{mincom_dgn_color_to_rgba, CadEntityStyle};
 use crate::diagnostics::{DiagnosticReport, Severity, UnsupportedEntityCount};
 use crate::dxf_reader::RawImportData;
 use crate::error::IoError;
-use havex_geom::{Polyline3D, TextAnnotation, Vec3};
+use havex_geom::{Polyline3D, TextAnnotation, TextKind, Vec3};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
-use std::fs;
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 /// ASCII signature embedded in Mincom Design File headers at offset `0x3c`.
 pub const MINCOM_DGN_SIGNATURE: &[u8] = b"MINCOM DESIGN FILE";
 
 const HEADER_SIGNATURE_OFFSET: usize = 0x3c;
+const HEADER_DIR_SECTORS_OFFSET: usize = 0x10;
 const HEADER_PAGE_SIZE_OFFSET: usize = 0x14;
+const DIR_SECTOR_BYTES: usize = 512;
 const ORIGIN_RECORD_TAG: u8 = 0x81;
 const ORIGIN_OFFSET_IN_RECORD: usize = 0x5f;
 const LAYER_RECORD_TAG: u8 = 0x86;
@@ -61,6 +65,30 @@ impl DgnLayerSummary {
 pub struct DgnFileSummary {
     pub origin: [f64; 3],
     pub layers: Vec<DgnLayerSummary>,
+}
+
+/// Byte offset and length of a single geometry record inside a Mincom `.dgn` file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DgnRecordSlice {
+    pub offset: u64,
+    pub length: u32,
+}
+
+/// Lightweight per-layer byte-range index enabling on-demand loading without re-reading the whole file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DgnLayerIndex {
+    pub summary: DgnLayerSummary,
+    /// Geometry record byte slices sorted in ascending file-offset order for sequential reads.
+    pub records: Vec<DgnRecordSlice>,
+    /// Total encoded record bytes belonging to this layer on disk.
+    pub total_record_bytes: u64,
+}
+
+/// Complete lightweight index of a Mincom `.dgn` file (origin + per-layer record byte ranges).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DgnFileIndex {
+    pub origin: [f64; 3],
+    pub layers: Vec<DgnLayerIndex>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -112,11 +140,22 @@ fn parse_directory(data: &[u8]) -> Result<Vec<RecordSlice>, IoError> {
         )));
     }
 
-    // Page 1 lists index block offsets as u32s terminated by 0.
+    // Directory pointer table starts at `page_size` and lists u32 index-block offsets
+    // terminated by 0. Header offset 0x10 stores the table size in 512-byte sectors
+    // (small files fit in 1 sector; large files span multiple pages). Fall back to one
+    // page when the field is 0.
+    let dir_sectors = read_u32_le(data, HEADER_DIR_SECTORS_OFFSET).unwrap_or(0) as usize;
+    let dir_bytes = if dir_sectors > 0 {
+        dir_sectors.saturating_mul(DIR_SECTOR_BYTES)
+    } else {
+        page_size
+    };
+    let mut dir_end = page_size.saturating_add(dir_bytes).min(data.len());
+
     let mut index_blocks = Vec::new();
     let mut seen_blocks = HashSet::new();
     let mut off = page_size;
-    while off + 4 <= page_size * 2 {
+    while off + 4 <= dir_end {
         let blk = read_u32_le(data, off).unwrap_or(0) as usize;
         if blk == 0 {
             break;
@@ -126,6 +165,9 @@ fn parse_directory(data: &[u8]) -> Result<Vec<RecordSlice>, IoError> {
                 "index block offset 0x{blk:x} exceeds file size {}",
                 data.len()
             )));
+        }
+        if blk > page_size && blk < dir_end {
+            dir_end = blk;
         }
         if seen_blocks.insert(blk) {
             index_blocks.push(blk);
@@ -209,7 +251,46 @@ fn extract_origin_and_layers(
     Ok((origin, layers))
 }
 
-fn decode_soa_vertices(rec: &[u8], origin: [f64; 3]) -> Option<Vec<Vec3>> {
+/// Field sizes (bytes) for Mincom `.dgn` sparse attribute bitmask bits `0..10` (offset 28).
+/// Bit 0 = point color (`u16`), bit 4 = line/outline color (`u16`), bit 9 = polygon fill color (`u16`).
+const ATTR_BIT_SIZES: [usize; 10] = [2, 2, 4, 4, 2, 2, 2, 2, 4, 2];
+
+fn decode_entity_color(rec: &[u8], etype: u16, xyz_off: usize) -> Option<[f32; 4]> {
+    if xyz_off < 28 {
+        return None;
+    }
+    let mask = read_u32_le(rec, 24)?;
+    let mut pos = 28usize;
+    let mut point_color: Option<u16> = None;
+    let mut line_color: Option<u16> = None;
+    let mut fill_color: Option<u16> = None;
+
+    for (bit, &size) in ATTR_BIT_SIZES.iter().enumerate() {
+        if (mask & (1u32 << bit)) != 0 {
+            let next_pos = pos.checked_add(size)?;
+            if next_pos > xyz_off {
+                break;
+            }
+            match bit {
+                0 => point_color = read_u16_le(rec, pos),
+                4 => line_color = read_u16_le(rec, pos),
+                9 => fill_color = read_u16_le(rec, pos),
+                _ => {}
+            }
+            pos = next_pos;
+        }
+    }
+
+    let color_idx = match etype {
+        ETYPE_POINTS => point_color.or(line_color),
+        ETYPE_LINES => line_color.or(point_color),
+        ETYPE_POLYGON => line_color.or(fill_color).or(point_color),
+        _ => None,
+    }?;
+    mincom_dgn_color_to_rgba(color_idx)
+}
+
+fn decode_soa_vertices(rec: &[u8], origin: [f64; 3]) -> Option<(Vec<Vec3>, usize)> {
     if rec.len() < 28 {
         return None;
     }
@@ -235,7 +316,7 @@ fn decode_soa_vertices(rec: &[u8], origin: [f64; 3]) -> Option<Vec<Vec3>> {
         }
         pts.push(Vec3::new(origin[0] + rx, origin[1] + ry, origin[2] + rz));
     }
-    Some(pts)
+    Some((pts, xyz_off))
 }
 
 fn decode_text_record(rec: &[u8], origin: [f64; 3], layer: String) -> Option<TextAnnotation> {
@@ -266,6 +347,7 @@ fn decode_text_record(rec: &[u8], origin: [f64; 3], layer: String) -> Option<Tex
         height,
         rotation_deg: 0.0,
         layer,
+        kind: TextKind::Text,
     })
 }
 
@@ -335,6 +417,277 @@ pub fn inspect_dgn_bytes(data: &[u8]) -> Result<DgnFileSummary, IoError> {
     })
 }
 
+/// Build a lightweight per-layer byte-range index of a Mincom `.dgn` file on disk.
+///
+/// The temporary file buffer is dropped immediately after indexing so callers can retain
+/// only the compact record offsets and hydrate individual layers on demand.
+pub fn index_dgn_file(path: &Path) -> Result<DgnFileIndex, IoError> {
+    let data = fs::read(path)?;
+    index_dgn_bytes(&data)
+}
+
+/// Build a lightweight per-layer byte-range index from an in-memory Mincom `.dgn` buffer.
+pub fn index_dgn_bytes(data: &[u8]) -> Result<DgnFileIndex, IoError> {
+    let records = parse_directory(data)?;
+    let (origin, layer_names) = extract_origin_and_layers(data, &records)?;
+
+    let mut by_layer: BTreeMap<u16, DgnLayerIndex> = BTreeMap::new();
+    for (&id, name) in &layer_names {
+        by_layer.insert(
+            id,
+            DgnLayerIndex {
+                summary: DgnLayerSummary {
+                    id,
+                    name: name.clone(),
+                    point_count: 0,
+                    line_count: 0,
+                    polygon_count: 0,
+                    text_count: 0,
+                },
+                records: Vec::new(),
+                total_record_bytes: 0,
+            },
+        );
+    }
+
+    for r in &records {
+        let Some(rec) = data.get(r.offset..r.offset + r.length) else {
+            continue;
+        };
+        if rec.len() < 4 || rec[0] >= 0x70 {
+            continue;
+        }
+        let Some(etype) = read_u16_le(rec, 0) else {
+            continue;
+        };
+        let Some(layer_id) = read_u16_le(rec, 2) else {
+            continue;
+        };
+        let entry = by_layer.entry(layer_id).or_insert_with(|| DgnLayerIndex {
+            summary: DgnLayerSummary {
+                id: layer_id,
+                name: layer_names
+                    .get(&layer_id)
+                    .cloned()
+                    .unwrap_or_else(|| format!("LAYER_{layer_id}")),
+                point_count: 0,
+                line_count: 0,
+                polygon_count: 0,
+                text_count: 0,
+            },
+            records: Vec::new(),
+            total_record_bytes: 0,
+        });
+        match etype {
+            ETYPE_POINTS => entry.summary.point_count += 1,
+            ETYPE_LINES => entry.summary.line_count += 1,
+            ETYPE_POLYGON => entry.summary.polygon_count += 1,
+            ETYPE_TEXT => entry.summary.text_count += 1,
+            _ => {}
+        }
+        if let (Ok(off), Ok(len)) = (u64::try_from(r.offset), u32::try_from(r.length)) {
+            entry.records.push(DgnRecordSlice {
+                offset: off,
+                length: len,
+            });
+            entry.total_record_bytes = entry.total_record_bytes.saturating_add(u64::from(len));
+        }
+    }
+
+    let mut layers: Vec<DgnLayerIndex> = by_layer.into_values().collect();
+    for layer in &mut layers {
+        layer.records.sort_unstable_by_key(|s| s.offset);
+    }
+
+    Ok(DgnFileIndex { origin, layers })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_geometry_record(
+    rec: &[u8],
+    etype: u16,
+    origin: [f64; 3],
+    layer_name: &str,
+    raw: &mut RawImportData,
+    report: &mut DiagnosticReport,
+    unsupported_counts: &mut BTreeMap<(String, String), usize>,
+    malformed_records: &mut usize,
+) {
+    match etype {
+        ETYPE_POINTS => {
+            if let Some((pts, xyz_off)) = decode_soa_vertices(rec, origin) {
+                let color = decode_entity_color(rec, etype, xyz_off);
+                let count = pts.len();
+                for p in pts {
+                    raw.points.push(p, layer_name.to_string());
+                    raw.point_colors.push(color);
+                }
+                report.total_points_in += count;
+                report
+                    .layers
+                    .entry(layer_name.to_string())
+                    .or_default()
+                    .points += count;
+            } else {
+                *malformed_records += 1;
+            }
+        }
+        ETYPE_LINES => {
+            if let Some((pts, xyz_off)) = decode_soa_vertices(rec, origin) {
+                let color = decode_entity_color(rec, etype, xyz_off);
+                if pts.len() >= 2 {
+                    raw.strings.polylines.push(Polyline3D {
+                        vertices: pts,
+                        closed: false,
+                        layer: layer_name.to_string(),
+                        string_id: None,
+                    });
+                    raw.polyline_styles.push(color.map(|c| CadEntityStyle {
+                        color: Some(c),
+                        ..CadEntityStyle::default()
+                    }));
+                    report.total_polylines_in += 1;
+                    report
+                        .layers
+                        .entry(layer_name.to_string())
+                        .or_default()
+                        .polylines += 1;
+                } else if let Some(p) = pts.into_iter().next() {
+                    raw.points.push(p, layer_name.to_string());
+                    raw.point_colors.push(color);
+                    report.total_points_in += 1;
+                    report
+                        .layers
+                        .entry(layer_name.to_string())
+                        .or_default()
+                        .points += 1;
+                }
+            } else {
+                *malformed_records += 1;
+            }
+        }
+        ETYPE_POLYGON => {
+            if let Some((pts, xyz_off)) = decode_soa_vertices(rec, origin) {
+                if pts.len() >= 3 {
+                    let color = decode_entity_color(rec, etype, xyz_off);
+                    raw.strings.polylines.push(Polyline3D {
+                        vertices: pts,
+                        closed: true,
+                        layer: layer_name.to_string(),
+                        string_id: None,
+                    });
+                    raw.polyline_styles.push(color.map(|c| CadEntityStyle {
+                        color: Some(c),
+                        ..CadEntityStyle::default()
+                    }));
+                    report.total_polylines_in += 1;
+                    report
+                        .layers
+                        .entry(layer_name.to_string())
+                        .or_default()
+                        .polylines += 1;
+                }
+            } else {
+                *malformed_records += 1;
+            }
+        }
+        ETYPE_TEXT => {
+            if let Some(ann) = decode_text_record(rec, origin, layer_name.to_string()) {
+                raw.texts.push(ann);
+                report.total_texts_in += 1;
+                report
+                    .layers
+                    .entry(layer_name.to_string())
+                    .or_default()
+                    .texts += 1;
+            }
+        }
+        other => {
+            *unsupported_counts
+                .entry((format!("DGN_ETYPE_{other}"), layer_name.to_string()))
+                .or_insert(0) += 1;
+        }
+    }
+}
+
+fn finalize_dgn_report(
+    report: &mut DiagnosticReport,
+    source_label: &str,
+    unsupported_counts: BTreeMap<(String, String), usize>,
+    malformed_records: usize,
+) {
+    for ((entity_type, layer), count) in unsupported_counts {
+        report.unsupported_entities.push(UnsupportedEntityCount {
+            entity_type,
+            layer,
+            count,
+        });
+    }
+
+    if malformed_records > 0 {
+        report.malformed_rows += malformed_records;
+        report.push_issue(
+            Severity::Warning,
+            "DGN_MALFORMED_RECORD",
+            format!(
+                "Skipped {malformed_records} malformed or non-finite geometry record(s) in '{source_label}'"
+            ),
+            None,
+            None,
+        );
+    }
+}
+
+/// Read only a single layer's geometry records from a Mincom `.dgn` file using its precomputed
+/// byte-range index, avoiding reading the entire file into RAM.
+pub fn read_dgn_layer_from_index(
+    path: &Path,
+    origin: [f64; 3],
+    layer_name: &str,
+    records: &[DgnRecordSlice],
+) -> Result<(RawImportData, DiagnosticReport), IoError> {
+    let mut file = File::open(path)?;
+    let mut scratch: Vec<u8> = Vec::new();
+    let mut raw = RawImportData::default();
+    let mut report = DiagnosticReport::new("Mincom DGN");
+    let mut unsupported_counts: BTreeMap<(String, String), usize> = BTreeMap::new();
+    let mut malformed_records = 0usize;
+
+    for slice in records {
+        let len = slice.length as usize;
+        if len < 4 {
+            continue;
+        }
+        scratch.resize(len, 0);
+        file.seek(SeekFrom::Start(slice.offset))?;
+        file.read_exact(&mut scratch)?;
+        if scratch[0] >= 0x70 {
+            continue;
+        }
+        let Some(etype) = read_u16_le(&scratch, 0) else {
+            continue;
+        };
+        decode_geometry_record(
+            &scratch,
+            etype,
+            origin,
+            layer_name,
+            &mut raw,
+            &mut report,
+            &mut unsupported_counts,
+            &mut malformed_records,
+        );
+    }
+
+    finalize_dgn_report(
+        &mut report,
+        &path.display().to_string(),
+        unsupported_counts,
+        malformed_records,
+    );
+    Ok((raw, report))
+}
+
 /// Read a Mincom `.dgn` file on disk into [`RawImportData`] + [`DiagnosticReport`].
 pub fn read_dgn_file(
     path: &Path,
@@ -389,90 +742,24 @@ pub fn read_dgn_bytes(
             }
         }
 
-        match etype {
-            ETYPE_POINTS => {
-                if let Some(pts) = decode_soa_vertices(rec, origin) {
-                    let count = pts.len();
-                    for p in pts {
-                        raw.points.push(p, layer_name.clone());
-                    }
-                    report.total_points_in += count;
-                    report.layers.entry(layer_name).or_default().points += count;
-                } else {
-                    malformed_records += 1;
-                }
-            }
-            ETYPE_LINES => {
-                if let Some(pts) = decode_soa_vertices(rec, origin) {
-                    if pts.len() >= 2 {
-                        raw.strings.polylines.push(Polyline3D {
-                            vertices: pts,
-                            closed: false,
-                            layer: layer_name.clone(),
-                            string_id: None,
-                        });
-                        report.total_polylines_in += 1;
-                        report.layers.entry(layer_name).or_default().polylines += 1;
-                    } else if let Some(p) = pts.into_iter().next() {
-                        raw.points.push(p, layer_name.clone());
-                        report.total_points_in += 1;
-                        report.layers.entry(layer_name).or_default().points += 1;
-                    }
-                } else {
-                    malformed_records += 1;
-                }
-            }
-            ETYPE_POLYGON => {
-                if let Some(pts) = decode_soa_vertices(rec, origin) {
-                    if pts.len() >= 3 {
-                        raw.strings.polylines.push(Polyline3D {
-                            vertices: pts,
-                            closed: true,
-                            layer: layer_name.clone(),
-                            string_id: None,
-                        });
-                        report.total_polylines_in += 1;
-                        report.layers.entry(layer_name).or_default().polylines += 1;
-                    }
-                } else {
-                    malformed_records += 1;
-                }
-            }
-            ETYPE_TEXT => {
-                if let Some(ann) = decode_text_record(rec, origin, layer_name.clone()) {
-                    raw.texts.push(ann);
-                    report.total_texts_in += 1;
-                    report.layers.entry(layer_name).or_default().texts += 1;
-                }
-            }
-            other => {
-                *unsupported_counts
-                    .entry((format!("DGN_ETYPE_{other}"), layer_name))
-                    .or_insert(0) += 1;
-            }
-        }
-    }
-
-    for ((entity_type, layer), count) in unsupported_counts {
-        report.unsupported_entities.push(UnsupportedEntityCount {
-            entity_type,
-            layer,
-            count,
-        });
-    }
-
-    if malformed_records > 0 {
-        report.malformed_rows += malformed_records;
-        report.push_issue(
-            Severity::Warning,
-            "DGN_MALFORMED_RECORD",
-            format!(
-                "Skipped {malformed_records} malformed or non-finite geometry record(s) in '{source_label}'"
-            ),
-            None,
-            None,
+        decode_geometry_record(
+            rec,
+            etype,
+            origin,
+            &layer_name,
+            &mut raw,
+            &mut report,
+            &mut unsupported_counts,
+            &mut malformed_records,
         );
     }
+
+    finalize_dgn_report(
+        &mut report,
+        source_label,
+        unsupported_counts,
+        malformed_records,
+    );
 
     Ok((raw, report))
 }

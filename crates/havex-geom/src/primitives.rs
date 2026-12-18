@@ -55,7 +55,17 @@ impl Polyline3D {
     }
 }
 
-/// 3D text annotation (e.g. DXF `TEXT`/`MTEXT`) displayed in viewport without participating in surface/TIN generation.
+/// Classification distinguishing plain CAD `TEXT` from annotative/annotation entities.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum TextKind {
+    /// Regular CAD text entity (e.g. plain DXF `TEXT` without annotative flags/conventions).
+    #[default]
+    Text,
+    /// Annotation entity (e.g. DXF `AcadAnnotative`, `MTEXT`, `DIMENSION`, `MLEADER`, `ATTRIB`, or annotation layer/style).
+    Annotation,
+}
+
+/// 3D text or annotation entity displayed in viewport without participating in surface/TIN generation.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TextAnnotation {
     pub position: Vec3,
@@ -63,6 +73,16 @@ pub struct TextAnnotation {
     pub height: f64,
     pub rotation_deg: f64,
     pub layer: String,
+    #[serde(default)]
+    pub kind: TextKind,
+}
+
+impl TextAnnotation {
+    /// Returns `true` if this entry is classified as an annotation rather than plain CAD text.
+    #[inline]
+    pub fn is_annotation(&self) -> bool {
+        self.kind == TextKind::Annotation
+    }
 }
 
 /// Collection of 3D polylines / mining strings.

@@ -7,24 +7,35 @@ use std::collections::HashMap;
 /// Default spatial chunk size targeting 32k–64k triangles per chunk (`DEC-011`).
 pub const DEFAULT_CHUNK_TARGET_TRIANGLES: usize = 48_000;
 
-/// Compact indexed GPU vertex for filled TIN meshes (28 bytes, 4-byte aligned).
+/// Compact indexed GPU vertex for filled TIN meshes (20 bytes, 4-byte aligned).
 ///
 /// Coordinates are stored in RTC `f32` (`world_f64 - origin_f64`) to eliminate UTM jitter.
-/// Flat normals are computed in the fragment shader via `dpdx`/`dpdy`, while `normal`
-/// stores the area-weighted smooth vertex normal for optional smooth shading.
+/// Flat normals are computed in the fragment shader via `dpdx`/`dpdy`, while `normal_snorm8`
+/// stores the area-weighted smooth vertex normal packed as `Snorm8x4` for optional smooth shading.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable, PartialEq)]
 pub struct MeshVertex {
     pub position_rtc: [f32; 3],
-    pub normal: [f32; 3],
+    /// Packed unit normal (`VertexFormat::Snorm8x4` -> `vec4<f32>` in `[-1, 1]`; `w = 0`).
+    pub normal_snorm8: [i8; 4],
     /// Vertical deviation `dz = Z_actual - Z_design` in meters for overdig/underdig mode (`0.0` if unused).
     pub deviation: f32,
+}
+
+#[inline]
+fn pack_normal_snorm8(n: [f32; 3]) -> [i8; 4] {
+    [
+        (n[0].clamp(-1.0, 1.0) * 127.0).round() as i8,
+        (n[1].clamp(-1.0, 1.0) * 127.0).round() as i8,
+        (n[2].clamp(-1.0, 1.0) * 127.0).round() as i8,
+        0,
+    ]
 }
 
 impl MeshVertex {
     pub const ATTRIBUTES: [wgpu::VertexAttribute; 3] = wgpu::vertex_attr_array![
         0 => Float32x3,
-        1 => Float32x3,
+        1 => Snorm8x4,
         2 => Float32
     ];
 
@@ -231,18 +242,18 @@ pub fn build_spatial_chunks(
         });
     }
 
-    let unit_normals: Vec<[f32; 3]> = smooth_normals
+    let unit_normals: Vec<[i8; 4]> = smooth_normals
         .into_iter()
         .map(|n| {
             let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
             if len > 1e-18 && len.is_finite() {
-                [
+                pack_normal_snorm8([
                     (n[0] / len) as f32,
                     (n[1] / len) as f32,
                     (n[2] / len) as f32,
-                ]
+                ])
             } else {
-                [0.0, 0.0, 1.0]
+                [0, 0, 127, 0]
             }
         })
         .collect();
@@ -334,7 +345,7 @@ pub fn build_spatial_chunks(
                         let dev = deviations.map_or(0.0_f32, |d| d[g] as f32);
                         vertices.push(MeshVertex {
                             position_rtc: pos,
-                            normal: unit_normals[g],
+                            normal_snorm8: unit_normals[g],
                             deviation: dev,
                         });
                         remap.insert(global_vi, idx);
@@ -369,4 +380,17 @@ pub fn cull_chunks(chunks: &[SpatialChunk], frustum: &Frustum64) -> Vec<usize> {
         }
     }
     visible
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mesh_vertex_is_20_bytes_and_packs_unit_normal() {
+        assert_eq!(std::mem::size_of::<MeshVertex>(), 20);
+        let packed = pack_normal_snorm8([0.0, -0.6, 0.8]);
+        assert_eq!(packed, [0, -76, 102, 0]);
+        assert_eq!(pack_normal_snorm8([0.0, 0.0, 1.0]), [0, 0, 127, 0]);
+    }
 }

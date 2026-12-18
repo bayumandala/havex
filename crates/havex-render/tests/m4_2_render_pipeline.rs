@@ -411,8 +411,8 @@ fn lazy_upload_state_and_line_mesh_isolation() {
     assert_eq!(bnd_3d.segment_count(), 3);
     assert!((bnd_3d.local_aabb_min[2] - (-5.0)).abs() < 1e-9);
     assert!((bnd_3d.local_aabb_max[2] - 25.0).abs() < 1e-9);
-    assert!((bnd_3d.vertices[0].position_rtc[2] - 10.0).abs() < 1e-5);
-    assert!((bnd_3d.vertices[1].position_rtc[2] - 25.0).abs() < 1e-5);
+    assert!((bnd_3d.segments[0].start_rtc[2] - 10.0).abs() < 1e-5);
+    assert!((bnd_3d.segments[0].end_rtc[2] - 25.0).abs() < 1e-5);
 
     assert!(wire.segment_count() > 0);
     assert_eq!(brk.segment_count(), mesh.breakline_edges.len());
@@ -444,6 +444,7 @@ fn wgsl_shaders_validate_with_naga() {
     for (name, src) in [
         ("mesh.wgsl", MESH_SHADER_WGSL),
         ("line.wgsl", LINE_SHADER_WGSL),
+        ("point.wgsl", havex_render::POINT_SHADER_WGSL),
     ] {
         let module = naga::front::wgsl::parse_str(src)
             .unwrap_or_else(|e| panic!("WGSL parse failed for {name}: {}", e.emit_to_string(src)));
@@ -558,6 +559,10 @@ fn headless_wgpu_pipeline_smoke_test_with_lazy_upload_and_eviction() {
     assert!(stats.mesh.visible_chunks > 0);
     assert_eq!(stats.mesh.drawn_triangles, mesh.triangle_count());
     assert!(stats.lines.drawn_segments > 0);
+    // Compact LineSegment (44 B) + CPU staging segments released immediately after GPU upload:
+    assert_eq!(std::mem::size_of::<havex_render::LineSegment>(), 44);
+    assert_eq!(line_mgr.resident_cpu_bytes(), 0);
+    assert!(line_mgr.resident_vram_bytes() > 0);
 
     // Hide layer and evict VRAM -> resident VRAM must drop to 0.
     mesh_mgr.set_visibility("topo", false).unwrap();
@@ -566,4 +571,71 @@ fn headless_wgpu_pipeline_smoke_test_with_lazy_upload_and_eviction() {
     assert_eq!(freed, vram_after_upload);
     assert_eq!(mesh_mgr.resident_vram_bytes(), 0);
     assert!(!mesh_mgr.get("topo").unwrap().is_uploaded());
+
+    // Dedicated 16-byte PointLayerManager upload, CPU release, and render_scene_with_points:
+    assert_eq!(std::mem::size_of::<havex_render::PointInstance>(), 16);
+    let mut pt_mgr = havex_render::PointLayerManager::new();
+    let mut pt_geom = havex_render::PointGeometry::default();
+    let mut has_pts = false;
+    for i in 0..100 {
+        pt_geom.push_world_point(
+            [
+                mesh.aabb.min.x + f64::from(i),
+                mesh.aabb.min.y + f64::from(i % 10),
+                mesh.aabb.max.z,
+            ],
+            origin,
+            [0.2, 0.9, 0.4, 1.0],
+            &mut has_pts,
+        );
+    }
+    pt_mgr.upsert_layer("survey_pts", pt_geom, true);
+    assert_eq!(pt_mgr.resident_cpu_bytes(), 100 * 16);
+    assert_eq!(pt_mgr.sync_gpu(&ctx.device), 1);
+    assert_eq!(pt_mgr.resident_cpu_bytes(), 0);
+    assert_eq!(pt_mgr.resident_vram_bytes(), 100 * 16);
+
+    let mut enc2 = ctx
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("havex-point-smoke-enc"),
+        });
+    let pt_stats = ctx
+        .pipelines
+        .render_scene_with_points(
+            &ctx.queue,
+            &mut enc2,
+            &target.color_view,
+            &target.depth_view,
+            &cam,
+            target.width,
+            target.height,
+            wgpu::Color::BLACK,
+            &mesh_mgr,
+            &line_mgr,
+            Some(&pt_mgr),
+        )
+        .unwrap();
+    ctx.queue.submit(Some(enc2.finish()));
+    assert_eq!(pt_stats.points.visible_layers, 1);
+    assert_eq!(pt_stats.points.drawn_points, 100);
+}
+
+#[test]
+fn point_lod_prefix_draws_full_close_and_decimates_far_with_zero_extra_memory() {
+    let mut cam = Camera64::new([500_000.0, 9_800_000.0, 0.0]).unwrap();
+    let min = [-100.0, -100.0, -10.0];
+    let max = [100.0, 100.0, 10.0];
+    let total: u32 = 500_000;
+
+    // Close camera: must draw 100% of points.
+    cam.distance = 150.0;
+    let close_count = havex_render::compute_point_lod_draw_count(total, min, max, &cam);
+    assert_eq!(close_count, total);
+
+    // Far camera: must decimate prefix strictly below total while keeping >= POINT_LOD_MIN_COUNT.
+    cam.distance = 2_000.0;
+    let far_count = havex_render::compute_point_lod_draw_count(total, min, max, &cam);
+    assert!(far_count < total);
+    assert!(far_count as usize >= havex_render::POINT_LOD_MIN_COUNT);
 }

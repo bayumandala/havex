@@ -1,6 +1,9 @@
 #![allow(clippy::unwrap_used)]
 
-use havex_io::{inspect_dgn_bytes, read_dgn_bytes, DgnReadOptions, IoError, MINCOM_DGN_SIGNATURE};
+use havex_io::{
+    inspect_dgn_bytes, mincom_dgn_color_to_rgba, read_dgn_bytes, DgnReadOptions, IoError,
+    MINCOM_DGN_SIGNATURE,
+};
 
 fn build_synthetic_dgn(origin: [f64; 3]) -> Vec<u8> {
     let page_size: usize = 2048;
@@ -157,4 +160,278 @@ fn inspect_and_read_synthetic_mincom_dgn_utm() {
 fn invalid_dgn_signature_returns_error() {
     let err = inspect_dgn_bytes(b"NOT A MINCOM FILE").unwrap_err();
     assert!(matches!(err, IoError::InvalidDgn(_)));
+}
+
+#[test]
+fn inspect_and_read_multipage_directory_beyond_512_blocks() {
+    let page_size: usize = 2048;
+    let total_blocks: usize = 525; // Exceeds single-page 512-pointer limit
+    let dir_sectors: usize = (total_blocks * 4).div_ceil(512);
+    let first_blk_off: usize = page_size + dir_sectors * 512;
+    let data_start: usize = first_blk_off + total_blocks * page_size;
+    let mut buf = vec![0u8; data_start];
+
+    // Header: signature, page_size, and directory sector count at 0x10
+    buf[0x00..0x04].copy_from_slice(&0x0004_53f9_u32.to_le_bytes());
+    buf[0x10..0x14].copy_from_slice(&(dir_sectors as u32).to_le_bytes());
+    buf[0x14..0x18].copy_from_slice(&(page_size as u32).to_le_bytes());
+    buf[0x3c..0x3c + MINCOM_DGN_SIGNATURE.len()].copy_from_slice(MINCOM_DGN_SIGNATURE);
+
+    // Populate directory pointers for all 525 index blocks
+    for i in 0..total_blocks {
+        let ptr_off = page_size + i * 4;
+        let blk_off = first_blk_off + i * page_size;
+        buf[ptr_off..ptr_off + 4].copy_from_slice(&(blk_off as u32).to_le_bytes());
+    }
+
+    let origin: [f64; 3] = [512_000.0, 9_800_000.0, 100.0];
+    let mut records: Vec<(usize, usize)> = Vec::new();
+    let mut push_rec = |data: &[u8], buf: &mut Vec<u8>| {
+        let off = buf.len();
+        buf.extend_from_slice(data);
+        records.push((off, data.len()));
+    };
+
+    // Origin record (0x81)
+    let mut origin_rec = vec![0u8; 0x5f + 24];
+    origin_rec[0] = 0x81;
+    origin_rec[0x5f..0x67].copy_from_slice(&origin[0].to_le_bytes());
+    origin_rec[0x67..0x6f].copy_from_slice(&origin[1].to_le_bytes());
+    origin_rec[0x6f..0x77].copy_from_slice(&origin[2].to_le_bytes());
+    push_rec(&origin_rec, &mut buf);
+
+    // Layer record (0x86): DEEP_LAYER (id = 7)
+    let mut lrec = vec![b' '; 75];
+    lrec[0] = 0x86;
+    lrec[1..3].copy_from_slice(&7u16.to_le_bytes());
+    lrec[3..13].copy_from_slice(b"DEEP_LAYER");
+    push_rec(&lrec, &mut buf);
+
+    // Single point geometry record on layer 7
+    let mut grec = vec![0u8; 30 + 24 + 12];
+    grec[0..2].copy_from_slice(&1u16.to_le_bytes());
+    grec[2..4].copy_from_slice(&7u16.to_le_bytes());
+    grec[20..24].copy_from_slice(&1u32.to_le_bytes());
+    let xyz = 30 + 24;
+    grec[xyz..xyz + 4].copy_from_slice(&12.5f32.to_le_bytes());
+    grec[xyz + 4..xyz + 8].copy_from_slice(&(-4.0f32).to_le_bytes());
+    grec[xyz + 8..xyz + 12].copy_from_slice(&2.25f32.to_le_bytes());
+    push_rec(&grec, &mut buf);
+
+    // Place all records in index block #520 (beyond the first 512 blocks)
+    let target_blk = first_blk_off + 520 * page_size;
+    buf[target_blk..target_blk + 4].copy_from_slice(&(records.len() as u32).to_le_bytes());
+    for (i, &(off, len)) in records.iter().enumerate() {
+        let e = target_blk + 8 + i * 16;
+        buf[e..e + 4].copy_from_slice(&(off as u32).to_le_bytes());
+        buf[e + 4..e + 8].copy_from_slice(&(len as u32).to_le_bytes());
+    }
+
+    let summary = inspect_dgn_bytes(&buf).unwrap();
+    assert_eq!(summary.origin, origin);
+    assert_eq!(summary.layers.len(), 1);
+    assert_eq!(summary.layers[0].name, "DEEP_LAYER");
+    assert_eq!(summary.layers[0].point_count, 1);
+
+    let (raw, _report) = read_dgn_bytes(&buf, "multipage.dgn", &DgnReadOptions::default()).unwrap();
+    assert_eq!(raw.points.len(), 1);
+    assert!((raw.points.points[0].x - 512_012.5).abs() < 1e-6);
+    assert!((raw.points.points[0].y - 9_799_996.0).abs() < 1e-6);
+    assert!((raw.points.points[0].z - 102.25).abs() < 1e-6);
+}
+
+#[test]
+fn read_dgn_preserves_per_entity_colors_for_points_lines_and_polygons() {
+    let page_size: usize = 2048;
+    let idx_block_off: usize = page_size * 2;
+    let mut buf = vec![0u8; page_size * 3];
+
+    buf[0x00..0x04].copy_from_slice(&0x0004_53f9_u32.to_le_bytes());
+    buf[0x14..0x18].copy_from_slice(&(page_size as u32).to_le_bytes());
+    buf[0x3c..0x3c + MINCOM_DGN_SIGNATURE.len()].copy_from_slice(MINCOM_DGN_SIGNATURE);
+    buf[page_size..page_size + 4].copy_from_slice(&(idx_block_off as u32).to_le_bytes());
+
+    let mut records: Vec<(usize, usize)> = Vec::new();
+    let mut push_rec = |data: &[u8], buf: &mut Vec<u8>| {
+        let off = buf.len();
+        buf.extend_from_slice(data);
+        records.push((off, data.len()));
+    };
+
+    // Origin + single layer "PIT_COLORS"
+    let mut origin_rec = vec![0u8; 0x5f + 24];
+    origin_rec[0] = 0x81;
+    origin_rec[0x5f..0x67].copy_from_slice(&500_000.0_f64.to_le_bytes());
+    origin_rec[0x67..0x6f].copy_from_slice(&9_800_000.0_f64.to_le_bytes());
+    origin_rec[0x6f..0x77].copy_from_slice(&0.0_f64.to_le_bytes());
+    push_rec(&origin_rec, &mut buf);
+
+    let mut lrec = vec![b' '; 75];
+    lrec[0] = 0x86;
+    lrec[1..3].copy_from_slice(&0u16.to_le_bytes());
+    lrec[3..13].copy_from_slice(b"PIT_COLORS");
+    push_rec(&lrec, &mut buf);
+
+    let make_styled_geom =
+        |etype: u16, mask: u32, attr_payload: &[u8], pts: &[(f32, f32, f32)]| -> Vec<u8> {
+            let bbox_len = 24usize;
+            let xyz_off = 28 + attr_payload.len() + bbox_len;
+            let mut r = vec![0u8; xyz_off + pts.len() * 12];
+            r[0..2].copy_from_slice(&etype.to_le_bytes());
+            r[2..4].copy_from_slice(&0u16.to_le_bytes());
+            r[20..24].copy_from_slice(&(pts.len() as u32).to_le_bytes());
+            r[24..28].copy_from_slice(&mask.to_le_bytes());
+            r[28..28 + attr_payload.len()].copy_from_slice(attr_payload);
+            for (i, &(x, y, z)) in pts.iter().enumerate() {
+                r[xyz_off + i * 4..xyz_off + (i + 1) * 4].copy_from_slice(&x.to_le_bytes());
+                r[xyz_off + (pts.len() + i) * 4..xyz_off + (pts.len() + i + 1) * 4]
+                    .copy_from_slice(&y.to_le_bytes());
+                r[xyz_off + (pts.len() * 2 + i) * 4..xyz_off + (pts.len() * 2 + i + 1) * 4]
+                    .copy_from_slice(&z.to_le_bytes());
+            }
+            r
+        };
+
+    // 1. Point with bit 0 = color 15 (white/light) and bit 1 = symbol 1
+    let mut pt_attr = Vec::new();
+    pt_attr.extend_from_slice(&15u16.to_le_bytes());
+    pt_attr.extend_from_slice(&1u16.to_le_bytes());
+    push_rec(
+        &make_styled_geom(1, 0x0020_0003, &pt_attr, &[(1.0, 2.0, 3.0)]),
+        &mut buf,
+    );
+
+    // 2. Point with no color attribute (mask = 0) -> None
+    push_rec(&make_styled_geom(1, 0, &[], &[(4.0, 5.0, 6.0)]), &mut buf);
+
+    // 3. Line with bit 4 = color 2 (red) and bit 6 = style 1
+    let mut line_red = Vec::new();
+    line_red.extend_from_slice(&2u16.to_le_bytes());
+    line_red.extend_from_slice(&1u16.to_le_bytes());
+    push_rec(
+        &make_styled_geom(
+            2,
+            0x0020_0050,
+            &line_red,
+            &[(0.0, 0.0, 10.0), (10.0, 0.0, 10.0)],
+        ),
+        &mut buf,
+    );
+
+    // 4. Line with bits 0..=4 set (bit 0=3, bit 1=0, bit 2=0.0f, bit 3=1.0f, bit 4=3 green)
+    let mut line_green = Vec::new();
+    line_green.extend_from_slice(&3u16.to_le_bytes());
+    line_green.extend_from_slice(&0u16.to_le_bytes());
+    line_green.extend_from_slice(&0.0f32.to_le_bytes());
+    line_green.extend_from_slice(&1.0f32.to_le_bytes());
+    line_green.extend_from_slice(&3u16.to_le_bytes());
+    push_rec(
+        &make_styled_geom(
+            2,
+            0x0020_001F,
+            &line_green,
+            &[(0.0, 10.0, 10.0), (10.0, 10.0, 10.0)],
+        ),
+        &mut buf,
+    );
+
+    // 5. Polygon with only bit 9 (fill color) = 476 (extended MineScape color ID > 255)
+    let poly_ext = 476u16.to_le_bytes();
+    push_rec(
+        &make_styled_geom(
+            3,
+            0x0020_0200,
+            &poly_ext,
+            &[(0.0, 0.0, 5.0), (5.0, 0.0, 5.0), (5.0, 5.0, 5.0)],
+        ),
+        &mut buf,
+    );
+
+    buf[idx_block_off..idx_block_off + 4].copy_from_slice(&(records.len() as u32).to_le_bytes());
+    for (i, &(off, len)) in records.iter().enumerate() {
+        let e = idx_block_off + 8 + i * 16;
+        buf[e..e + 4].copy_from_slice(&(off as u32).to_le_bytes());
+        buf[e + 4..e + 8].copy_from_slice(&(len as u32).to_le_bytes());
+    }
+
+    let (raw, _rep) = read_dgn_bytes(&buf, "styled.dgn", &DgnReadOptions::default()).unwrap();
+    assert_eq!(raw.points.len(), 2);
+    assert_eq!(raw.point_colors.len(), 2);
+    assert_eq!(raw.point_colors[0], mincom_dgn_color_to_rgba(15));
+    assert_eq!(raw.point_colors[1], None);
+
+    assert_eq!(raw.strings.polylines.len(), 3);
+    assert_eq!(raw.polyline_styles.len(), 3);
+    assert_eq!(
+        raw.polyline_styles[0].as_ref().and_then(|s| s.color),
+        mincom_dgn_color_to_rgba(2)
+    );
+    assert_eq!(
+        raw.polyline_styles[1].as_ref().and_then(|s| s.color),
+        mincom_dgn_color_to_rgba(3)
+    );
+    let poly_color = raw.polyline_styles[2].as_ref().and_then(|s| s.color);
+    assert_eq!(poly_color, mincom_dgn_color_to_rgba(476));
+    assert!(poly_color.is_some());
+    assert_ne!(
+        raw.polyline_styles[0].as_ref().and_then(|s| s.color),
+        raw.polyline_styles[1].as_ref().and_then(|s| s.color)
+    );
+}
+
+#[test]
+fn dgn_byte_range_index_reads_single_layer_bit_exact() {
+    let origin = [422_857.0, 9_693_835.0, 0.0];
+    let bytes = build_synthetic_dgn(origin);
+
+    let mut path = std::env::temp_dir();
+    path.push("havex_dgn_byte_range_index_test.dgn");
+    std::fs::write(&path, &bytes).unwrap();
+
+    let index = havex_io::index_dgn_file(&path).unwrap();
+    assert_eq!(index.origin, origin);
+    assert_eq!(index.layers.len(), 2);
+
+    let pit_a = index
+        .layers
+        .iter()
+        .find(|l| l.summary.name == "PIT_A")
+        .unwrap();
+    assert_eq!(pit_a.records.len(), 4);
+    assert!(pit_a.total_record_bytes > 0);
+
+    let (raw_idx, _rep_idx) = havex_io::read_dgn_layer_from_index(
+        &path,
+        index.origin,
+        &pit_a.summary.name,
+        &pit_a.records,
+    )
+    .unwrap();
+    let (raw_full, _rep_full) = read_dgn_bytes(
+        &bytes,
+        "synthetic.dgn",
+        &DgnReadOptions {
+            layer_filter: Some(vec!["PIT_A".to_string()]),
+        },
+    )
+    .unwrap();
+
+    assert_eq!(raw_idx.points.points, raw_full.points.points);
+    assert_eq!(
+        raw_idx.strings.polylines.len(),
+        raw_full.strings.polylines.len()
+    );
+    for (a, b) in raw_idx
+        .strings
+        .polylines
+        .iter()
+        .zip(raw_full.strings.polylines.iter())
+    {
+        assert_eq!(a.vertices, b.vertices);
+        assert_eq!(a.closed, b.closed);
+    }
+    assert_eq!(raw_idx.texts.len(), raw_full.texts.len());
+    assert_eq!(raw_idx.texts[0].text, raw_full.texts[0].text);
+
+    let _ = std::fs::remove_file(&path);
 }

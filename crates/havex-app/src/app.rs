@@ -4,7 +4,7 @@ use crate::panels::diagnostics::show_diagnostics_panel;
 use crate::panels::layer_tree::{show_layer_tree, LayerTreeAction};
 use crate::panels::viewport3d::{show_viewport3d, ViewportFrameOutput};
 use crate::panels::volume_panel::show_volume_panel;
-use crate::state::{AppState, InteractionMode};
+use crate::state::{AppState, GroupDialogMode, GroupDomain, InteractionMode};
 use egui::{Color32, RichText, TextureId};
 use egui_dock::{DockArea, DockState, NodeIndex, Style, TabViewer};
 use havex_io::{ContourDxfMode, SectionDxfMode};
@@ -100,6 +100,7 @@ impl GpuViewportBridge {
             &self.pipelines.material_bind_group_layout,
         );
         state.line_manager.sync_gpu(&self.render_state.device);
+        state.point_manager.sync_gpu(&self.render_state.device);
 
         let mut encoder =
             self.render_state
@@ -117,7 +118,7 @@ impl GpuViewportBridge {
 
         let stats = self
             .pipelines
-            .render_scene(
+            .render_scene_with_points(
                 &self.render_state.queue,
                 &mut encoder,
                 &target.color_view,
@@ -128,6 +129,7 @@ impl GpuViewportBridge {
                 clear_color,
                 &state.mesh_manager,
                 &state.line_manager,
+                Some(&state.point_manager),
             )
             .map_err(|e| e.to_string())?;
 
@@ -139,6 +141,14 @@ impl GpuViewportBridge {
     }
 }
 
+/// File-picker request deferred by one frame so `egui` context menus close cleanly before
+/// the blocking OS file dialog opens.
+#[derive(Debug, Clone)]
+enum PendingImportDialog {
+    CadGroupDgn,
+    CadLayerIntoGroup(String),
+}
+
 /// Main Havex desktop application (`eframe` + `egui_dock` + `havex-render`).
 pub struct HavexApp {
     pub state: AppState,
@@ -146,6 +156,7 @@ pub struct HavexApp {
     gpu: Option<GpuViewportBridge>,
     last_frame_instant: Instant,
     viewport_output: ViewportFrameOutput,
+    pending_import_dialog: Option<PendingImportDialog>,
 }
 
 impl HavexApp {
@@ -178,22 +189,7 @@ impl HavexApp {
                 physical_height: 720,
                 aspect: 16.0 / 9.0,
             },
-        }
-    }
-
-    fn trigger_import_file(&mut self) {
-        if let Some(path) = rfd::FileDialog::new()
-            .set_title("Import Spatial Data (DXF / DGN / CSV / .dat)")
-            .add_filter("Spatial Survey & CAD", &["dxf", "dgn", "csv", "dat", "txt"])
-            .pick_file()
-        {
-            if is_dgn_path(&path) {
-                if let Err(err) = self.state.open_dgn_import_dialog(path, false) {
-                    self.state.last_error = Some(err.to_string());
-                }
-            } else {
-                self.state.dispatch_import_cad_file(path);
-            }
+            pending_import_dialog: None,
         }
     }
 
@@ -512,6 +508,41 @@ impl HavexApp {
         });
     }
 
+    fn trigger_import_cad_group_dgn(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .set_title("Import CAD Group (.dgn)")
+            .add_filter("MineScape Design (.dgn)", &["dgn"])
+            .pick_file()
+        {
+            if let Err(err) = self
+                .state
+                .open_dgn_import_dialog_for_group(path, false, None)
+            {
+                self.state.last_error = Some(err.to_string());
+            }
+        }
+    }
+
+    fn trigger_import_cad_layer_into_group(&mut self, target_group: String) {
+        if let Some(path) = rfd::FileDialog::new()
+            .set_title(format!("Import Layer into '{target_group}' (DGN / DXF)"))
+            .add_filter("CAD Files (DGN / DXF)", &["dgn", "dxf"])
+            .pick_file()
+        {
+            if is_dgn_path(&path) {
+                if let Err(err) =
+                    self.state
+                        .open_dgn_import_dialog_for_group(path, false, Some(target_group))
+                {
+                    self.state.last_error = Some(err.to_string());
+                }
+            } else {
+                self.state
+                    .dispatch_import_cad_file_into_group(path, Some(target_group));
+            }
+        }
+    }
+
     fn handle_layer_action(&mut self, action: LayerTreeAction) {
         if action.evict_hidden {
             self.state.evict_hidden_vram();
@@ -522,6 +553,23 @@ impl HavexApp {
                     .zoom_to_boundary_feature(&cad_id, feat_id, self.viewport_output.aspect)
             {
                 self.state.last_error = Some(err.to_string());
+            }
+        }
+        if action.import_cad_group_dgn {
+            if self.state.worker.is_busy() {
+                self.state.status_message =
+                    "Wait for active background job to finish before importing.".to_string();
+            } else {
+                self.pending_import_dialog = Some(PendingImportDialog::CadGroupDgn);
+            }
+        }
+        if let Some(group_name) = action.import_cad_layer_into_group {
+            if self.state.worker.is_busy() {
+                self.state.status_message =
+                    "Wait for active background job to finish before importing.".to_string();
+            } else {
+                self.pending_import_dialog =
+                    Some(PendingImportDialog::CadLayerIntoGroup(group_name));
             }
         }
     }
@@ -616,39 +664,52 @@ impl eframe::App for HavexApp {
         // Poll background worker channels non-blockingly every frame.
         self.state.poll_worker(self.viewport_output.aspect);
 
-        // Top Toolbar
+        // Execute any deferred OS file-picker dialog after context menus have closed cleanly.
+        if let Some(req) = self.pending_import_dialog.take() {
+            match req {
+                PendingImportDialog::CadGroupDgn => self.trigger_import_cad_group_dgn(),
+                PendingImportDialog::CadLayerIntoGroup(group_name) => {
+                    self.trigger_import_cad_layer_into_group(group_name);
+                }
+            }
+        }
+
+        // Main Menu Bar
+        egui::Panel::top("havex_menu_bar").show(ui, |ui| {
+            egui::MenuBar::new().ui(ui, |ui| {
+                let busy = self.state.worker.is_busy();
+                ui.menu_button("File", |ui| {
+                    ui.set_min_width(180.0);
+                    if ui
+                        .add_enabled(!busy, egui::Button::new("Open Project..."))
+                        .clicked()
+                    {
+                        ui.close();
+                        self.trigger_open_project();
+                    }
+                    if ui
+                        .add_enabled(!busy, egui::Button::new("Save Project..."))
+                        .clicked()
+                    {
+                        ui.close();
+                        self.trigger_save_project();
+                    }
+                    ui.separator();
+                    self.show_export_menu(ui, busy);
+                });
+            });
+        });
+
+        // CAD Icon Toolbar (below main menu bar)
         egui::Panel::top("havex_toolbar").show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.strong("HAVEX");
-                ui.separator();
-
-                let busy = self.state.worker.is_busy();
-                if ui
-                    .add_enabled(!busy, egui::Button::new("Open Project..."))
-                    .clicked()
-                {
-                    self.trigger_open_project();
-                }
-                if ui
-                    .add_enabled(!busy, egui::Button::new("Save Project..."))
-                    .clicked()
-                {
-                    self.trigger_save_project();
-                }
-                self.show_export_menu(ui, busy);
-                ui.separator();
-
-                if ui
-                    .add_enabled(!busy, egui::Button::new("Import..."))
-                    .on_hover_text("Import DXF, DGN, CSV, or .dat into CAD Layers")
-                    .clicked()
-                {
-                    self.trigger_import_file();
-                }
-                if ui
-                    .button("Fit (F)")
-                    .on_hover_text("F: zoom extents to all active data")
-                    .clicked()
+                if cad_icon_button(
+                    ui,
+                    CadToolIcon::FitExtents,
+                    false,
+                    "Fit (F): zoom extents to all active data",
+                )
+                .clicked()
                 {
                     if let Err(err) = self
                         .state
@@ -657,18 +718,24 @@ impl eframe::App for HavexApp {
                         self.state.last_error = Some(err.to_string());
                     }
                 }
-                if ui
-                    .button("Top (T)")
-                    .on_hover_text("T: perpendicular top-down plan view (North up, East right)")
-                    .clicked()
+                if cad_icon_button(
+                    ui,
+                    CadToolIcon::TopView,
+                    false,
+                    "Top (T): perpendicular top-down plan view (North up, East right)",
+                )
+                .clicked()
                 {
                     self.state.set_top_view_north_up();
                 }
                 let zoom_win_active = self.state.interaction_mode == InteractionMode::ZoomWindow;
-                if ui
-                    .selectable_label(zoom_win_active, "Zoom Window (W)")
-                    .on_hover_text("W: drag a rectangle in viewport to zoom into selected area")
-                    .clicked()
+                if cad_icon_button(
+                    ui,
+                    CadToolIcon::ZoomWindow,
+                    zoom_win_active,
+                    "Zoom Window (W): drag a rectangle in viewport to zoom into selected area",
+                )
+                .clicked()
                 {
                     self.state.zoom_window_start = None;
                     self.state.interaction_mode = if zoom_win_active {
@@ -677,17 +744,45 @@ impl eframe::App for HavexApp {
                         InteractionMode::ZoomWindow
                     };
                 }
-                if ui.button("Evict Hidden VRAM").clicked() {
-                    self.state.evict_hidden_vram();
-                }
-                if ui
-                    .selectable_label(self.state.show_pivot_axis, "XYZ Axis (Shift+A)")
-                    .on_hover_text(
-                        "Shift+A: toggle XYZ axis | C: set 3D rotation pivot at cursor (vertex-priority snap)",
-                    )
-                    .clicked()
+                if cad_icon_button(
+                    ui,
+                    CadToolIcon::XyzAxis,
+                    self.state.show_pivot_axis,
+                    "XYZ Axis (Shift+A): toggle XYZ axis | C: set 3D rotation pivot at cursor (vertex-priority snap)",
+                )
+                .clicked()
                 {
                     self.state.show_pivot_axis = !self.state.show_pivot_axis;
+                }
+                let ann_count = self.state.total_annotation_count();
+                let ann_status = if self.state.show_annotations {
+                    "ON"
+                } else {
+                    "OFF"
+                };
+                let ann_tooltip = if ann_count > 0 {
+                    format!(
+                        "Annotation: {ann_status} ({ann_count})\nON/OFF tampilan Annotation DXF (AcadAnnotative, MTEXT, DIMENSION, MLEADER, ATTRIB, layer/style annotation); entitas TEXT biasa tetap terpisah"
+                    )
+                } else {
+                    format!(
+                        "Annotation: {ann_status}\nON/OFF tampilan Annotation DXF (AcadAnnotative, MTEXT, DIMENSION, MLEADER, ATTRIB, layer/style annotation); entitas TEXT biasa tetap terpisah"
+                    )
+                };
+                if cad_icon_button(
+                    ui,
+                    CadToolIcon::Annotation,
+                    self.state.show_annotations,
+                    &ann_tooltip,
+                )
+                .clicked()
+                {
+                    self.state.show_annotations = !self.state.show_annotations;
+                }
+
+                ui.separator();
+                if ui.button("Evict Hidden VRAM").clicked() {
+                    self.state.evict_hidden_vram();
                 }
 
                 ui.separator();
@@ -814,7 +909,11 @@ impl eframe::App for HavexApp {
         let layer_action = viewer.layer_action;
         self.viewport_output = viewer.viewport_output;
         self.handle_layer_action(layer_action);
+        self.handle_drag_and_drop(&ctx);
         self.show_dgn_import_modal(&ctx);
+        self.show_dxf_import_group_modal(&ctx);
+        self.show_group_dialog_modal(&ctx);
+        self.show_build_tin_dialog_modal(&ctx);
 
         ctx.request_repaint();
     }
@@ -827,8 +926,198 @@ fn is_dgn_path(path: &std::path::Path) -> bool {
 }
 
 impl HavexApp {
+    fn handle_drag_and_drop(&mut self, ctx: &egui::Context) {
+        let is_hovering = ctx.input(|i| !i.raw.hovered_files.is_empty());
+        if is_hovering {
+            let rect = ctx.content_rect();
+            let painter = ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::unique("havex_file_drop_overlay"),
+            ));
+            painter.rect_filled(rect, 0.0, Color32::from_black_alpha(150));
+            painter.rect_stroke(
+                rect.shrink(12.0),
+                6.0,
+                egui::Stroke::new(2.0, Color32::from_rgb(100, 180, 255)),
+                egui::StrokeKind::Inside,
+            );
+            painter.text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "Drop .dgn (Import CAD Group) or .dxf (Choose CAD Group)",
+                egui::FontId::proportional(20.0),
+                Color32::WHITE,
+            );
+        }
+
+        let dropped: Vec<std::path::PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .map(|f| f.path().to_path_buf())
+                .collect()
+        });
+        if !dropped.is_empty() {
+            self.state.handle_dropped_files(dropped);
+        }
+    }
+
+    fn show_dxf_import_group_modal(&mut self, ctx: &egui::Context) {
+        let mut submit: Option<(Vec<std::path::PathBuf>, String)> = None;
+        let mut close_modal = false;
+
+        let existing_groups: Vec<String> = self
+            .state
+            .ordered_cad_groups()
+            .into_iter()
+            .map(|(g, _)| g)
+            .collect();
+
+        if let Some(dialog) = self.state.dxf_import_group_dialog.as_mut() {
+            if existing_groups.is_empty() {
+                dialog.create_new_group = true;
+            } else if !dialog.create_new_group
+                && !existing_groups.iter().any(|g| g == &dialog.selected_group)
+            {
+                dialog.selected_group = existing_groups[0].clone();
+            }
+
+            let first_name = dialog
+                .paths
+                .first()
+                .and_then(|p| p.file_name())
+                .and_then(|s| s.to_str())
+                .unwrap_or("drawing.dxf");
+            let file_summary = if dialog.paths.len() > 1 {
+                format!("{first_name} (+{} more)", dialog.paths.len() - 1)
+            } else {
+                first_name.to_string()
+            };
+
+            let mut open = true;
+            egui::Window::new("Import DXF into CAD Group")
+                .id(egui::Id::unique("havex_dxf_import_group_modal"))
+                .order(egui::Order::Foreground)
+                .default_pos(ctx.content_rect().center())
+                .pivot(egui::Align2::CENTER_CENTER)
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .default_width(340.0)
+                .show(ctx, |ui| {
+                    ui.small(format!("File: {file_summary}"));
+                    ui.add_space(4.0);
+
+                    let mut enter_pressed = false;
+
+                    if existing_groups.is_empty() {
+                        ui.label("New CAD group:");
+                        let grp_edit = ui.add(
+                            egui::TextEdit::singleline(&mut dialog.new_group_name)
+                                .hint_text("Type new CAD group name...")
+                                .desired_width(f32::INFINITY),
+                        );
+                        if grp_edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            enter_pressed = true;
+                        }
+                    } else {
+                        ui.label("Target CAD group:");
+                        let selected_lbl = if dialog.create_new_group {
+                            "+ New Group..."
+                        } else {
+                            dialog.selected_group.as_str()
+                        };
+                        egui::ComboBox::from_id_salt("dxf_drop_cad_group_combo")
+                            .width(ui.available_width())
+                            .selected_text(selected_lbl)
+                            .show_ui(ui, |ui| {
+                                for g in &existing_groups {
+                                    if ui
+                                        .selectable_label(
+                                            !dialog.create_new_group && dialog.selected_group == *g,
+                                            g,
+                                        )
+                                        .clicked()
+                                    {
+                                        dialog.create_new_group = false;
+                                        dialog.selected_group = g.clone();
+                                    }
+                                }
+                                ui.separator();
+                                if ui
+                                    .selectable_label(dialog.create_new_group, "+ New Group...")
+                                    .clicked()
+                                {
+                                    dialog.create_new_group = true;
+                                }
+                            });
+                        if dialog.create_new_group {
+                            let grp_edit = ui.add(
+                                egui::TextEdit::singleline(&mut dialog.new_group_name)
+                                    .hint_text("Type new CAD group name...")
+                                    .desired_width(f32::INFINITY),
+                            );
+                            if grp_edit.lost_focus()
+                                && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                            {
+                                enter_pressed = true;
+                            }
+                        }
+                    }
+
+                    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        close_modal = true;
+                    }
+
+                    if let Some(ref err) = dialog.error {
+                        ui.label(RichText::new(err).color(Color32::from_rgb(245, 110, 110)));
+                    }
+
+                    let target_group = if dialog.create_new_group {
+                        dialog.new_group_name.trim().to_string()
+                    } else {
+                        dialog.selected_group.trim().to_string()
+                    };
+                    let can_submit = !target_group.is_empty();
+
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(can_submit, egui::Button::new("Import"))
+                            .clicked()
+                            || (enter_pressed && can_submit)
+                        {
+                            submit = Some((dialog.paths.clone(), target_group));
+                        }
+                        if ui.button("Cancel").clicked() {
+                            close_modal = true;
+                        }
+                    });
+                });
+
+            if !open {
+                close_modal = true;
+            }
+        }
+
+        if let Some((paths, group_name)) = submit {
+            match self.state.confirm_dxf_import_group(paths, &group_name) {
+                Ok(_) => {
+                    self.state.dxf_import_group_dialog = None;
+                }
+                Err(err) => {
+                    if let Some(dialog) = self.state.dxf_import_group_dialog.as_mut() {
+                        dialog.error = Some(err.to_string());
+                    }
+                }
+            }
+        } else if close_modal {
+            self.state.dxf_import_group_dialog = None;
+        }
+    }
+
     fn show_dgn_import_modal(&mut self, ctx: &egui::Context) {
-        let mut do_import: Option<(std::path::PathBuf, Vec<String>)> = None;
+        let mut do_import: Option<(std::path::PathBuf, Vec<String>, Option<String>)> = None;
         let mut close_modal = false;
 
         if let Some(modal) = self.state.dgn_import_modal.as_mut() {
@@ -839,9 +1128,15 @@ impl HavexApp {
                 .unwrap_or("design.dgn")
                 .to_string();
             let [ox, oy, oz] = modal.summary.origin;
+            let target_group = modal.target_group.clone();
 
             let mut open = true;
+            let modal_id = egui::Id::unique("havex_dgn_import_modal");
             egui::Window::new(format!("Import MineScape .dgn — {file_label}"))
+                .id(modal_id)
+                .order(egui::Order::Foreground)
+                .default_pos(ctx.content_rect().center())
+                .pivot(egui::Align2::CENTER_CENTER)
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(true)
@@ -850,7 +1145,15 @@ impl HavexApp {
                     ui.small(format!(
                         "Design Origin (UTM): E={ox:.3} m, N={oy:.3} m, Z={oz:.3} m"
                     ));
-                    ui.small("Selected layers will be imported into CAD Layers.");
+                    if let Some(ref grp) = target_group {
+                        ui.small(format!(
+                            "Selected layers will be merged into group '{grp}'."
+                        ));
+                    } else {
+                        ui.small(format!(
+                            "Selected layers will be imported as group '{file_label}' under CAD Layers."
+                        ));
+                    }
                     ui.horizontal(|ui| {
                         if ui.small_button("Select All").clicked() {
                             modal.selected.fill(true);
@@ -895,6 +1198,13 @@ impl HavexApp {
                         .map(|(l, _)| l.name.clone())
                         .collect();
 
+                    if selected_names.len() > crate::state::DGN_AUTO_COLD_LAYER_THRESHOLD {
+                        ui.small(format!(
+                            "Selecting >{} layers: layers will start hidden (on-demand) to save RAM — check layers in Layer Tree to display.",
+                            crate::state::DGN_AUTO_COLD_LAYER_THRESHOLD
+                        ));
+                    }
+
                     ui.horizontal(|ui| {
                         if ui
                             .add_enabled(
@@ -906,7 +1216,8 @@ impl HavexApp {
                             )
                             .clicked()
                         {
-                            do_import = Some((modal.path.clone(), selected_names));
+                            do_import =
+                                Some((modal.path.clone(), selected_names, target_group.clone()));
                             close_modal = true;
                         }
                         if ui.button("Cancel").clicked() {
@@ -923,14 +1234,425 @@ impl HavexApp {
         if close_modal {
             self.state.dgn_import_modal = None;
         }
-        if let Some((path, layers)) = do_import {
-            if let Err(err) = self.state.import_dgn_cad_layers(&path, &layers) {
+        if let Some((path, layers, target_group)) = do_import {
+            if let Err(err) =
+                self.state
+                    .import_dgn_cad_layers_into_group(&path, &layers, target_group.as_deref())
+            {
                 self.state.last_error = Some(err.to_string());
-            } else {
-                let _ = self
-                    .state
-                    .fit_camera_to_visible(self.viewport_output.aspect);
             }
+        }
+    }
+
+    fn show_group_dialog_modal(&mut self, ctx: &egui::Context) {
+        let mut submit: Option<(GroupDialogMode, String)> = None;
+        let mut close_modal = false;
+
+        if let Some(dialog) = self.state.group_dialog.as_mut() {
+            let (title, action_label) = match &dialog.mode {
+                GroupDialogMode::Create {
+                    domain: GroupDomain::Cad,
+                } => ("New CAD Group", "Create"),
+                GroupDialogMode::Create {
+                    domain: GroupDomain::Surface,
+                } => ("New Surface Group", "Create"),
+                GroupDialogMode::Rename {
+                    domain: GroupDomain::Cad,
+                    ..
+                } => ("Rename CAD Group", "Rename"),
+                GroupDialogMode::Rename {
+                    domain: GroupDomain::Surface,
+                    ..
+                } => ("Rename Surface Group", "Rename"),
+            };
+
+            let mut open = true;
+            egui::Window::new(title)
+                .id(egui::Id::unique("havex_group_dialog_modal"))
+                .order(egui::Order::Foreground)
+                .default_pos(ctx.content_rect().center())
+                .pivot(egui::Align2::CENTER_CENTER)
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .default_width(300.0)
+                .show(ctx, |ui| {
+                    ui.label("Group name:");
+                    let edit = ui.add(
+                        egui::TextEdit::singleline(&mut dialog.input_name)
+                            .desired_width(f32::INFINITY),
+                    );
+                    if !edit.has_focus() {
+                        edit.request_focus();
+                    }
+                    let enter_pressed =
+                        edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        close_modal = true;
+                    }
+
+                    if let Some(ref err) = dialog.error {
+                        ui.label(RichText::new(err).color(Color32::from_rgb(245, 110, 110)));
+                    }
+
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        let can_submit = !dialog.input_name.trim().is_empty();
+                        if ui
+                            .add_enabled(can_submit, egui::Button::new(action_label))
+                            .clicked()
+                            || (enter_pressed && can_submit)
+                        {
+                            submit = Some((dialog.mode.clone(), dialog.input_name.clone()));
+                        }
+                        if ui.button("Cancel").clicked() {
+                            close_modal = true;
+                        }
+                    });
+                });
+
+            if !open {
+                close_modal = true;
+            }
+        }
+
+        if let Some((mode, name)) = submit {
+            let res = match mode {
+                GroupDialogMode::Create {
+                    domain: GroupDomain::Cad,
+                } => self.state.create_cad_group(&name),
+                GroupDialogMode::Create {
+                    domain: GroupDomain::Surface,
+                } => self.state.create_surface_group(&name),
+                GroupDialogMode::Rename {
+                    domain: GroupDomain::Cad,
+                    old_name,
+                } => self.state.rename_cad_group(&old_name, &name),
+                GroupDialogMode::Rename {
+                    domain: GroupDomain::Surface,
+                    old_name,
+                } => self.state.rename_surface_group(&old_name, &name),
+            };
+            match res {
+                Ok(_) => {
+                    self.state.group_dialog = None;
+                }
+                Err(err) => {
+                    if let Some(dialog) = self.state.group_dialog.as_mut() {
+                        dialog.error = Some(err.to_string());
+                    }
+                }
+            }
+        } else if close_modal {
+            self.state.group_dialog = None;
+        }
+    }
+
+    fn show_build_tin_dialog_modal(&mut self, ctx: &egui::Context) {
+        let mut submit: Option<(String, String, String)> = None;
+        let mut close_modal = false;
+
+        let existing_groups: Vec<String> = self
+            .state
+            .ordered_surface_groups()
+            .into_iter()
+            .map(|(g, _)| g)
+            .collect();
+
+        if let Some(dialog) = self.state.build_tin_dialog.as_mut() {
+            if existing_groups.is_empty() {
+                dialog.create_new_group = true;
+            } else if !dialog.create_new_group
+                && !existing_groups.iter().any(|g| g == &dialog.selected_group)
+            {
+                dialog.selected_group = existing_groups[0].clone();
+            }
+
+            let mut open = true;
+            egui::Window::new("Build TIN Surface")
+                .id(egui::Id::unique("havex_build_tin_dialog_modal"))
+                .order(egui::Order::Foreground)
+                .default_pos(ctx.content_rect().center())
+                .pivot(egui::Align2::CENTER_CENTER)
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .default_width(340.0)
+                .show(ctx, |ui| {
+                    ui.small(format!("Source CAD Layer: {}", dialog.source_layer_name));
+                    ui.add_space(4.0);
+
+                    let mut enter_pressed = false;
+
+                    if existing_groups.is_empty() {
+                        ui.label("New surface group:");
+                        let grp_edit = ui.add(
+                            egui::TextEdit::singleline(&mut dialog.new_group_name)
+                                .hint_text("Type new surface group name...")
+                                .desired_width(f32::INFINITY),
+                        );
+                        if grp_edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            enter_pressed = true;
+                        }
+                    } else {
+                        ui.label("Surface group:");
+                        let selected_lbl = if dialog.create_new_group {
+                            "+ New Group..."
+                        } else {
+                            dialog.selected_group.as_str()
+                        };
+                        egui::ComboBox::from_id_salt("build_tin_surface_group_combo")
+                            .width(ui.available_width())
+                            .selected_text(selected_lbl)
+                            .show_ui(ui, |ui| {
+                                for g in &existing_groups {
+                                    if ui
+                                        .selectable_label(
+                                            !dialog.create_new_group && dialog.selected_group == *g,
+                                            g,
+                                        )
+                                        .clicked()
+                                    {
+                                        dialog.create_new_group = false;
+                                        dialog.selected_group = g.clone();
+                                    }
+                                }
+                                ui.separator();
+                                if ui
+                                    .selectable_label(dialog.create_new_group, "+ New Group...")
+                                    .clicked()
+                                {
+                                    dialog.create_new_group = true;
+                                }
+                            });
+                        if dialog.create_new_group {
+                            let grp_edit = ui.add(
+                                egui::TextEdit::singleline(&mut dialog.new_group_name)
+                                    .hint_text("Type new surface group name...")
+                                    .desired_width(f32::INFINITY),
+                            );
+                            if grp_edit.lost_focus()
+                                && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                            {
+                                enter_pressed = true;
+                            }
+                        }
+                    }
+
+                    ui.add_space(4.0);
+                    ui.label("Surface name:");
+                    let surf_edit = ui.add(
+                        egui::TextEdit::singleline(&mut dialog.surface_name)
+                            .hint_text("Type surface name...")
+                            .desired_width(f32::INFINITY),
+                    );
+                    if surf_edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        enter_pressed = true;
+                    }
+
+                    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        close_modal = true;
+                    }
+
+                    if let Some(ref err) = dialog.error {
+                        ui.label(RichText::new(err).color(Color32::from_rgb(245, 110, 110)));
+                    }
+
+                    let target_group = if dialog.create_new_group {
+                        dialog.new_group_name.trim().to_string()
+                    } else {
+                        dialog.selected_group.trim().to_string()
+                    };
+                    let target_surface = dialog.surface_name.trim().to_string();
+                    let can_submit = !target_group.is_empty() && !target_surface.is_empty();
+
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(can_submit, egui::Button::new("Build TIN"))
+                            .clicked()
+                            || (enter_pressed && can_submit)
+                        {
+                            submit =
+                                Some((dialog.cad_layer_id.clone(), target_surface, target_group));
+                        }
+                        if ui.button("Cancel").clicked() {
+                            close_modal = true;
+                        }
+                    });
+                });
+
+            if !open {
+                close_modal = true;
+            }
+        }
+
+        if let Some((cad_id, surf_name, group_name)) = submit {
+            match self.state.build_surface_from_cad_layer_with_options(
+                &cad_id,
+                &surf_name,
+                &group_name,
+            ) {
+                Ok(_) => {
+                    self.state.build_tin_dialog = None;
+                }
+                Err(err) => {
+                    if let Some(dialog) = self.state.build_tin_dialog.as_mut() {
+                        dialog.error = Some(err.to_string());
+                    }
+                }
+            }
+        } else if close_modal {
+            self.state.build_tin_dialog = None;
+        }
+    }
+}
+
+/// Compact 1:1 CAD toolbar icon identifiers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CadToolIcon {
+    FitExtents,
+    TopView,
+    ZoomWindow,
+    XyzAxis,
+    Annotation,
+}
+
+/// Square 1:1 CAD-style icon button matching the current toolbar button height.
+fn cad_icon_button(
+    ui: &mut egui::Ui,
+    icon: CadToolIcon,
+    selected: bool,
+    tooltip: &str,
+) -> egui::Response {
+    let side = ui.spacing().interact_size.y.max(20.0);
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(side, side), egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        let visuals = ui.style().interact_selectable(&response, selected);
+        let bg_fill = if selected {
+            visuals.bg_fill
+        } else if response.hovered() {
+            visuals.weak_bg_fill
+        } else {
+            Color32::TRANSPARENT
+        };
+        let border = if selected || response.hovered() {
+            visuals.bg_stroke
+        } else {
+            egui::Stroke::new(0.5, ui.visuals().widgets.noninteractive.bg_stroke.color)
+        };
+        ui.painter().rect(
+            rect,
+            visuals.corner_radius,
+            bg_fill,
+            border,
+            egui::StrokeKind::Inside,
+        );
+        paint_cad_icon(
+            ui.painter(),
+            rect.shrink(3.5),
+            icon,
+            visuals.fg_stroke.color,
+            selected,
+        );
+    }
+    response.on_hover_text(tooltip)
+}
+
+fn paint_cad_icon(
+    painter: &egui::Painter,
+    r: egui::Rect,
+    icon: CadToolIcon,
+    fg: Color32,
+    selected: bool,
+) {
+    let stroke = egui::Stroke::new(1.35, fg);
+    let w = r.width();
+    let h = r.height();
+    let p = |nx: f32, ny: f32| egui::pos2(r.left() + nx * w, r.top() + ny * h);
+
+    match icon {
+        CadToolIcon::FitExtents => {
+            // 4 corner brackets + center target square
+            let arm = 0.28;
+            // Top-left
+            painter.line_segment([p(0.0, arm), p(0.0, 0.0)], stroke);
+            painter.line_segment([p(0.0, 0.0), p(arm, 0.0)], stroke);
+            // Top-right
+            painter.line_segment([p(1.0 - arm, 0.0), p(1.0, 0.0)], stroke);
+            painter.line_segment([p(1.0, 0.0), p(1.0, arm)], stroke);
+            // Bottom-left
+            painter.line_segment([p(0.0, 1.0 - arm), p(0.0, 1.0)], stroke);
+            painter.line_segment([p(0.0, 1.0), p(arm, 1.0)], stroke);
+            // Bottom-right
+            painter.line_segment([p(1.0 - arm, 1.0), p(1.0, 1.0)], stroke);
+            painter.line_segment([p(1.0, 1.0), p(1.0, 1.0 - arm)], stroke);
+            // Center box
+            let c = egui::Rect::from_min_max(p(0.35, 0.35), p(0.65, 0.65));
+            painter.rect_filled(c, 1.0, fg);
+        }
+        CadToolIcon::TopView => {
+            // Isometric cube with highlighted top face
+            let top = p(0.50, 0.02);
+            let right_top = p(0.95, 0.26);
+            let center = p(0.50, 0.50);
+            let left_top = p(0.05, 0.26);
+            let right_bot = p(0.95, 0.74);
+            let bottom = p(0.50, 0.98);
+            let left_bot = p(0.05, 0.74);
+
+            let top_fill = Color32::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), 150);
+            painter.add(egui::Shape::convex_polygon(
+                vec![top, right_top, center, left_top],
+                top_fill,
+                egui::Stroke::NONE,
+            ));
+            let outline = egui::Stroke::new(1.15, fg);
+            painter.line_segment([top, right_top], outline);
+            painter.line_segment([right_top, right_bot], outline);
+            painter.line_segment([right_bot, bottom], outline);
+            painter.line_segment([bottom, left_bot], outline);
+            painter.line_segment([left_bot, left_top], outline);
+            painter.line_segment([left_top, top], outline);
+            painter.line_segment([left_top, center], outline);
+            painter.line_segment([right_top, center], outline);
+            painter.line_segment([center, bottom], outline);
+        }
+        CadToolIcon::ZoomWindow => {
+            // Selection box (upper-left) + magnifying glass (lower-right)
+            let box_rect = egui::Rect::from_min_max(p(0.0, 0.0), p(0.72, 0.72));
+            painter.rect_stroke(
+                box_rect,
+                1.0,
+                egui::Stroke::new(1.1, fg),
+                egui::StrokeKind::Inside,
+            );
+            let lens_center = p(0.64, 0.64);
+            let lens_r = w.min(h) * 0.22;
+            painter.circle_stroke(lens_center, lens_r, egui::Stroke::new(1.3, fg));
+            let handle_start =
+                egui::pos2(lens_center.x + lens_r * 0.72, lens_center.y + lens_r * 0.72);
+            painter.line_segment([handle_start, p(1.0, 1.0)], egui::Stroke::new(1.6, fg));
+        }
+        CadToolIcon::XyzAxis => {
+            // Classic CAD RGB XYZ triad
+            let alpha = if selected { 255 } else { 190 };
+            let col_x = Color32::from_rgba_unmultiplied(240, 92, 92, alpha);
+            let col_y = Color32::from_rgba_unmultiplied(92, 215, 118, alpha);
+            let col_z = Color32::from_rgba_unmultiplied(92, 165, 255, alpha);
+            let origin = p(0.32, 0.68);
+            painter.line_segment([origin, p(0.32, 0.06)], egui::Stroke::new(1.6, col_z));
+            painter.line_segment([origin, p(0.94, 0.68)], egui::Stroke::new(1.6, col_x));
+            painter.line_segment([origin, p(0.06, 0.94)], egui::Stroke::new(1.6, col_y));
+            painter.circle_filled(origin, 1.6, fg);
+        }
+        CadToolIcon::Annotation => {
+            // Crisp CAD annotation 'A' with callout underline
+            let a_stroke = egui::Stroke::new(1.4, fg);
+            painter.line_segment([p(0.20, 0.76), p(0.50, 0.08)], a_stroke);
+            painter.line_segment([p(0.50, 0.08), p(0.80, 0.76)], a_stroke);
+            painter.line_segment([p(0.31, 0.54), p(0.69, 0.54)], a_stroke);
+            painter.line_segment([p(0.10, 0.94), p(0.90, 0.94)], egui::Stroke::new(1.3, fg));
         }
     }
 }
@@ -941,7 +1663,8 @@ pub fn run_desktop_app() -> Result<(), eframe::Error> {
         viewport: egui::ViewportBuilder::default()
             .with_title("Havex — 3D Mining Spatial Engine (v0.1)")
             .with_inner_size([1440.0, 900.0])
-            .with_min_inner_size([960.0, 600.0]),
+            .with_min_inner_size([960.0, 600.0])
+            .with_drag_and_drop(true),
         renderer: eframe::Renderer::Wgpu,
         wgpu_options: egui_wgpu::WgpuConfiguration::default(),
         ..Default::default()

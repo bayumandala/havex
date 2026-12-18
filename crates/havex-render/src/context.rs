@@ -1,8 +1,9 @@
 use crate::camera::{Camera64, CameraUniform};
 use crate::chunk::MeshVertex;
 use crate::error::RenderError;
-use crate::line_gpu::{LineDrawStats, LineLayerManager, LineUniform, LineVertex};
+use crate::line_gpu::{LineDrawStats, LineLayerManager, LineSegment, LineUniform};
 use crate::mesh_gpu::{MeshDrawStats, MeshLayerManager};
+use crate::point_gpu::{PointDrawStats, PointInstance, PointLayerManager};
 use wgpu::util::DeviceExt;
 
 /// Embedded WGSL source for filled TIN meshes (flat `dpdx`/`dpdy`, hypsometric, overdig).
@@ -10,6 +11,9 @@ pub const MESH_SHADER_WGSL: &str = include_str!("shaders/mesh.wgsl");
 
 /// Embedded WGSL source for line overlays (wireframe, breaklines, contours, boundaries).
 pub const LINE_SHADER_WGSL: &str = include_str!("shaders/line.wgsl");
+
+/// Embedded WGSL source for 16-byte instanced survey point markers.
+pub const POINT_SHADER_WGSL: &str = include_str!("shaders/point.wgsl");
 
 /// Standard reverse-Z depth texture format (`Depth32Float`, `DEC-011`).
 pub const REVERSE_Z_DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
@@ -124,6 +128,7 @@ pub fn create_reverse_z_depth_texture(
 pub struct FrameRenderStats {
     pub mesh: MeshDrawStats,
     pub lines: LineDrawStats,
+    pub points: PointDrawStats,
 }
 
 /// Core `wgpu` pipelines and shared uniform layouts for Havex 3D rendering.
@@ -141,6 +146,7 @@ pub struct RenderPipelines {
     pub line_bind_group: wgpu::BindGroup,
     pub mesh_pipeline: wgpu::RenderPipeline,
     pub line_pipeline: wgpu::RenderPipeline,
+    pub point_pipeline: wgpu::RenderPipeline,
 }
 
 impl RenderPipelines {
@@ -302,7 +308,7 @@ impl RenderPipelines {
                 module: &line_shader,
                 entry_point: Some("vs_main"),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[Some(LineVertex::desc())],
+                buffers: &[Some(LineSegment::desc())],
             },
             fragment: Some(wgpu::FragmentState {
                 module: &line_shader,
@@ -315,7 +321,52 @@ impl RenderPipelines {
                 })],
             }),
             primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::LineList,
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                unclipped_depth: false,
+                polygon_mode: wgpu::PolygonMode::Fill,
+                conservative: false,
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: REVERSE_Z_DEPTH_FORMAT,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(REVERSE_Z_COMPARE),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let point_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("havex-point-shader"),
+            source: wgpu::ShaderSource::Wgsl(POINT_SHADER_WGSL.into()),
+        });
+
+        let point_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("havex-point-pipeline"),
+            layout: Some(&line_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &point_shader,
+                entry_point: Some("vs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[Some(PointInstance::desc())],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &point_shader,
+                entry_point: Some("fs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: color_format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
                 strip_index_format: None,
                 front_face: wgpu::FrontFace::Ccw,
                 cull_mode: None,
@@ -346,6 +397,7 @@ impl RenderPipelines {
             line_bind_group,
             mesh_pipeline,
             line_pipeline,
+            point_pipeline,
         }
     }
 
@@ -376,6 +428,38 @@ impl RenderPipelines {
         mesh_manager: &MeshLayerManager,
         line_manager: &LineLayerManager,
     ) -> Result<FrameRenderStats, RenderError> {
+        self.render_scene_with_points(
+            queue,
+            encoder,
+            color_view,
+            depth_view,
+            camera,
+            viewport_width,
+            viewport_height,
+            clear_color,
+            mesh_manager,
+            line_manager,
+            None,
+        )
+    }
+
+    /// Render filled TIN meshes, line overlays, and optional 16-byte instanced point clouds
+    /// into `(color_view, depth_view)` using reverse-Z.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_scene_with_points(
+        &self,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        color_view: &wgpu::TextureView,
+        depth_view: &wgpu::TextureView,
+        camera: &Camera64,
+        viewport_width: u32,
+        viewport_height: u32,
+        clear_color: wgpu::Color,
+        mesh_manager: &MeshLayerManager,
+        line_manager: &LineLayerManager,
+        point_manager: Option<&PointLayerManager>,
+    ) -> Result<FrameRenderStats, RenderError> {
         if viewport_width == 0 || viewport_height == 0 {
             return Err(RenderError::InvalidViewport {
                 width: viewport_width,
@@ -384,6 +468,12 @@ impl RenderPipelines {
         }
         let aspect = f64::from(viewport_width) / f64::from(viewport_height);
         self.update_camera(queue, camera, aspect)?;
+        let line_uniform = LineUniform::with_viewport(viewport_width, viewport_height);
+        queue.write_buffer(
+            &self.line_uniform_buffer,
+            0,
+            bytemuck::bytes_of(&line_uniform),
+        );
         let frustum = camera.frustum_f64(aspect)?;
 
         let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -419,9 +509,19 @@ impl RenderPipelines {
         render_pass.set_bind_group(1, &self.line_bind_group, &[]);
         let line_stats = line_manager.draw_visible(&mut render_pass, &frustum);
 
+        let point_stats = if let Some(pm) = point_manager {
+            render_pass.set_pipeline(&self.point_pipeline);
+            render_pass.set_bind_group(0, &self.camera_bind_group, &[]);
+            render_pass.set_bind_group(1, &self.line_bind_group, &[]);
+            pm.draw_visible(&mut render_pass, &frustum, camera)
+        } else {
+            PointDrawStats::default()
+        };
+
         Ok(FrameRenderStats {
             mesh: mesh_stats,
             lines: line_stats,
+            points: point_stats,
         })
     }
 }

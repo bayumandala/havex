@@ -45,7 +45,7 @@ pub use predicates::{
 };
 pub use primitives::{
     boundary_polygons_overlap_2d, BoundaryFeature, BoundaryPolygon, PointCloud, Polyline3D,
-    RawTriangleMesh, StringSet, TextAnnotation,
+    RawTriangleMesh, StringSet, TextAnnotation, TextKind,
 };
 pub use raycast::{
     pick_boundary_2d, pick_boundary_nearest_2d, pick_vertical, ray_intersects_aabb_3d_local,

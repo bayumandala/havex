@@ -70,11 +70,29 @@ impl ColorMode {
     }
 }
 
+/// Micro reverse-Z depth bias step per display-order rank for coplanar TIN meshes.
+/// Kept well below [`crate::line_gpu::LineUniform`]'s `1e-4` bias so lines/contours stay on top.
+pub const MESH_ORDER_DEPTH_BIAS_STEP: f32 = 2e-7;
+
+/// Upper cap on reverse-Z depth bias for display-ordered TIN meshes.
+pub const MAX_MESH_ORDER_DEPTH_BIAS: f32 = 2e-5;
+
+/// Compute reverse-Z micro depth bias (`>= 0.0`) from a mesh layer's display-order rank.
+#[inline]
+pub fn mesh_depth_bias_for_order(draw_order: i32) -> f32 {
+    if draw_order <= 0 {
+        0.0
+    } else {
+        ((draw_order as f32) * MESH_ORDER_DEPTH_BIAS_STEP).min(MAX_MESH_ORDER_DEPTH_BIAS)
+    }
+}
+
 /// GPU material uniform uploaded per mesh chunk (64 bytes, 16-byte aligned).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 pub struct MeshMaterialUniform {
     pub solid_color: [f32; 4],
+    /// `[chunk_dx, chunk_dy, chunk_dz, reverse_z_depth_bias]`.
     pub chunk_offset_rtc: [f32; 4],
     /// `[z_min_rtc, z_max_rtc, tolerance_m, max_abs_dev_m]`.
     pub params: [f32; 4],
@@ -89,6 +107,23 @@ impl MeshMaterialUniform {
         shading_mode: ShadingMode,
         chunk_offset_rtc: [f32; 3],
         project_origin_z: f64,
+    ) -> Self {
+        Self::build_with_bias(
+            color_mode,
+            shading_mode,
+            chunk_offset_rtc,
+            project_origin_z,
+            0.0,
+        )
+    }
+
+    /// Build a GPU uniform including a reverse-Z micro depth bias for coplanar tie-breaking.
+    pub fn build_with_bias(
+        color_mode: ColorMode,
+        shading_mode: ShadingMode,
+        chunk_offset_rtc: [f32; 3],
+        project_origin_z: f64,
+        depth_bias: f32,
     ) -> Self {
         let (solid_color, params) = match color_mode {
             ColorMode::Solid(rgba) => (rgba, [0.0, 1.0, 0.15, 1.0]),
@@ -115,7 +150,7 @@ impl MeshMaterialUniform {
                 chunk_offset_rtc[0],
                 chunk_offset_rtc[1],
                 chunk_offset_rtc[2],
-                0.0,
+                depth_bias,
             ],
             params,
             flags: [color_mode.mode_id(), shading_mode.as_u32(), 0, 0],
@@ -141,6 +176,8 @@ pub struct GpuMeshChunk {
 pub struct MeshLayerEntry {
     pub layer_id: String,
     pub visible: bool,
+    /// Display-order rank (higher draws later with a micro reverse-Z depth bias for coplanar ties).
+    pub draw_order: i32,
     pub color_mode: ColorMode,
     pub shading_mode: ShadingMode,
     pub project_origin_z: f64,
@@ -219,12 +256,16 @@ impl MeshLayerManager {
         shading_mode: ShadingMode,
     ) {
         let id = layer_id.into();
-        let prev_uploads = self.layers.get(&id).map_or(0, |e| e.upload_count);
+        let (prev_uploads, prev_order) = self
+            .layers
+            .get(&id)
+            .map_or((0, 0), |e| (e.upload_count, e.draw_order));
         self.layers.insert(
             id.clone(),
             MeshLayerEntry {
                 layer_id: id,
                 visible,
+                draw_order: prev_order,
                 color_mode,
                 shading_mode,
                 project_origin_z,
@@ -250,6 +291,16 @@ impl MeshLayerManager {
             .ok_or_else(|| RenderError::LayerNotFound(layer_id.to_string()))?;
         entry.visible = visible;
         Ok(())
+    }
+
+    /// Update display-order rank without rebuilding vertex/index buffers (`mesh_dirty` stays false).
+    pub fn set_draw_order(&mut self, layer_id: &str, draw_order: i32) {
+        if let Some(entry) = self.layers.get_mut(layer_id) {
+            if entry.draw_order != draw_order {
+                entry.draw_order = draw_order;
+                entry.style_dirty = true;
+            }
+        }
     }
 
     /// Update shading/color style without rebuilding vertex/index buffers (`mesh_dirty` stays false).
@@ -329,11 +380,12 @@ impl MeshLayerManager {
                             contents: bytemuck::cast_slice(&chunk.indices),
                             usage: wgpu::BufferUsages::INDEX,
                         });
-                    let uniform = MeshMaterialUniform::build(
+                    let uniform = MeshMaterialUniform::build_with_bias(
                         entry.color_mode,
                         entry.shading_mode,
                         chunk.chunk_offset_rtc,
                         entry.project_origin_z,
+                        mesh_depth_bias_for_order(entry.draw_order),
                     );
                     let uniform_buffer =
                         device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -373,12 +425,14 @@ impl MeshLayerManager {
                 uploaded_layers += 1;
             } else if entry.style_dirty {
                 if let Some(gpu_chunks) = &entry.gpu_chunks {
+                    let depth_bias = mesh_depth_bias_for_order(entry.draw_order);
                     for chunk in gpu_chunks {
-                        let uniform = MeshMaterialUniform::build(
+                        let uniform = MeshMaterialUniform::build_with_bias(
                             entry.color_mode,
                             entry.shading_mode,
                             chunk.chunk_offset_rtc,
                             entry.project_origin_z,
+                            depth_bias,
                         );
                         queue.write_buffer(&chunk.uniform_buffer, 0, bytemuck::bytes_of(&uniform));
                     }
@@ -419,18 +473,26 @@ impl MeshLayerManager {
         (evicted, freed_bytes)
     }
 
-    /// Record indexed draw calls for all visible uploaded mesh chunks passing CPU frustum culling.
+    /// Record indexed draw calls for all visible uploaded mesh chunks passing CPU frustum culling,
+    /// ordered from lowest to highest `draw_order` (higher rank draws last with micro depth bias).
     pub fn draw_visible<'a>(
         &'a self,
         render_pass: &mut wgpu::RenderPass<'a>,
         frustum: &Frustum64,
     ) -> MeshDrawStats {
         let mut stats = MeshDrawStats::default();
+        let mut ordered: Vec<&MeshLayerEntry> = self
+            .layers
+            .values()
+            .filter(|e| e.visible && e.gpu_chunks.is_some())
+            .collect();
+        ordered.sort_by(|a, b| {
+            a.draw_order
+                .cmp(&b.draw_order)
+                .then_with(|| a.layer_id.cmp(&b.layer_id))
+        });
 
-        for entry in self.layers.values() {
-            if !entry.visible {
-                continue;
-            }
+        for entry in ordered {
             let Some(gpu_chunks) = &entry.gpu_chunks else {
                 continue;
             };

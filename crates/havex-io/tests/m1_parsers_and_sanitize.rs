@@ -535,3 +535,271 @@ fn sanitize_invalid_config_and_extreme_xy_quarantine() {
     assert_eq!(rep_xy.quarantined_points.len(), 1);
     assert_eq!(rep_xy.quarantined_points[0].reason, "xy_out_of_range");
 }
+
+#[test]
+fn dxf_distinguishes_plain_text_and_annotations() {
+    let dxf = "\
+0
+SECTION
+2
+ENTITIES
+0
+TEXT
+8
+PIT_TEXT
+7
+STANDARD
+10
+500100.0
+20
+9800100.0
+30
+50.0
+40
+2.5
+1
+PLAIN_LABEL
+0
+TEXT
+8
+PIT_TEXT
+7
+STANDARD
+10
+500110.0
+20
+9800110.0
+30
+50.0
+1
+ANNO_XDATA_ON
+1001
+AcadAnnotative
+1000
+AnnotativeData
+1002
+{
+1070
+1
+1070
+1
+1002
+}
+0
+TEXT
+8
+PIT_TEXT
+7
+STANDARD
+10
+500115.0
+20
+9800115.0
+30
+50.0
+1
+ANNO_XDATA_OFF
+1001
+AcadAnnotative
+1000
+AnnotativeData
+1002
+{
+1070
+1
+1070
+0
+1002
+}
+0
+MTEXT
+8
+PIT_TEXT
+10
+500120.0
+20
+9800120.0
+30
+55.0
+1
+{\\fArial|b1;MULTI LINE}
+0
+DIMENSION
+8
+SURVEY
+10
+500100.0
+20
+9800100.0
+30
+50.0
+11
+500130.0
+21
+9800130.0
+31
+50.0
+42
+12.345
+1
+RL <>
+0
+MLEADER
+8
+SURVEY
+10
+500100.0
+20
+9800100.0
+30
+50.0
+12
+500140.0
+22
+9800140.0
+32
+52.0
+304
+BENCH CALLOUT
+0
+ATTRIB
+8
+BLOCKS
+10
+500150.0
+20
+9800150.0
+30
+53.0
+1
+BLK-08
+0
+TEXT
+8
+ANNO_ELEV
+7
+STANDARD
+10
+500160.0
+20
+9800160.0
+30
+60.0
+1
++60.0m
+0
+TEXT
+8
+GENERAL
+7
+Annotative
+10
+500170.0
+20
+9800170.0
+30
+61.0
+1
+STYLE_ANNO
+0
+ENDSEC
+0
+EOF
+";
+
+    let (data, report) = read_dxf_reader(Cursor::new(dxf), &DxfReadOptions::default()).unwrap();
+    assert_eq!(data.texts.len(), 9);
+    assert_eq!(report.total_texts_in, 9);
+
+    let find = |label: &str| {
+        data.texts
+            .iter()
+            .find(|t| t.text == label)
+            .unwrap_or_else(|| panic!("missing text '{label}'"))
+    };
+
+    assert_eq!(find("PLAIN_LABEL").kind, havex_geom::TextKind::Text);
+    assert_eq!(find("ANNO_XDATA_OFF").kind, havex_geom::TextKind::Text);
+    assert_eq!(find("ANNO_XDATA_ON").kind, havex_geom::TextKind::Annotation);
+    assert_eq!(find("MULTI LINE").kind, havex_geom::TextKind::Annotation);
+    assert_eq!(find("RL 12.35").kind, havex_geom::TextKind::Annotation);
+    assert_eq!(
+        find("RL 12.35").position,
+        Vec3::new(500130.0, 9800130.0, 50.0)
+    );
+    assert_eq!(find("BENCH CALLOUT").kind, havex_geom::TextKind::Annotation);
+    assert_eq!(
+        find("BENCH CALLOUT").position,
+        Vec3::new(500140.0, 9800140.0, 52.0)
+    );
+    assert_eq!(find("BLK-08").kind, havex_geom::TextKind::Annotation);
+    assert_eq!(find("+60.0m").kind, havex_geom::TextKind::Annotation);
+    assert_eq!(find("STYLE_ANNO").kind, havex_geom::TextKind::Annotation);
+}
+
+#[test]
+fn dxf_tables_layer_ltype_and_entity_style_overrides() {
+    let dxf = "0\nSECTION\n2\nTABLES\n\
+        0\nTABLE\n2\nLTYPE\n\
+        0\nLTYPE\n2\nPIT_DASH\n49\n12.0\n49\n-4.0\n49\n2.0\n49\n-4.0\n\
+        0\nENDTAB\n\
+        0\nTABLE\n2\nLAYER\n\
+        0\nLAYER\n2\nDESIGN_CREST\n62\n1\n370\n35\n6\nPIT_DASH\n\
+        0\nLAYER\n2\nHIDDEN_LAYER\n62\n-5\n370\n-3\n6\nDASHED\n\
+        0\nLAYER\n2\nTRUECOLOR_L\n62\n2\n420\n16744448\n370\n70\n6\nCONTINUOUS\n\
+        0\nENDTAB\n\
+        0\nENDSEC\n\
+        0\nSECTION\n2\nENTITIES\n\
+        0\nLINE\n8\nDESIGN_CREST\n62\n256\n370\n-1\n6\nBYLAYER\n\
+        10\n500000.0\n20\n9800000.0\n30\n100.0\n\
+        11\n500010.0\n21\n9800000.0\n31\n100.0\n\
+        0\nPOLYLINE\n8\nDESIGN_CREST\n70\n8\n62\n3\n370\n60\n6\nPIT_DASH\n48\n1.5\n\
+        0\nVERTEX\n10\n500000.0\n20\n9800010.0\n30\n105.0\n\
+        0\nVERTEX\n10\n500020.0\n20\n9800010.0\n30\n105.0\n\
+        0\nSEQEND\n\
+        0\nENDSEC\n0\nEOF\n";
+
+    let (data, _report) = read_dxf_reader(Cursor::new(dxf), &DxfReadOptions::default()).unwrap();
+    assert_eq!(data.layer_styles.len(), 3);
+
+    let crest = &data.layer_styles["DESIGN_CREST"];
+    assert_eq!(crest.color, Some([1.0, 0.0, 0.0, 1.0]));
+    assert!((crest.lineweight_mm.unwrap() - 0.35).abs() < 1e-5);
+    assert!(!crest.is_off);
+    match &crest.linetype {
+        havex_io::LineTypePattern::Custom { name, elements_mm } => {
+            assert_eq!(name, "PIT_DASH");
+            assert_eq!(elements_mm, &[12.0, -4.0, 2.0, -4.0]);
+        }
+        other => panic!("expected custom PIT_DASH pattern, got {other:?}"),
+    }
+
+    let hidden = &data.layer_styles["HIDDEN_LAYER"];
+    assert!(hidden.is_off);
+    assert_eq!(hidden.color, Some([0.0, 0.0, 1.0, 1.0]));
+    assert_eq!(hidden.lineweight_mm, None);
+    assert_eq!(hidden.linetype, havex_io::LineTypePattern::Dashed);
+
+    let tc = &data.layer_styles["TRUECOLOR_L"];
+    // 16744448 = 0xFF8000 (orange)
+    let tc_col = tc.color.unwrap();
+    assert!((tc_col[0] - 1.0).abs() < 1e-4);
+    assert!((tc_col[1] - (128.0 / 255.0)).abs() < 1e-3);
+    assert!(tc_col[2] < 1e-4);
+    assert!((tc.lineweight_mm.unwrap() - 0.70).abs() < 1e-5);
+    assert_eq!(tc.linetype, havex_io::LineTypePattern::Solid);
+
+    assert_eq!(data.strings.polylines.len(), 2);
+    assert_eq!(data.polyline_styles.len(), 2);
+    // First entity is pure ByLayer -> None
+    assert!(data.polyline_styles[0].is_none());
+    // Second entity (legacy POLYLINE) overrides color (ACI 3 green), lineweight (0.60 mm), linetype (PIT_DASH), scale (1.5)
+    let ent = data.polyline_styles[1].as_ref().unwrap();
+    assert_eq!(ent.color, Some([0.0, 1.0, 0.0, 1.0]));
+    assert!((ent.lineweight_mm.unwrap() - 0.60).abs() < 1e-5);
+    assert!((ent.linetype_scale.unwrap() - 1.5).abs() < 1e-5);
+    assert!(matches!(
+        ent.linetype,
+        Some(havex_io::LineTypePattern::Custom { .. })
+    ));
+}

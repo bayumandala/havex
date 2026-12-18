@@ -159,7 +159,16 @@ fn box_pick_shift_add_preserves_drag_order_and_ctrl_removes_crossing_polygons() 
     write_surface_with_embedded_polygons_dxf(&path, e0, n0);
 
     let mut state = AppState::new();
-    state.import_cad_file(&path).unwrap();
+    let cad_ids = state.import_cad_file(&path).unwrap();
+    for id in &cad_ids {
+        state
+            .boundaries
+            .iter_mut()
+            .find(|b| b.id == *id)
+            .unwrap()
+            .visible = true;
+        state.sync_boundary_layer(id).unwrap();
+    }
     // Top-down view so East maps left-to-right on screen cleanly.
     state.set_top_view_north_up();
     state.fit_camera_to_visible(16.0 / 9.0).unwrap();
@@ -349,4 +358,399 @@ fn cad_layers_import_splits_by_layer_and_builds_surface_on_demand() {
     assert!(state.boundaries.is_empty());
 
     let _ = fs::remove_file(&path);
+}
+
+fn write_multi_layer_synthetic_dgn(path: &std::path::Path, layer_count: usize) {
+    let page_size: usize = 2048;
+    let idx_block_off: usize = page_size * 2;
+    let mut buf = vec![0u8; page_size * 3];
+
+    buf[0x00..0x04].copy_from_slice(&0x0004_53f9_u32.to_le_bytes());
+    buf[0x14..0x18].copy_from_slice(&(page_size as u32).to_le_bytes());
+    let sig = havex_io::MINCOM_DGN_SIGNATURE;
+    buf[0x3c..0x3c + sig.len()].copy_from_slice(sig);
+    buf[page_size..page_size + 4].copy_from_slice(&(idx_block_off as u32).to_le_bytes());
+
+    let mut records: Vec<(usize, usize)> = Vec::new();
+    let mut push_rec = |data: &[u8], buf: &mut Vec<u8>| {
+        let off = buf.len();
+        buf.extend_from_slice(data);
+        records.push((off, data.len()));
+    };
+
+    let mut origin_rec = vec![0u8; 0x5f + 24];
+    origin_rec[0] = 0x81;
+    origin_rec[0x5f..0x67].copy_from_slice(&500_000.0_f64.to_le_bytes());
+    origin_rec[0x67..0x6f].copy_from_slice(&9_800_000.0_f64.to_le_bytes());
+    origin_rec[0x6f..0x77].copy_from_slice(&0.0_f64.to_le_bytes());
+    push_rec(&origin_rec, &mut buf);
+
+    for i in 0..layer_count {
+        let id = i as u16;
+        let name = format!("L_{i:02}");
+        let mut lrec = vec![b' '; 75];
+        lrec[0] = 0x86;
+        lrec[1..3].copy_from_slice(&id.to_le_bytes());
+        lrec[3..3 + name.len()].copy_from_slice(name.as_bytes());
+        push_rec(&lrec, &mut buf);
+    }
+
+    for i in 0..layer_count {
+        let id = i as u16;
+        let x0 = (i as f32) * 100.0;
+        let pts: [(f32, f32, f32); 5] = [
+            (x0, 0.0, 20.0),
+            (x0 + 50.0, 0.0, 20.0),
+            (x0 + 50.0, 50.0, 20.0),
+            (x0, 50.0, 20.0),
+            (x0, 0.0, 20.0),
+        ];
+        let mut r = vec![0u8; 30 + 24 + pts.len() * 12];
+        r[0..2].copy_from_slice(&3u16.to_le_bytes()); // ETYPE_POLYGON
+        r[2..4].copy_from_slice(&id.to_le_bytes());
+        r[20..24].copy_from_slice(&(pts.len() as u32).to_le_bytes());
+        let xyz = 30 + 24;
+        for (j, &(x, y, z)) in pts.iter().enumerate() {
+            r[xyz + j * 4..xyz + (j + 1) * 4].copy_from_slice(&x.to_le_bytes());
+            r[xyz + (pts.len() + j) * 4..xyz + (pts.len() + j + 1) * 4]
+                .copy_from_slice(&y.to_le_bytes());
+            r[xyz + (pts.len() * 2 + j) * 4..xyz + (pts.len() * 2 + j + 1) * 4]
+                .copy_from_slice(&z.to_le_bytes());
+        }
+        push_rec(&r, &mut buf);
+    }
+
+    buf[idx_block_off..idx_block_off + 4].copy_from_slice(&(records.len() as u32).to_le_bytes());
+    for (i, &(off, len)) in records.iter().enumerate() {
+        let e = idx_block_off + 8 + i * 16;
+        buf[e..e + 4].copy_from_slice(&(off as u32).to_le_bytes());
+        buf[e + 4..e + 8].copy_from_slice(&(len as u32).to_le_bytes());
+    }
+    fs::write(path, buf).unwrap();
+}
+
+#[test]
+fn dgn_option_b_auto_cold_on_demand_hydration_lru_eviction_and_annotations_off() {
+    let path = temp_test_path("multi_layer_option_b_lazy.dgn");
+    write_multi_layer_synthetic_dgn(&path, 7);
+
+    let mut state = AppState::new();
+    // Default annotations must be OFF at startup.
+    assert!(!state.show_annotations);
+
+    let names: Vec<String> = (0..7).map(|i| format!("L_{i:02}")).collect();
+    let count = state.import_dgn_cad_layers(&path, &names).unwrap();
+    assert_eq!(count, 7);
+    assert_eq!(state.boundaries.len(), 7);
+
+    // Option B (>5 layers): all layers start Cold & hidden with 0 line overlays in RAM/VRAM.
+    for b in &state.boundaries {
+        assert!(!b.visible);
+        assert!(b.is_cold());
+        assert!(b.raw_data.is_none());
+        assert!(!b.show_annotations);
+        assert!(b.can_build_surface());
+        assert!(b.entity_summary_badge().contains("(lazy)"));
+    }
+    assert_eq!(state.line_manager.resident_cpu_bytes(), 0);
+
+    // Toggle L_00 ON -> hydrates on demand and builds line overlay.
+    let id0 = state.boundaries[0].id.clone();
+    state.boundaries[0].visible = true;
+    state.sync_boundary_layer(&id0).unwrap();
+    assert!(!state.boundaries[0].is_cold());
+    assert!(state.boundaries[0].raw_data.is_some());
+    assert_eq!(state.boundaries[0].features.len(), 1);
+    assert!(state
+        .line_manager
+        .has_renderable_overlay(&id0, havex_render::LineKind::Boundary));
+
+    // Toggle L_01 ON, then hide both with tight Warm cache budget = 1 byte -> LRU evicts unpinned.
+    let id1 = state.boundaries[1].id.clone();
+    state.boundaries[1].visible = true;
+    state.sync_boundary_layer(&id1).unwrap();
+
+    // Pin L_00 via volume boundary config so it must NOT be evicted.
+    state
+        .volume
+        .cut_fill_boundaries
+        .entries
+        .push(havex_app::state::VolumeBoundaryEntry {
+            boundary_layer_id: id0.clone(),
+            feature_id: 1,
+            name: "Pinned L_00".to_string(),
+        });
+
+    state.cad_warm_cache_budget_bytes = 1;
+    state.boundaries[0].visible = false;
+    state.sync_boundary_layer(&id0).unwrap();
+    state.boundaries[1].visible = false;
+    state.sync_boundary_layer(&id1).unwrap();
+
+    // Both hidden -> GPU/CPU line overlays dropped immediately.
+    assert!(!state
+        .line_manager
+        .has_renderable_overlay(&id0, havex_render::LineKind::Boundary));
+    assert!(!state
+        .line_manager
+        .has_renderable_overlay(&id1, havex_render::LineKind::Boundary));
+    // Pinned L_00 stays Warm; unpinned L_01 is evicted back to Cold!
+    assert!(!state.boundaries[0].is_cold());
+    assert!(state.boundaries[1].is_cold());
+
+    // Building a TIN surface directly from a Cold layer auto-hydrates transparently.
+    let id2 = state.boundaries[2].id.clone();
+    assert!(state.boundaries[2].is_cold());
+    let sid = state.build_surface_from_cad_layer(&id2).unwrap();
+    assert!(!sid.is_empty());
+    assert!(!state.boundaries[2].is_cold());
+
+    let _ = fs::remove_file(&path);
+}
+
+#[test]
+fn layer_tree_cad_and_surface_groups_import_merge_and_rename() {
+    let dgn_path = temp_test_path("group_import_source.dgn");
+    let dxf_path = temp_test_path("extra_layer_merge.dxf");
+    write_multi_layer_synthetic_dgn(&dgn_path, 3);
+    write_surface_with_embedded_polygons_dxf(&dxf_path, 500_000.0, 9_800_000.0);
+
+    let mut state = AppState::new();
+
+    // 1. New Group under CAD Layers (empty group stays visible in ordered_cad_groups)
+    let created = state.create_cad_group("Pit_Design").unwrap();
+    assert_eq!(created, "Pit_Design");
+    assert_eq!(
+        state.selected_tree_item,
+        Some(SelectedTreeItem::CadFile("Pit_Design".to_string()))
+    );
+    assert!(state.create_cad_group("pit_design").is_err());
+    assert!(state.create_cad_group("   ").is_err());
+
+    let cad_groups = state.ordered_cad_groups();
+    assert_eq!(cad_groups.len(), 1);
+    assert_eq!(cad_groups[0].0, "Pit_Design");
+    assert!(cad_groups[0].1.is_empty());
+
+    // 2. Import Group (.dgn): file itself becomes a CAD group
+    let imported_group = state
+        .import_dgn_cad_layers(&dgn_path, &["L_00".to_string()])
+        .unwrap();
+    assert_eq!(imported_group, 1);
+    assert_eq!(
+        state.boundaries[0].resolved_file_group(),
+        "group_import_source.dgn"
+    );
+
+    // 3. Import Layer (.dgn) into existing group "Pit_Design" -> merges selected layers into it
+    state
+        .open_dgn_import_dialog_for_group(dgn_path.clone(), false, Some("Pit_Design".to_string()))
+        .unwrap();
+    assert_eq!(
+        state
+            .dgn_import_modal
+            .as_ref()
+            .unwrap()
+            .target_group
+            .as_deref(),
+        Some("Pit_Design")
+    );
+    let merged_dgn = state
+        .import_dgn_cad_layers_into_group(
+            &dgn_path,
+            &["L_01".to_string(), "L_02".to_string()],
+            Some("Pit_Design"),
+        )
+        .unwrap();
+    assert_eq!(merged_dgn, 2);
+
+    // 4. Import Layer (.dxf) into existing group "Pit_Design" -> merges DXF layers into it
+    let merged_dxf = state
+        .import_cad_file_into_group(&dxf_path, Some("Pit_Design"))
+        .unwrap();
+    assert!(!merged_dxf.is_empty());
+
+    // All imported CAD layers (both DGN and DXF) must start hidden with no active overlays.
+    assert!(state.boundaries.iter().all(|b| !b.visible));
+    assert_eq!(state.line_manager.resident_cpu_bytes(), 0);
+
+    let pit_members: Vec<&str> = state
+        .boundaries
+        .iter()
+        .filter(|b| b.resolved_file_group() == "Pit_Design")
+        .map(|b| b.name.as_str())
+        .collect();
+    assert!(pit_members.contains(&"L_01"));
+    assert!(pit_members.contains(&"L_02"));
+    assert!(pit_members.contains(&"TOPO"));
+
+    // 5. Rename CAD Group updates group list, all member layers, and selection
+    state.selected_tree_item = Some(SelectedTreeItem::CadFile("Pit_Design".to_string()));
+    state.rename_cad_group("Pit_Design", "Pit_P08").unwrap();
+    assert_eq!(
+        state.selected_tree_item,
+        Some(SelectedTreeItem::CadFile("Pit_P08".to_string()))
+    );
+    assert!(state
+        .boundaries
+        .iter()
+        .all(|b| b.resolved_file_group() != "Pit_Design"));
+    assert!(state
+        .boundaries
+        .iter()
+        .any(|b| b.resolved_file_group() == "Pit_P08"));
+
+    // 6. Building a surface from a CAD layer places it under the same group in Surfaces
+    let topo_cad_id = state
+        .boundaries
+        .iter()
+        .find(|b| b.name == "TOPO" && b.resolved_file_group() == "Pit_P08")
+        .unwrap()
+        .id
+        .clone();
+    let sid = state.build_surface_from_cad_layer(&topo_cad_id).unwrap();
+    let surf = state.surfaces.iter().find(|s| s.id == sid).unwrap();
+    assert_eq!(surf.resolved_group_name(), "Pit_P08");
+
+    // 7. Surface Group creation, rename, and unload
+    state.create_surface_group("Empty_Surf_Group").unwrap();
+    state
+        .rename_surface_group("Pit_P08", "Surfaces_P08")
+        .unwrap();
+    assert_eq!(state.surfaces[0].resolved_group_name(), "Surfaces_P08");
+    let surf_groups = state.ordered_surface_groups();
+    assert!(surf_groups
+        .iter()
+        .any(|(g, idx)| g == "Surfaces_P08" && idx.len() == 1));
+    assert!(surf_groups
+        .iter()
+        .any(|(g, idx)| g == "Empty_Surf_Group" && idx.is_empty()));
+    assert_eq!(state.unload_surface_group("Surfaces_P08"), 1);
+    assert!(state.surfaces.is_empty());
+
+    let _ = fs::remove_file(&dgn_path);
+    let _ = fs::remove_file(&dxf_path);
+}
+
+#[test]
+fn build_tin_dialog_defaults_new_group_then_dropdown_and_custom_name() {
+    let dxf_path = temp_test_path("build_tin_dialog_cad.dxf");
+    write_surface_with_embedded_polygons_dxf(&dxf_path, 500_000.0, 9_800_000.0);
+
+    let mut state = AppState::new();
+    state.import_cad_file(&dxf_path).unwrap();
+    let cad_id = state
+        .boundaries
+        .iter()
+        .find(|b| b.name == "TOPO")
+        .unwrap()
+        .id
+        .clone();
+
+    // Case 1: No surface groups yet -> dialog asks user to type a new group, surface name defaults to layer name.
+    state.open_build_tin_dialog(&cad_id).unwrap();
+    let dlg = state.build_tin_dialog.as_ref().unwrap();
+    assert!(dlg.create_new_group);
+    assert!(dlg.new_group_name.is_empty());
+    assert_eq!(dlg.surface_name, "TOPO");
+
+    // Empty group or surface name must be rejected.
+    assert!(state
+        .build_surface_from_cad_layer_with_options(&cad_id, "TOPO", "   ")
+        .is_err());
+    assert!(state
+        .build_surface_from_cad_layer_with_options(&cad_id, "  ", "Pit_Surfaces")
+        .is_err());
+
+    // Build with custom group & custom surface name.
+    let sid1 = state
+        .build_surface_from_cad_layer_with_options(&cad_id, "TOPO_DEC", "Pit_Surfaces")
+        .unwrap();
+    let s1 = state.surfaces.iter().find(|s| s.id == sid1).unwrap();
+    assert_eq!(s1.name, "TOPO_DEC");
+    assert_eq!(s1.resolved_group_name(), "Pit_Surfaces");
+
+    // Case 2: Surface group already exists -> dialog defaults to dropdown selecting existing group.
+    state.open_build_tin_dialog(&cad_id).unwrap();
+    let dlg2 = state.build_tin_dialog.as_ref().unwrap();
+    assert!(!dlg2.create_new_group);
+    assert_eq!(dlg2.selected_group, "Pit_Surfaces");
+    assert_eq!(dlg2.surface_name, "TOPO");
+
+    let _ = fs::remove_file(&dxf_path);
+}
+
+#[test]
+fn drag_and_drop_dgn_opens_import_group_and_dxf_prompts_target_group() {
+    let e0 = 500_000.0;
+    let n0 = 9_800_000.0;
+    let dgn_path = temp_test_path("drag_drop_design.dgn");
+    let dxf_path_1 = temp_test_path("drag_drop_a.dxf");
+    let dxf_path_2 = temp_test_path("drag_drop_b.dxf");
+    write_multi_layer_synthetic_dgn(&dgn_path, 2);
+    write_surface_with_embedded_polygons_dxf(&dxf_path_1, e0, n0);
+    write_surface_with_embedded_polygons_dxf(&dxf_path_2, e0 + 500.0, n0);
+
+    let mut state = AppState::new();
+
+    // Unsupported extension reports error and does not open any modal.
+    state.handle_dropped_files(vec![std::path::PathBuf::from("notes.txt")]);
+    assert!(state.last_error.is_some());
+    assert!(state.dgn_import_modal.is_none());
+    assert!(state.dxf_import_group_dialog.is_none());
+
+    // Dropping .dgn automatically opens the Import CAD Group (.dgn) modal (`target_group = None`).
+    state.handle_dropped_files(vec![dgn_path.clone()]);
+    assert!(state.last_error.is_none());
+    let dgn_modal = state.dgn_import_modal.as_ref().unwrap();
+    assert_eq!(dgn_modal.path, dgn_path);
+    assert!(dgn_modal.target_group.is_none());
+    assert!(!dgn_modal.import_as_boundary);
+    assert_eq!(dgn_modal.summary.layers.len(), 2);
+    state.dgn_import_modal = None;
+
+    // Dropping .dxf when no CAD groups exist opens the group dialog in "new group" mode.
+    state.handle_dropped_files(vec![dxf_path_1.clone(), dxf_path_2.clone()]);
+    let dxf_dlg = state.dxf_import_group_dialog.as_ref().unwrap();
+    assert!(dxf_dlg.create_new_group);
+    assert_eq!(dxf_dlg.paths.len(), 2);
+    assert_eq!(dxf_dlg.new_group_name, "drag_drop_a.dxf");
+
+    // Empty group name is rejected.
+    assert!(state
+        .confirm_dxf_import_group(vec![dxf_path_1.clone()], "   ")
+        .is_err());
+
+    // Confirming queues both DXF files into the chosen group and imports them via background worker.
+    let queued = state
+        .confirm_dxf_import_group(vec![dxf_path_1.clone(), dxf_path_2.clone()], "Pit_CAD")
+        .unwrap();
+    assert_eq!(queued, 2);
+    state.dxf_import_group_dialog = None;
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while state.worker.is_busy() || state.boundaries.len() < 6 {
+        state.poll_worker(16.0 / 9.0);
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for queued DXF drop imports"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+
+    assert_eq!(state.boundaries.len(), 6);
+    assert!(state
+        .boundaries
+        .iter()
+        .all(|b| b.resolved_file_group() == "Pit_CAD"));
+
+    // Dropping another .dxf now that "Pit_CAD" exists defaults to selecting the existing group.
+    state.handle_dropped_files(vec![dxf_path_1.clone()]);
+    let dxf_dlg_2 = state.dxf_import_group_dialog.as_ref().unwrap();
+    assert!(!dxf_dlg_2.create_new_group);
+    assert_eq!(dxf_dlg_2.selected_group, "Pit_CAD");
+
+    let _ = fs::remove_file(&dgn_path);
+    let _ = fs::remove_file(&dxf_path_1);
+    let _ = fs::remove_file(&dxf_path_2);
 }

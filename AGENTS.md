@@ -32,3 +32,11 @@ Setiap akhir implementasi atau perbaikan, wajib jalankan dan pastikan semuanya l
 ## 6. Standar Pengujian
 - Setiap algoritma spasial wajib memiliki *unit test* untuk kasus normal, *edge case* (segitiga degeneratif, string terbuka/kosong, titik duplikat, file rusak), dan *synthetic analytical test* (bentuk sederhana yang nilai luas/volumenya diketahui pasti, diuji juga pada koordinat UTM).
 - Jangan pernah memodifikasi, menyalin, atau melakukan commit data tambang asli di dalam folder `test_data/`.
+
+## 7. Alur Kerja Agent & Tooling
+- **Urutan kerja wajib:** baca Source of Truth (`docs/`) → cari simbol via CodeGraph → edit minimal → validasi `cargo check` → tutup dengan Quality Gate (Section 5).
+- **Navigasi kode:** selalu gunakan CodeGraph (`codegraph_explore`) untuk melacak simbol dan call-path sebelum membuka file penuh atau melakukan grep.
+- **Validasi cepat:** jalankan `cargo check --workspace` (via `rust-mcp-server` atau terminal) segera setelah setiap perubahan kode sebelum lanjut ke file berikutnya.
+- **Batas pemindaian:** patuhi `.antigravityignore` — jangan pernah memindai `target/`, `.git/`, atau file biner `*.dgn`.
+- **Peta UI (`havex-app`):** entry point, menu, dan UI modal berada di `crates/havex-app/src/app.rs`; state aplikasi di `state.rs`; background job di `worker.rs`; panel dock di `crates/havex-app/src/panels/`.
+- **Peta workspace:** geometri inti di `havex-geom`, parser/exporter di `havex-io`, domain tambang di `havex-domain`, renderer 3D di `havex-render`, GUI di `havex-app`, dan CLI di `havex-cli`.

@@ -401,7 +401,7 @@ fn dxf_text_and_mtext_display_only_excluded_from_surface_tin() {
          11\n{e1}\n 21\n{n0}\n 31\n50.0\n\
          12\n{e1}\n 22\n{n1}\n 32\n50.0\n\
          13\n{e0}\n 23\n{n1}\n 33\n50.0\n\
-          0\nTEXT\n  8\nLABELS\n\
+          0\nTEXT\n  8\nPIT\n\
          10\n{tx}\n 20\n{ty}\n 30\n9999.0\n\
          40\n5.0\n  1\nRLM 75\n\
           0\nMTEXT\n  8\nLABELS\n\
@@ -418,6 +418,7 @@ fn dxf_text_and_mtext_display_only_excluded_from_surface_tin() {
     fs::write(&dxf_path, dxf_content).unwrap();
 
     let mut state = AppState::new();
+    assert!(!state.show_annotations);
     let id = state.import_surface_file(&dxf_path).unwrap();
     let _ = fs::remove_file(&dxf_path);
 
@@ -426,9 +427,16 @@ fn dxf_text_and_mtext_display_only_excluded_from_surface_tin() {
     assert!((surf.base_tin.aabb.max.z - 50.0).abs() < 1e-9);
     assert!((surf.base_tin.aabb.min.z - 50.0).abs() < 1e-9);
     assert!(surf.show_texts);
+    assert!(!surf.show_annotations);
     assert_eq!(surf.texts.len(), 2);
+    assert_eq!(surf.plain_text_count(), 1);
+    assert_eq!(surf.annotation_count(), 1);
+    assert_eq!(state.total_plain_text_count(), 1);
+    assert_eq!(state.total_annotation_count(), 1);
     assert_eq!(surf.texts[0].text, "RLM 75");
+    assert!(!surf.texts[0].is_annotation());
     assert_eq!(surf.texts[1].text, "RLM 50 Bench");
+    assert!(surf.texts[1].is_annotation());
 
     let report = state.last_import_report.as_ref().unwrap();
     assert_eq!(report.total_texts_in, 2);
@@ -738,9 +746,16 @@ fn centre_pivot_c_key_without_surface_auto_snaps_nearest_cad_point_line_or_polyg
         vertices: vec![line_a, line_b],
         closed: false,
     });
-    let _cad_id = state
+    let cad_id = state
         .add_cad_layer("CadFile", "CadStrings", raw, Vec::new(), None, None)
         .unwrap();
+    state
+        .boundaries
+        .iter_mut()
+        .find(|b| b.id == cad_id)
+        .unwrap()
+        .visible = true;
+    state.sync_boundary_layer(&cad_id).unwrap();
 
     // 2. Boundary polygon at a separate region.
     let poly_corner = Vec2::new(UTM_E + 250.0, UTM_N + 50.0);
@@ -804,5 +819,222 @@ fn centre_pivot_c_key_without_surface_auto_snaps_nearest_cad_point_line_or_polyg
     assert!(
         snapped_poly.distance_3d(corner_world) < 1e-9,
         "expected auto-snap to nearest polygon vertex, got {snapped_poly:?} vs {corner_world:?}"
+    );
+}
+
+#[test]
+fn dxf_import_preserves_layer_and_entity_color_lineweight_and_linetype() {
+    let dxf = format!(
+        "0\nSECTION\n2\nTABLES\n\
+         0\nTABLE\n2\nLTYPE\n\
+         0\nLTYPE\n2\nMINE_DASH\n49\n10.0\n49\n-4.0\n\
+         0\nENDTAB\n\
+         0\nTABLE\n2\nLAYER\n\
+         0\nLAYER\n2\nCREST\n62\n1\n370\n50\n6\nMINE_DASH\n\
+         0\nLAYER\n2\nTOE\n62\n3\n420\n26112\n370\n25\n6\nCENTER\n\
+         0\nENDTAB\n\
+         0\nENDSEC\n\
+         0\nSECTION\n2\nENTITIES\n\
+         0\nLWPOLYLINE\n8\nCREST\n70\n0\n38\n120.0\n\
+         10\n{e0}\n20\n{n0}\n\
+         10\n{e1}\n20\n{n0}\n\
+         10\n{e1}\n20\n{n1}\n\
+         0\nLINE\n8\nCREST\n62\n5\n370\n100\n6\nDOTTED\n48\n2.0\n\
+         10\n{e0}\n20\n{n0}\n30\n120.0\n\
+         11\n{e1}\n21\n{n1}\n31\n125.0\n\
+         0\nLINE\n8\nTOE\n\
+         10\n{e0}\n20\n{n1}\n30\n110.0\n\
+         11\n{e1}\n21\n{n1}\n31\n110.0\n\
+         0\nENDSEC\n0\nEOF\n",
+        e0 = UTM_E,
+        e1 = UTM_E + 50.0,
+        n0 = UTM_N,
+        n1 = UTM_N + 40.0
+    );
+
+    let tmp_path = std::env::temp_dir().join("havex_test_dxf_styles.dxf");
+    std::fs::write(&tmp_path, dxf).unwrap();
+
+    let mut state = AppState::new();
+    let ids = state.import_cad_file(&tmp_path).unwrap();
+    let _ = std::fs::remove_file(&tmp_path);
+    assert_eq!(ids.len(), 2);
+
+    let crest = state
+        .boundaries
+        .iter()
+        .find(|b| b.name == "CREST")
+        .expect("CREST layer missing");
+    // ACI 1 = pure red [1.0, 0.0, 0.0, 1.0]
+    assert!((crest.color[0] - 1.0).abs() < 1e-4 && crest.color[1] < 1e-4 && crest.color[2] < 1e-4);
+    // 0.50 mm lineweight -> > 2.0 px
+    assert!(crest.line_width_px > 2.0, "width={}", crest.line_width_px);
+    assert!(matches!(
+        crest.linetype,
+        havex_io::LineTypePattern::Custom { .. }
+    ));
+
+    let toe = state
+        .boundaries
+        .iter()
+        .find(|b| b.name == "TOE")
+        .expect("TOE layer missing");
+    // TrueColor 26112 = 0x006600 -> green ~0.40, overrides ACI 3
+    assert!(toe.color[0] < 1e-4 && (toe.color[1] - (0x66 as f32 / 255.0)).abs() < 1e-3);
+    assert_eq!(toe.linetype, havex_io::LineTypePattern::Center);
+
+    // Newly imported CAD layers must start hidden until toggled ON by the user.
+    assert!(!crest.visible);
+    assert!(!toe.visible);
+    assert!(state
+        .line_manager
+        .get(&crest.id, LineKind::Boundary)
+        .is_none());
+
+    let crest_id = crest.id.clone();
+    state
+        .boundaries
+        .iter_mut()
+        .find(|b| b.id == crest_id)
+        .unwrap()
+        .visible = true;
+    state.sync_boundary_layer(&crest_id).unwrap();
+
+    // Verify GPU LineGeometry segments on CREST once toggled visible:
+    // Segment 0..1 belong to ByLayer LWPOLYLINE (red, continuous distance, MINE_DASH pattern).
+    // Segment 2 belongs to overridden LINE (ACI 5 blue, 1.00 mm thick, DOTTED pattern).
+    let entry = state
+        .line_manager
+        .get(&crest_id, LineKind::Boundary)
+        .expect("CREST line overlay missing");
+    assert_eq!(entry.cpu_geom.segments.len(), 3);
+
+    let s0 = entry.cpu_geom.segments[0];
+    let s1 = entry.cpu_geom.segments[1];
+    let s2 = entry.cpu_geom.segments[2];
+    // Continuous polyline distance across s0 -> s1:
+    assert!((s0.style[1] - 0.0).abs() < 1e-4);
+    assert!((s0.style[2] - 50.0).abs() < 1e-2);
+    assert!((s1.style[1] - 50.0).abs() < 1e-2);
+    assert!((s1.style[2] - 90.0).abs() < 1e-2);
+    // Custom dash pattern active on ByLayer polyline:
+    let s0_dash = s0.dash_pattern_px();
+    assert!(s0_dash[0] > 0.0 && s0_dash[1] > 0.0);
+
+    // Overridden LINE (s2) is blue, thicker than CREST layer, and dotted:
+    let s2_color = s2.color_rgba();
+    let s2_dash = s2.dash_pattern_px();
+    assert!(s2_color[2] > 0.99 && s2_color[0] < 1e-4);
+    assert!(s2.style[0] > s0.style[0]);
+    assert!(s2_dash[0] > 0.0 && s2_dash[1] > s2_dash[0]);
+}
+
+#[test]
+fn display_order_up_down_and_lamp_toggle_preserve_layer_tree_and_vram() {
+    let mut state = AppState::new();
+    let tin_a = build_plane_tin(UTM_E, UTM_N, 100.0, |_, _| 100.0);
+    let tin_b = build_plane_tin(UTM_E, UTM_N, 100.0, |_, _| 100.0);
+
+    let id_a = state.add_surface_tin("Coplanar_A", tin_a, None).unwrap();
+    let id_b = state.add_surface_tin("Coplanar_B", tin_b, None).unwrap();
+
+    // Newest added layer starts on top (index 0 -> higher draw_order).
+    let active = state.active_display_order_ids();
+    assert_eq!(active, vec![id_b.clone(), id_a.clone()]);
+    assert!(
+        state.mesh_manager.get(&id_b).unwrap().draw_order
+            > state.mesh_manager.get(&id_a).unwrap().draw_order
+    );
+
+    // Move Coplanar_A up above Coplanar_B; must update draw_order without touching mesh_dirty.
+    state.mesh_manager.get(&id_a).unwrap();
+    assert!(state.move_display_layer_up(&id_a));
+    assert!(!state.move_display_layer_up(&id_a)); // Already at top
+    assert_eq!(
+        state.active_display_order_ids(),
+        vec![id_a.clone(), id_b.clone()]
+    );
+    let order_a = state.mesh_manager.get(&id_a).unwrap().draw_order;
+    let order_b = state.mesh_manager.get(&id_b).unwrap().draw_order;
+    assert!(order_a > order_b);
+    assert!(
+        havex_render::mesh_gpu::mesh_depth_bias_for_order(order_a)
+            > havex_render::mesh_gpu::mesh_depth_bias_for_order(order_b)
+    );
+    assert!(havex_render::mesh_gpu::mesh_depth_bias_for_order(order_a) < 1e-4);
+
+    // Move Coplanar_A back down.
+    assert!(state.move_display_layer_down(&id_a));
+    assert_eq!(
+        state.active_display_order_ids(),
+        vec![id_b.clone(), id_a.clone()]
+    );
+
+    // Lamp OFF on Coplanar_A: hides in viewport but keeps Layer Tree checked (`visible == true`).
+    state.set_layer_display_visible(&id_a, false).unwrap();
+    let surf_a = state.surfaces.iter().find(|s| s.id == id_a).unwrap();
+    assert!(surf_a.visible);
+    assert!(!surf_a.display_visible);
+    assert!(!surf_a.is_displayed());
+    assert!(!state.mesh_manager.get(&id_a).unwrap().visible);
+    // Still listed in Display tab because Layer Tree checkbox stays checked.
+    assert!(state.active_display_order_ids().contains(&id_a));
+
+    // Lamp ON restores viewport visibility immediately.
+    state.set_layer_display_visible(&id_a, true).unwrap();
+    assert!(state.mesh_manager.get(&id_a).unwrap().visible);
+
+    // Also verify lamp OFF on a boundary layer keeps its line overlay resident (not unloaded).
+    let poly = BoundaryPolygon {
+        exterior: vec![
+            Vec2::new(UTM_E + 10.0, UTM_N + 10.0),
+            Vec2::new(UTM_E + 90.0, UTM_N + 10.0),
+            Vec2::new(UTM_E + 90.0, UTM_N + 90.0),
+            Vec2::new(UTM_E + 10.0, UTM_N + 90.0),
+        ],
+        holes: Vec::new(),
+    };
+    let feat = BoundaryFeature {
+        id: 1,
+        label: "BLOCK_1".to_string(),
+        source_layer: "BND".to_string(),
+        aabb: poly.aabb().unwrap(),
+        area_2d: poly.area_2d(),
+        polygon: poly,
+        exterior_z: Vec::new(),
+        holes_z: Vec::new(),
+    };
+    let bnd_id = state
+        .add_boundary_features("Block_1", vec![feat], None)
+        .unwrap();
+    assert!(state
+        .line_manager
+        .has_renderable_overlay(&bnd_id, LineKind::Boundary));
+    state.set_layer_display_visible(&bnd_id, false).unwrap();
+    assert!(
+        state
+            .boundaries
+            .iter()
+            .find(|b| b.id == bnd_id)
+            .unwrap()
+            .visible
+    );
+    assert!(state
+        .line_manager
+        .has_renderable_overlay(&bnd_id, LineKind::Boundary));
+    assert!(
+        !state
+            .line_manager
+            .get(&bnd_id, LineKind::Boundary)
+            .unwrap()
+            .visible
+    );
+    state.set_layer_display_visible(&bnd_id, true).unwrap();
+    assert!(
+        state
+            .line_manager
+            .get(&bnd_id, LineKind::Boundary)
+            .unwrap()
+            .visible
     );
 }

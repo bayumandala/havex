@@ -408,21 +408,38 @@ pub(crate) fn filter_raw_by_layers(raw: &RawImportData, layers: &[String]) -> Ra
     let allowed: BTreeSet<&str> = layers.iter().map(String::as_str).collect();
 
     let mut points = PointCloud::new();
-    for (pt, layer) in raw.points.points.iter().zip(raw.points.layers.iter()) {
+    let mut point_colors = Vec::new();
+    for (idx, (pt, layer)) in raw
+        .points
+        .points
+        .iter()
+        .zip(raw.points.layers.iter())
+        .enumerate()
+    {
         if allowed.contains(layer.as_str()) {
             points.push(*pt, layer.clone());
+            point_colors.push(raw.point_colors.get(idx).copied().flatten());
         }
     }
 
     let mut strings = StringSet::new();
-    for poly in &raw.strings.polylines {
+    let mut polyline_styles = Vec::new();
+    for (idx, poly) in raw.strings.polylines.iter().enumerate() {
         if allowed.contains(poly.layer.as_str()) {
             strings.polylines.push(poly.clone());
+            polyline_styles.push(raw.polyline_styles.get(idx).cloned().flatten());
         }
     }
 
     let mut mesh = RawTriangleMesh::new();
-    for (tri, layer) in raw.mesh.triangles.iter().zip(raw.mesh.layers.iter()) {
+    let mut mesh_triangle_colors = Vec::new();
+    for (idx, (tri, layer)) in raw
+        .mesh
+        .triangles
+        .iter()
+        .zip(raw.mesh.layers.iter())
+        .enumerate()
+    {
         if allowed.contains(layer.as_str()) {
             if let (Some(&a), Some(&b), Some(&c)) = (
                 raw.mesh.vertices.get(tri[0] as usize),
@@ -430,6 +447,7 @@ pub(crate) fn filter_raw_by_layers(raw: &RawImportData, layers: &[String]) -> Ra
                 raw.mesh.vertices.get(tri[2] as usize),
             ) {
                 mesh.push_triangle(a, b, c, layer.clone());
+                mesh_triangle_colors.push(raw.mesh_triangle_colors.get(idx).copied().flatten());
             }
         }
     }
@@ -441,11 +459,22 @@ pub(crate) fn filter_raw_by_layers(raw: &RawImportData, layers: &[String]) -> Ra
         .cloned()
         .collect();
 
+    let layer_styles = raw
+        .layer_styles
+        .iter()
+        .filter(|(k, _)| allowed.contains(k.as_str()))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+
     RawImportData {
         points,
         strings,
         mesh,
         texts,
+        layer_styles,
+        polyline_styles,
+        point_colors,
+        mesh_triangle_colors,
     }
 }
 

@@ -266,46 +266,46 @@ pub fn aggregate_overdig_rows(rows: &[OverdigRowResult], tolerance_m: f64) -> Ov
     total
 }
 
-/// Owned seam input cloned onto a background worker thread for Multi-Seam SR calculation.
+/// Shared seam input passed onto a background worker thread for Multi-Seam SR calculation.
 #[derive(Debug, Clone)]
 pub struct OwnedSeamSrInput {
     pub name: String,
-    pub roof: TinMesh,
-    pub floor: TinMesh,
+    pub roof: Arc<TinMesh>,
+    pub floor: Arc<TinMesh>,
     pub sg: f64,
     pub recovery: f64,
     pub cot: f64,
 }
 
-/// Owned seam input cloned onto a background worker thread for cross-section slicing.
+/// Shared seam input passed onto a background worker thread for cross-section slicing.
 #[derive(Debug, Clone)]
 pub struct OwnedSeamSectionInput {
     pub name: String,
-    pub roof: TinMesh,
-    pub roof_bvh: FlatBvh,
-    pub floor: TinMesh,
-    pub floor_bvh: FlatBvh,
+    pub roof: Arc<TinMesh>,
+    pub roof_bvh: Arc<FlatBvh>,
+    pub floor: Arc<TinMesh>,
+    pub floor_bvh: Arc<FlatBvh>,
 }
 
-/// Owned extra surface input for simultaneous cross-section slicing.
+/// Shared extra surface input for simultaneous cross-section slicing.
 #[derive(Debug, Clone)]
 pub struct OwnedSurfaceSectionInput {
     pub id: String,
     pub name: String,
     pub color: [f32; 4],
-    pub mesh: TinMesh,
-    pub bvh: FlatBvh,
+    pub mesh: Arc<TinMesh>,
+    pub bvh: Arc<FlatBvh>,
 }
 
 /// Export job payload executed on the background worker (M6.3).
 pub enum ExportJobKind {
     TinDxf {
-        mesh: TinMesh,
+        mesh: Arc<TinMesh>,
         layer_name: String,
         breakline_layer: Option<String>,
     },
     ContoursDxf {
-        mesh: TinMesh,
+        mesh: Arc<TinMesh>,
         options: ContourOptions,
         major_layer: String,
         minor_layer: String,
@@ -365,33 +365,51 @@ pub fn split_raw_data_by_layer(
 
     let mut by_layer: BTreeMap<String, RawImportData> = BTreeMap::new();
 
+    let mut pt_colors_iter = raw.point_colors.into_iter();
     for (idx, pt) in raw.points.points.into_iter().enumerate() {
+        let pcol = pt_colors_iter.next().unwrap_or(None);
         let lname = raw
             .points
             .layers
             .get(idx)
             .map(|s| norm(s))
             .unwrap_or_else(|| fallback_name.to_string());
-        by_layer
-            .entry(lname.clone())
-            .or_default()
-            .points
-            .push(pt, lname);
+        let entry = by_layer.entry(lname).or_default();
+        // Omit per-point layer Strings once split by layer (saves ~48-56 B/point on huge DXFs).
+        let pt_pos = entry.points.points.len();
+        entry.points.points.push(pt);
+        if pcol.is_some() {
+            if entry.point_colors.len() < pt_pos {
+                entry.point_colors.resize(pt_pos, None);
+            }
+            entry.point_colors.push(pcol);
+        } else if !entry.point_colors.is_empty() {
+            entry.point_colors.push(None);
+        }
     }
 
+    let mut poly_styles_iter = raw.polyline_styles.into_iter();
     for poly in raw.strings.polylines {
+        let pstyle = poly_styles_iter.next().unwrap_or(None);
         let lname = norm(&poly.layer);
-        by_layer
-            .entry(lname)
-            .or_default()
-            .strings
-            .polylines
-            .push(poly);
+        let entry = by_layer.entry(lname).or_default();
+        let poly_pos = entry.strings.polylines.len();
+        entry.strings.polylines.push(poly);
+        if pstyle.is_some() {
+            if entry.polyline_styles.len() < poly_pos {
+                entry.polyline_styles.resize(poly_pos, None);
+            }
+            entry.polyline_styles.push(pstyle);
+        } else if !entry.polyline_styles.is_empty() {
+            entry.polyline_styles.push(None);
+        }
     }
 
     if !raw.mesh.triangles.is_empty() {
         let mut layer_vtx_maps: HashMap<String, HashMap<u32, u32>> = HashMap::new();
+        let mut tri_colors_iter = raw.mesh_triangle_colors.into_iter();
         for (tri_idx, tri) in raw.mesh.triangles.into_iter().enumerate() {
+            let tcol = tri_colors_iter.next().unwrap_or(None);
             let lname = raw
                 .mesh
                 .layers
@@ -416,8 +434,17 @@ pub fn split_raw_data_by_layer(
                 }
             }
             if valid {
+                // Omit per-triangle layer Strings once split by layer (saves ~48-56 B/tri).
+                let tri_pos = entry.mesh.triangles.len();
                 entry.mesh.triangles.push(mapped);
-                entry.mesh.layers.push(lname);
+                if tcol.is_some() {
+                    if entry.mesh_triangle_colors.len() < tri_pos {
+                        entry.mesh_triangle_colors.resize(tri_pos, None);
+                    }
+                    entry.mesh_triangle_colors.push(tcol);
+                } else if !entry.mesh_triangle_colors.is_empty() {
+                    entry.mesh_triangle_colors.push(None);
+                }
             }
         }
     }
@@ -427,6 +454,24 @@ pub fn split_raw_data_by_layer(
         by_layer.entry(lname).or_default().texts.push(txt);
     }
 
+    // Preserve per-layer CAD style metadata (color, lineweight, linetype) from DXF TABLES.
+    if !raw.layer_styles.is_empty() {
+        let mut lower_lookup: HashMap<String, String> =
+            HashMap::with_capacity(raw.layer_styles.len());
+        for k in raw.layer_styles.keys() {
+            lower_lookup.insert(k.to_ascii_lowercase(), k.clone());
+        }
+        for (lname, entry) in &mut by_layer {
+            if let Some(style) = raw.layer_styles.get(lname) {
+                entry.layer_styles.insert(lname.clone(), style.clone());
+            } else if let Some(orig_key) = lower_lookup.get(&lname.to_ascii_lowercase()) {
+                if let Some(style) = raw.layer_styles.get(orig_key) {
+                    entry.layer_styles.insert(lname.clone(), style.clone());
+                }
+            }
+        }
+    }
+
     by_layer.into_iter().collect()
 }
 
@@ -434,6 +479,7 @@ pub fn split_raw_data_by_layer(
 pub enum JobRequest {
     ImportCadFile {
         path: PathBuf,
+        target_group: Option<String>,
     },
     ImportSurface {
         path: PathBuf,
@@ -443,39 +489,39 @@ pub enum JobRequest {
     },
     ComputeCutFill {
         top_name: String,
-        top: TinMesh,
+        top: Arc<TinMesh>,
         bottom_name: String,
-        bottom: TinMesh,
+        bottom: Arc<TinMesh>,
         boundaries: Vec<NamedBoundaryInput>,
     },
     ComputeMultiSeamSr {
         topo_name: String,
-        topo: TinMesh,
+        topo: Arc<TinMesh>,
         pit_base_name: String,
-        pit_base: TinMesh,
+        pit_base: Arc<TinMesh>,
         seams: Vec<OwnedSeamSrInput>,
         boundaries: Vec<NamedBoundaryInput>,
     },
     ComputeOverdig {
         actual_name: String,
-        actual: TinMesh,
+        actual: Arc<TinMesh>,
         design_name: String,
-        design: TinMesh,
+        design: Arc<TinMesh>,
         tolerance_m: f64,
         boundaries: Vec<NamedBoundaryInput>,
     },
     SliceCrossSection {
         line: SectionPolyline,
-        topo: Option<(String, TinMesh, FlatBvh)>,
-        pit_base: Option<(String, TinMesh, FlatBvh)>,
+        topo: Option<(String, Arc<TinMesh>, Arc<FlatBvh>)>,
+        pit_base: Option<(String, Arc<TinMesh>, Arc<FlatBvh>)>,
         seams: Vec<OwnedSeamSectionInput>,
         extra_surfaces: Vec<OwnedSurfaceSectionInput>,
     },
     RunBatchSection {
         baseline: SectionPolyline,
         config: BatchSectionConfig,
-        topo: Option<(String, TinMesh, FlatBvh)>,
-        pit_base: Option<(String, TinMesh, FlatBvh)>,
+        topo: Option<(String, Arc<TinMesh>, Arc<FlatBvh>)>,
+        pit_base: Option<(String, Arc<TinMesh>, Arc<FlatBvh>)>,
         seams: Vec<OwnedSeamSectionInput>,
         extra_surfaces: Vec<OwnedSurfaceSectionInput>,
     },
@@ -497,6 +543,7 @@ pub enum JobRequest {
 pub enum JobResult {
     CadFileImported {
         file_name: String,
+        target_group: Option<String>,
         source_path: PathBuf,
         source_sha256: Option<String>,
         layers: Vec<CadLayerPayload>,
@@ -778,7 +825,7 @@ fn execute_job(
 ) -> JobOutcome {
     let start = Instant::now();
     match request {
-        JobRequest::ImportCadFile { path } => {
+        JobRequest::ImportCadFile { path, target_group } => {
             if is_cancelled(cancel) {
                 return JobOutcome::Cancelled {
                     job_id,
@@ -858,6 +905,7 @@ fn execute_job(
                 job_id,
                 result: Box::new(JobResult::CadFileImported {
                     file_name,
+                    target_group,
                     source_path: path,
                     source_sha256,
                     layers,
@@ -1448,10 +1496,10 @@ fn execute_job(
             );
             let topo_ref = topo
                 .as_ref()
-                .map(|(name, mesh, bvh)| (name.as_str(), mesh, bvh));
+                .map(|(name, mesh, bvh)| (name.as_str(), mesh.as_ref(), bvh.as_ref()));
             let base_ref = pit_base
                 .as_ref()
-                .map(|(name, mesh, bvh)| (name.as_str(), mesh, bvh));
+                .map(|(name, mesh, bvh)| (name.as_str(), mesh.as_ref(), bvh.as_ref()));
             let seam_specs: Vec<SeamSectionSpec<'_>> = seams
                 .iter()
                 .map(|s| SeamSectionSpec {
@@ -1547,10 +1595,10 @@ fn execute_job(
 
             let topo_ref = topo
                 .as_ref()
-                .map(|(name, mesh, bvh)| (name.as_str(), mesh, bvh));
+                .map(|(name, mesh, bvh)| (name.as_str(), mesh.as_ref(), bvh.as_ref()));
             let base_ref = pit_base
                 .as_ref()
-                .map(|(name, mesh, bvh)| (name.as_str(), mesh, bvh));
+                .map(|(name, mesh, bvh)| (name.as_str(), mesh.as_ref(), bvh.as_ref()));
             let seam_specs: Vec<SeamSectionSpec<'_>> = seams
                 .iter()
                 .map(|s| SeamSectionSpec {

@@ -21,19 +21,22 @@ use havex_geom::{
     TextAnnotation, TinMesh, TinVolumeResult, Vec2, Vec3,
 };
 use havex_io::{
-    compute_file_sha256, extract_boundary_features_with_mode, inspect_dgn_file, read_dgn_file,
-    sanitize_raw_data, BoundaryHoleMode, ContourDxfMode, DgnFileSummary, DgnReadOptions,
-    DiagnosticReport, HvxGeometry, IoError, ProjectBundle, RawImportData, SectionDxfMode,
-    SectionDxfOptions, Severity as DiagSeverity,
+    compute_file_sha256, extract_boundary_features_with_mode, index_dgn_file, inspect_dgn_file,
+    lineweight_mm_to_px, read_dgn_file, read_dgn_layer_from_index, sanitize_raw_data,
+    BoundaryHoleMode, ContourDxfMode, DgnFileSummary, DgnLayerIndex, DgnLayerSummary,
+    DgnReadOptions, DgnRecordSlice, DiagnosticReport, HvxGeometry, IoError, LineTypePattern,
+    ProjectBundle, RawImportData, SectionDxfMode, SectionDxfOptions, Severity as DiagSeverity,
 };
 use havex_render::{
     build_boundary_lines, build_breakline_lines, build_contour_lines, build_spatial_chunks,
-    build_wireframe_lines, compute_project_origin, world_to_rtc_f32, Camera64, ChunkBuildOptions,
-    ColorMode, FrameRenderStats, LineGeometry, LineKind, LineLayerManager, LineVertex,
-    MeshLayerManager, RenderError, ShadingMode, MIN_CAMERA_DISTANCE,
+    build_wireframe_lines, compute_project_origin, Camera64, ChunkBuildOptions, ColorMode,
+    FrameRenderStats, LineGeometry, LineKind, LineLayerManager, LineStyle, MeshLayerManager,
+    PointGeometry, PointLayerManager, RenderError, ShadingMode, DEFAULT_LINE_WIDTH_PX,
+    MIN_CAMERA_DISTANCE,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
@@ -45,6 +48,14 @@ pub const SECTION_LINE_OVERLAY_ID: &str = "__havex_section_line__";
 
 /// Internal layer ID used in `LineLayerManager` for the focused diagnostic issue 3D crosshair.
 pub const ISSUE_MARKER_OVERLAY_ID: &str = "__havex_issue_marker__";
+
+/// When importing more than this many `.dgn` layers at once, keep them Cold (`visible = false`,
+/// `raw_data = None`) until toggled visible to minimize RAM usage.
+pub const DGN_AUTO_COLD_LAYER_THRESHOLD: usize = 5;
+
+/// Default RAM budget (48 MB) for keeping recently hidden Cold-backed CAD layers Warm for fast
+/// re-toggle before evicting the oldest unpinned layers back to Cold.
+pub const DEFAULT_CAD_WARM_CACHE_BUDGET_BYTES: usize = 48 * 1024 * 1024;
 
 const LAYER_PALETTE: [[f32; 4]; 8] = [
     [0.42, 0.68, 0.52, 1.0],
@@ -642,25 +653,38 @@ impl Measure3DResult {
     }
 }
 
+/// Active sub-tab in the lower pane of the Layer Tree dock panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LowerPaneTab {
+    #[default]
+    Properties,
+    Display,
+}
+
 /// State for a single TIN surface layer loaded into the viewport.
 pub struct SurfaceLayerState {
     pub id: String,
     pub name: String,
     pub source_path: Option<PathBuf>,
     pub source_layer_name: Option<String>,
-    pub base_tin: TinMesh,
-    pub base_bvh: FlatBvh,
-    pub trimmed_tin: Option<TinMesh>,
-    pub trimmed_bvh: Option<FlatBvh>,
-    pub cropped_tin: Option<TinMesh>,
-    pub cropped_bvh: Option<FlatBvh>,
+    /// Parent group label shown 1 level below `Surfaces` in the Layer Tree.
+    pub group_name: Option<String>,
+    pub base_tin: Arc<TinMesh>,
+    pub base_bvh: Arc<FlatBvh>,
+    pub trimmed_tin: Option<Arc<TinMesh>>,
+    pub trimmed_bvh: Option<Arc<FlatBvh>>,
+    pub cropped_tin: Option<Arc<TinMesh>>,
+    pub cropped_bvh: Option<Arc<FlatBvh>>,
     pub active_area_2d_m2: f64,
     pub visible: bool,
+    /// Temporary viewport display toggle from the Display tab (lamp icon), independent of Layer Tree `visible`.
+    pub display_visible: bool,
     pub show_mesh: bool,
     pub show_wireframe: bool,
     pub show_breaklines: bool,
     pub show_contours: bool,
     pub show_texts: bool,
+    pub show_annotations: bool,
     pub texts: Vec<TextAnnotation>,
     pub solid_color: [f32; 4],
     pub wireframe_color: [f32; 4],
@@ -698,15 +722,31 @@ impl SurfaceLayerState {
     pub fn active_tin(&self) -> &TinMesh {
         if self.crop_enabled {
             if let Some(ref cropped) = self.cropped_tin {
-                return cropped;
+                return cropped.as_ref();
             }
         }
         if self.max_edge_enabled {
             if let Some(ref trimmed) = self.trimmed_tin {
-                return trimmed;
+                return trimmed.as_ref();
             }
         }
-        &self.base_tin
+        self.base_tin.as_ref()
+    }
+
+    /// Cheap zero-copy shared handle to [`Self::active_tin`] for background workers.
+    #[inline]
+    pub fn active_tin_arc(&self) -> Arc<TinMesh> {
+        if self.crop_enabled {
+            if let Some(ref cropped) = self.cropped_tin {
+                return Arc::clone(cropped);
+            }
+        }
+        if self.max_edge_enabled {
+            if let Some(ref trimmed) = self.trimmed_tin {
+                return Arc::clone(trimmed);
+            }
+        }
+        Arc::clone(&self.base_tin)
     }
 
     /// BVH matching [`Self::active_tin`].
@@ -714,15 +754,31 @@ impl SurfaceLayerState {
     pub fn active_bvh(&self) -> &FlatBvh {
         if self.crop_enabled {
             if let Some(ref cropped_bvh) = self.cropped_bvh {
-                return cropped_bvh;
+                return cropped_bvh.as_ref();
             }
         }
         if self.max_edge_enabled {
             if let Some(ref trimmed_bvh) = self.trimmed_bvh {
-                return trimmed_bvh;
+                return trimmed_bvh.as_ref();
             }
         }
-        &self.base_bvh
+        self.base_bvh.as_ref()
+    }
+
+    /// Cheap zero-copy shared handle to [`Self::active_bvh`] for background workers.
+    #[inline]
+    pub fn active_bvh_arc(&self) -> Arc<FlatBvh> {
+        if self.crop_enabled {
+            if let Some(ref cropped_bvh) = self.cropped_bvh {
+                return Arc::clone(cropped_bvh);
+            }
+        }
+        if self.max_edge_enabled {
+            if let Some(ref trimmed_bvh) = self.trimmed_bvh {
+                return Arc::clone(trimmed_bvh);
+            }
+        }
+        Arc::clone(&self.base_bvh)
     }
 
     /// Resolve the `havex_render::ColorMode` corresponding to this layer's current UI selection.
@@ -753,7 +809,20 @@ impl SurfaceLayerState {
 pub enum SelectedTreeItem {
     CadFile(String),
     CadLayer(String),
+    SurfaceGroup(String),
     Surface(String),
+}
+
+/// Backing `.dgn` byte-range metadata allowing a CAD layer to stay Cold (`raw_data = None`)
+/// until displayed or needed for TIN building, and to be evicted back to Cold when hidden.
+#[derive(Debug, Clone)]
+pub struct DgnColdSource {
+    pub path: PathBuf,
+    pub origin: [f64; 3],
+    pub layer_name: String,
+    pub records: Vec<DgnRecordSlice>,
+    pub summary: DgnLayerSummary,
+    pub total_record_bytes: u64,
 }
 
 /// State for an imported CAD / boundary vector layer (Group 1: actual DXF/DGN/CSV data,
@@ -767,19 +836,71 @@ pub struct BoundaryLayerState {
     pub features: Vec<BoundaryFeature>,
     /// Original raw CAD geometry (points, strings, 3DFACE, texts) for direct viewing & TIN building.
     pub raw_data: Option<RawImportData>,
+    /// Optional on-demand `.dgn` byte-range source for 3-tier Hot/Warm/Cold memory residency.
+    pub cold_source: Option<DgnColdSource>,
+    /// Estimated heap bytes currently resident for `raw_data` + `features` + `texts`.
+    pub estimated_ram_bytes: usize,
+    /// Monotonic access counter used for LRU eviction of hidden Warm layers.
+    pub last_access_tick: u64,
     /// Cached 3D AABB covering both raw CAD entities and extracted polygons.
     pub bounds_aabb: Option<Aabb3>,
     /// Optional ID of the `SurfaceLayerState` last built from this CAD layer.
     pub built_surface_id: Option<String>,
     pub visible: bool,
+    /// Temporary viewport display toggle from the Display tab (lamp icon), independent of Layer Tree `visible`.
+    pub display_visible: bool,
     pub color: [f32; 4],
+    /// Screen-space stroke width in pixels (initialized from DXF `LAYER` lineweight when present).
+    pub line_width_px: f32,
+    /// Dash pattern (initialized from DXF `LAYER`/`LTYPE` when present).
+    pub linetype: LineTypePattern,
+    /// When `true`, per-entity DXF color/lineweight/linetype overrides take precedence over layer defaults.
+    pub use_entity_styles: bool,
     pub elevation_z: f64,
     pub show_texts: bool,
+    pub show_annotations: bool,
     pub texts: Vec<TextAnnotation>,
     pub audit_recipe: Option<LayerAuditRecipe>,
 }
 
+impl SurfaceLayerState {
+    /// Returns `true` when this surface is both checked in Layer Tree and lamp-enabled in Display.
+    #[inline]
+    pub fn is_displayed(&self) -> bool {
+        self.visible && self.display_visible
+    }
+
+    /// Display label of the parent group under `Surfaces` in the Layer Tree.
+    pub fn resolved_group_name(&self) -> String {
+        if let Some(ref g) = self.group_name {
+            if !g.trim().is_empty() {
+                return g.clone();
+            }
+        }
+        if let Some(ref p) = self.source_path {
+            if let Some(fname) = p.file_name().and_then(|s| s.to_str()) {
+                return fname.to_string();
+            }
+        }
+        "Surfaces".to_string()
+    }
+
+    pub fn plain_text_count(&self) -> usize {
+        self.texts.iter().filter(|t| !t.is_annotation()).count()
+    }
+
+    pub fn annotation_count(&self) -> usize {
+        self.texts.iter().filter(|t| t.is_annotation()).count()
+    }
+}
+
 impl BoundaryLayerState {
+    /// Returns `true` when this CAD layer is both checked in Layer Tree and lamp-enabled in Display.
+    #[inline]
+    pub fn is_displayed(&self) -> bool {
+        self.visible && self.display_visible
+    }
+
     /// Display label of the parent file group in the Layer Tree.
     pub fn resolved_file_group(&self) -> String {
         if let Some(ref g) = self.file_group_name {
@@ -795,16 +916,26 @@ impl BoundaryLayerState {
         "Imported Layers".to_string()
     }
 
+    /// Returns `true` when this layer is currently Cold (not loaded in RAM, backed by disk index).
+    #[inline]
+    pub fn is_cold(&self) -> bool {
+        self.raw_data.is_none() && self.cold_source.is_some()
+    }
+
     /// Returns `true` if this CAD layer contains enough geometry to build a TIN surface.
     pub fn can_build_surface(&self) -> bool {
-        let Some(ref raw) = self.raw_data else {
-            return false;
-        };
-        if !raw.mesh.triangles.is_empty() {
-            return true;
+        if let Some(ref raw) = self.raw_data {
+            if !raw.mesh.triangles.is_empty() {
+                return true;
+            }
+            let vtx_count = raw.points.len() + raw.strings.total_vertices();
+            return vtx_count >= 3;
         }
-        let vtx_count = raw.points.len() + raw.strings.total_vertices();
-        vtx_count >= 3
+        if let Some(ref cold) = self.cold_source {
+            return cold.summary.point_count + cold.summary.line_count + cold.summary.polygon_count
+                > 0;
+        }
+        false
     }
 
     /// Short 1-line summary badge for the compact Layer Tree row.
@@ -824,9 +955,38 @@ impl BoundaryLayerState {
             }
         }
         if !self.texts.is_empty() {
-            return format!("{} txt", self.texts.len());
+            let txt = self.plain_text_count();
+            let ann = self.annotation_count();
+            return match (txt, ann) {
+                (t, a) if t > 0 && a > 0 => format!("{t} txt, {a} anno"),
+                (_, a) if a > 0 => format!("{a} anno"),
+                (t, _) => format!("{t} txt"),
+            };
+        }
+        if let Some(ref cold) = self.cold_source {
+            let s = &cold.summary;
+            if s.polygon_count > 0 {
+                return format!("{} poly (lazy)", s.polygon_count);
+            }
+            if s.line_count > 0 {
+                return format!("{} str (lazy)", s.line_count);
+            }
+            if s.point_count > 0 {
+                return format!("{} pts (lazy)", s.point_count);
+            }
+            if s.text_count > 0 {
+                return format!("{} txt (lazy)", s.text_count);
+            }
         }
         "empty".to_string()
+    }
+
+    pub fn plain_text_count(&self) -> usize {
+        self.texts.iter().filter(|t| !t.is_annotation()).count()
+    }
+
+    pub fn annotation_count(&self) -> usize {
+        self.texts.iter().filter(|t| t.is_annotation()).count()
     }
 
     /// 3D bounding box of all geometry in this CAD layer.
@@ -847,6 +1007,47 @@ impl BoundaryLayerState {
         }
         union
     }
+}
+
+fn estimate_cad_layer_ram_bytes(
+    raw: Option<&RawImportData>,
+    features: &[BoundaryFeature],
+    texts: &[TextAnnotation],
+) -> usize {
+    let mut bytes = 0usize;
+    if let Some(r) = raw {
+        bytes += r.points.points.len() * std::mem::size_of::<Vec3>();
+        bytes += r
+            .points
+            .layers
+            .iter()
+            .map(|s| s.capacity() + 24)
+            .sum::<usize>();
+        bytes += r.point_colors.len() * std::mem::size_of::<Option<[f32; 4]>>();
+        for poly in &r.strings.polylines {
+            bytes += poly.vertices.len() * std::mem::size_of::<Vec3>() + 48;
+        }
+        bytes += r.polyline_styles.len() * std::mem::size_of::<Option<havex_io::CadEntityStyle>>();
+        bytes += r.mesh.vertices.len() * std::mem::size_of::<Vec3>();
+        bytes += r.mesh.triangles.len() * std::mem::size_of::<[u32; 3]>();
+        bytes += r
+            .mesh
+            .layers
+            .iter()
+            .map(|s| s.capacity() + 24)
+            .sum::<usize>();
+        bytes += r.mesh_triangle_colors.len() * std::mem::size_of::<Option<[f32; 4]>>();
+    }
+    for f in features {
+        bytes += f.polygon.exterior.len() * std::mem::size_of::<Vec2>() + 64;
+        for h in &f.polygon.holes {
+            bytes += h.len() * std::mem::size_of::<Vec2>() + 24;
+        }
+    }
+    for t in texts {
+        bytes += std::mem::size_of::<TextAnnotation>() + t.text.capacity() + t.layer.capacity();
+    }
+    bytes
 }
 
 fn compute_raw_data_aabb(raw: &RawImportData) -> Option<Aabb3> {
@@ -882,93 +1083,160 @@ fn build_cad_layer_lines(bnd: &BoundaryLayerState, origin: [f64; 3]) -> LineGeom
         return build_boundary_lines(&bnd.features, origin, bnd.elevation_z, bnd.color);
     };
 
-    let mut vertices: Vec<LineVertex> = Vec::new();
-    let mut min_rtc = [f64::INFINITY; 3];
-    let mut max_rtc = [f64::NEG_INFINITY; 3];
-    let mut push_seg = |a: Vec3, b: Vec3, color: [f32; 4]| {
+    let mut geom = LineGeometry::default();
+    let mut has_points = false;
+    let layer_dash = bnd.linetype.to_gpu_dash_params(1.0);
+    let layer_style = LineStyle {
+        width_px: bnd.line_width_px,
+        dash_pattern: layer_dash,
+    };
+
+    let mut push_seg = |a: Vec3,
+                        b: Vec3,
+                        color: [f32; 4],
+                        style: LineStyle,
+                        dist_start_m: f32,
+                        dist_end_m: f32| {
         if !a.is_finite() || !b.is_finite() {
             return;
         }
-        let ra = [a.x - origin[0], a.y - origin[1], a.z - origin[2]];
-        let rb = [b.x - origin[0], b.y - origin[1], b.z - origin[2]];
-        for r in [ra, rb] {
-            for axis in 0..3 {
-                min_rtc[axis] = min_rtc[axis].min(r[axis]);
-                max_rtc[axis] = max_rtc[axis].max(r[axis]);
-            }
-        }
-        let pa = world_to_rtc_f32([a.x, a.y, a.z], origin);
-        let pb = world_to_rtc_f32([b.x, b.y, b.z], origin);
-        vertices.push(LineVertex {
-            position_rtc: pa,
+        geom.push_world_segment_styled(
+            [a.x, a.y, a.z],
+            [b.x, b.y, b.z],
+            origin,
             color,
-        });
-        vertices.push(LineVertex {
-            position_rtc: pb,
-            color,
-        });
+            style,
+            dist_start_m,
+            dist_end_m,
+            &mut has_points,
+        );
     };
 
-    // 1. All 3D polylines / strings (includes closed polygons at true 3D elevation).
-    for poly in &raw.strings.polylines {
+    // 1. All 3D polylines / strings (preserves DXF per-layer & per-entity color, width, and linetype).
+    for (poly_idx, poly) in raw.strings.polylines.iter().enumerate() {
         if poly.vertices.len() < 2 {
             continue;
         }
+        let ent = if bnd.use_entity_styles {
+            raw.polyline_styles
+                .get(poly_idx)
+                .and_then(|opt| opt.as_ref())
+        } else {
+            None
+        };
+        let color = ent.and_then(|e| e.color).unwrap_or(bnd.color);
+        let width_px = ent
+            .and_then(|e| e.lineweight_mm)
+            .map(lineweight_mm_to_px)
+            .unwrap_or(bnd.line_width_px);
+        let scale = ent.and_then(|e| e.linetype_scale).unwrap_or(1.0);
+        let dash_pattern = ent.and_then(|e| e.linetype.as_ref()).map_or_else(
+            || bnd.linetype.to_gpu_dash_params(scale),
+            |lt| lt.to_gpu_dash_params(scale),
+        );
+        let style = LineStyle {
+            width_px,
+            dash_pattern,
+        };
+
+        let mut cum_dist = 0.0_f64;
         for pair in poly.vertices.windows(2) {
-            push_seg(pair[0], pair[1], bnd.color);
+            let seg_len = pair[0].distance_3d(pair[1]);
+            let d0 = cum_dist as f32;
+            cum_dist += seg_len;
+            let d1 = cum_dist as f32;
+            push_seg(pair[0], pair[1], color, style, d0, d1);
         }
         if poly.closed && poly.vertices.len() >= 3 {
             if let (Some(&last), Some(&first)) = (poly.vertices.last(), poly.vertices.first()) {
-                push_seg(last, first, bnd.color);
+                let seg_len = last.distance_3d(first);
+                let d0 = cum_dist as f32;
+                cum_dist += seg_len;
+                let d1 = cum_dist as f32;
+                push_seg(last, first, color, style, d0, d1);
             }
         }
     }
 
-    // 2. 3DFACE triangle edges.
-    for &[i0, i1, i2] in &raw.mesh.triangles {
-        if let (Some(&v0), Some(&v1), Some(&v2)) = (
-            raw.mesh.vertices.get(i0 as usize),
-            raw.mesh.vertices.get(i1 as usize),
-            raw.mesh.vertices.get(i2 as usize),
-        ) {
-            push_seg(v0, v1, bnd.color);
-            push_seg(v1, v2, bnd.color);
-            push_seg(v2, v0, bnd.color);
+    // 2. 3DFACE triangle edges (deduplicated when uniform layer color; preserves per-entity DXF color when present).
+    let per_tri_colors = bnd.use_entity_styles && !raw.mesh_triangle_colors.is_empty();
+    if per_tri_colors {
+        for (tri_idx, &[i0, i1, i2]) in raw.mesh.triangles.iter().enumerate() {
+            if let (Some(&v0), Some(&v1), Some(&v2)) = (
+                raw.mesh.vertices.get(i0 as usize),
+                raw.mesh.vertices.get(i1 as usize),
+                raw.mesh.vertices.get(i2 as usize),
+            ) {
+                let tri_color = raw
+                    .mesh_triangle_colors
+                    .get(tri_idx)
+                    .copied()
+                    .flatten()
+                    .unwrap_or(bnd.color);
+                let l01 = v0.distance_3d(v1) as f32;
+                let l12 = v1.distance_3d(v2) as f32;
+                let l20 = v2.distance_3d(v0) as f32;
+                push_seg(v0, v1, tri_color, layer_style, 0.0, l01);
+                push_seg(v1, v2, tri_color, layer_style, 0.0, l12);
+                push_seg(v2, v0, tri_color, layer_style, 0.0, l20);
+            }
+        }
+    } else if !raw.mesh.triangles.is_empty() {
+        let mut seen_edges: std::collections::HashSet<[u32; 2]> =
+            std::collections::HashSet::with_capacity(raw.mesh.triangles.len() * 2);
+        for &[i0, i1, i2] in &raw.mesh.triangles {
+            for edge in [
+                havex_geom::canonical_edge(i0, i1),
+                havex_geom::canonical_edge(i1, i2),
+                havex_geom::canonical_edge(i2, i0),
+            ] {
+                if seen_edges.insert(edge) {
+                    if let (Some(&a), Some(&b)) = (
+                        raw.mesh.vertices.get(edge[0] as usize),
+                        raw.mesh.vertices.get(edge[1] as usize),
+                    ) {
+                        let len = a.distance_3d(b) as f32;
+                        push_seg(a, b, bnd.color, layer_style, 0.0, len);
+                    }
+                }
+            }
         }
     }
 
-    // 3. Point markers as compact 3D cross ticks when points exist.
-    if !raw.points.points.is_empty() {
-        let tick = 0.35;
-        for &pt in &raw.points.points {
-            push_seg(
-                Vec3::new(pt.x - tick, pt.y, pt.z),
-                Vec3::new(pt.x + tick, pt.y, pt.z),
-                bnd.color,
-            );
-            push_seg(
-                Vec3::new(pt.x, pt.y - tick, pt.z),
-                Vec3::new(pt.x, pt.y + tick, pt.z),
-                bnd.color,
-            );
-        }
-    }
-
-    // Fallback to extracted polygons if raw_data had no strings/mesh/points.
-    if vertices.is_empty() && !bnd.features.is_empty() {
+    // Fallback to extracted polygons if raw_data had no strings/mesh (points render via PointLayerManager).
+    if geom.is_empty() && !bnd.features.is_empty() {
         return build_boundary_lines(&bnd.features, origin, bnd.elevation_z, bnd.color);
     }
 
-    if vertices.is_empty() {
-        min_rtc = [0.0; 3];
-        max_rtc = [0.0; 3];
-    }
+    geom
+}
 
-    LineGeometry {
-        vertices,
-        local_aabb_min: min_rtc,
-        local_aabb_max: max_rtc,
+fn build_cad_layer_points(bnd: &BoundaryLayerState, origin: [f64; 3]) -> PointGeometry {
+    let Some(ref raw) = bnd.raw_data else {
+        return PointGeometry::default();
+    };
+    if raw.points.points.is_empty() {
+        return PointGeometry::default();
     }
+    let mut geom = PointGeometry {
+        points: Vec::with_capacity(raw.points.points.len()),
+        local_aabb_min: [0.0; 3],
+        local_aabb_max: [0.0; 3],
+    };
+    let mut has_points = false;
+    for (pt_idx, &pt) in raw.points.points.iter().enumerate() {
+        let pt_color = if bnd.use_entity_styles {
+            raw.point_colors
+                .get(pt_idx)
+                .copied()
+                .flatten()
+                .unwrap_or(bnd.color)
+        } else {
+            bnd.color
+        };
+        geom.push_world_point([pt.x, pt.y, pt.z], origin, pt_color, &mut has_points);
+    }
+    geom
 }
 
 /// Modal state for selecting layers to import from a MineScape / Mincom `.dgn` file.
@@ -978,6 +1246,57 @@ pub struct DgnImportModalState {
     pub summary: DgnFileSummary,
     pub selected: Vec<bool>,
     pub import_as_boundary: bool,
+    /// Optional target CAD group to merge selected layers into (`None` = file name as group).
+    pub target_group: Option<String>,
+}
+
+/// Tree domain for group creation/renaming modals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GroupDomain {
+    Cad,
+    Surface,
+}
+
+/// Action mode for the Layer Tree group name dialog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GroupDialogMode {
+    Create {
+        domain: GroupDomain,
+    },
+    Rename {
+        domain: GroupDomain,
+        old_name: String,
+    },
+}
+
+/// Modal state for creating or renaming a group in the Layer Tree.
+#[derive(Debug, Clone)]
+pub struct GroupDialogState {
+    pub mode: GroupDialogMode,
+    pub input_name: String,
+    pub error: Option<String>,
+}
+
+/// Modal state for building a TIN surface from a CAD layer (group selection/creation + surface name).
+#[derive(Debug, Clone)]
+pub struct BuildTinDialogState {
+    pub cad_layer_id: String,
+    pub source_layer_name: String,
+    pub selected_group: String,
+    pub create_new_group: bool,
+    pub new_group_name: String,
+    pub surface_name: String,
+    pub error: Option<String>,
+}
+
+/// Modal state for choosing or creating a target CAD group when dropping `.dxf` file(s).
+#[derive(Debug, Clone)]
+pub struct DxfImportGroupDialogState {
+    pub paths: Vec<PathBuf>,
+    pub selected_group: String,
+    pub create_new_group: bool,
+    pub new_group_name: String,
+    pub error: Option<String>,
 }
 
 /// Root application state decoupled from `eframe`/`egui` windowing so all core logic is unit-testable.
@@ -989,13 +1308,24 @@ pub struct AppState {
     pub camera: Camera64,
     pub surfaces: Vec<SurfaceLayerState>,
     pub boundaries: Vec<BoundaryLayerState>,
+    /// Explicit ordered CAD group names (supports empty groups created via `New Group`).
+    pub cad_groups: Vec<String>,
+    /// Explicit ordered Surface group names (supports empty groups created via `New Group`).
+    pub surface_groups: Vec<String>,
     pub selected_tree_item: Option<SelectedTreeItem>,
+    /// Active tab at the bottom of the Layer Tree lower pane (`Properties` vs `Display`).
+    pub lower_pane_tab: LowerPaneTab,
+    /// Ordered layer IDs (surfaces + boundaries) for viewport display order; index `0` is top-most.
+    pub display_order: Vec<String>,
     pub mesh_manager: MeshLayerManager,
     pub line_manager: LineLayerManager,
+    pub point_manager: PointLayerManager,
     pub interaction_mode: InteractionMode,
     /// Persistent 3D rotation pivot in full `f64` UTM world space (set by `C`, stays fixed during pan).
     pub pivot_world: Option<Vec3>,
     pub show_pivot_axis: bool,
+    /// Global master toggle for displaying DXF annotations (`TextKind::Annotation`) in the 3D viewport.
+    pub show_annotations: bool,
     pub is_orbiting: bool,
     /// Viewport-local drag start `[x, y]` while dragging a `W` Zoom Window rectangle.
     pub zoom_window_start: Option<[f32; 2]>,
@@ -1012,12 +1342,19 @@ pub struct AppState {
     pub last_import_report: Option<DiagnosticReport>,
     pub diagnostics: DiagnosticsUiState,
     pub dgn_import_modal: Option<DgnImportModalState>,
+    pub dxf_import_group_dialog: Option<DxfImportGroupDialogState>,
+    pub group_dialog: Option<GroupDialogState>,
+    pub build_tin_dialog: Option<BuildTinDialogState>,
+    pending_dxf_import_queue: VecDeque<(PathBuf, String)>,
     pub worker: WorkerManager,
     pub active_job: Option<ActiveJobStatus>,
     pub frame_stats: FrameRenderStats,
     pub fps: f32,
     pub status_message: String,
     pub last_error: Option<String>,
+    /// RAM budget for hidden Warm CAD layers before oldest unpinned layers are evicted to Cold.
+    pub cad_warm_cache_budget_bytes: usize,
+    cad_cache_tick: u64,
     next_layer_seq: u64,
     next_color_idx: usize,
 }
@@ -1050,12 +1387,18 @@ impl AppState {
             camera,
             surfaces: Vec::new(),
             boundaries: Vec::new(),
+            cad_groups: Vec::new(),
+            surface_groups: Vec::new(),
             selected_tree_item: None,
+            lower_pane_tab: LowerPaneTab::Properties,
+            display_order: Vec::new(),
             mesh_manager: MeshLayerManager::new(),
             line_manager: LineLayerManager::new(),
+            point_manager: PointLayerManager::new(),
             interaction_mode: InteractionMode::Navigate,
             pivot_world: None,
             show_pivot_axis: false,
+            show_annotations: false,
             is_orbiting: false,
             zoom_window_start: None,
             pick_box_drag: None,
@@ -1070,6 +1413,10 @@ impl AppState {
             last_import_report: None,
             diagnostics: DiagnosticsUiState::default(),
             dgn_import_modal: None,
+            dxf_import_group_dialog: None,
+            group_dialog: None,
+            build_tin_dialog: None,
+            pending_dxf_import_queue: VecDeque::new(),
             worker: WorkerManager::new(),
             active_job: None,
             frame_stats: FrameRenderStats::default(),
@@ -1077,9 +1424,37 @@ impl AppState {
             status_message: "Ready — Import DXF, DGN, CSV, .dat, or Open .havex project."
                 .to_string(),
             last_error: None,
+            cad_warm_cache_budget_bytes: DEFAULT_CAD_WARM_CACHE_BUDGET_BYTES,
+            cad_cache_tick: 0,
             next_layer_seq: 1,
             next_color_idx: 0,
         }
+    }
+
+    /// Total number of annotation items (`TextKind::Annotation`) across all loaded layers.
+    pub fn total_annotation_count(&self) -> usize {
+        self.surfaces
+            .iter()
+            .map(SurfaceLayerState::annotation_count)
+            .sum::<usize>()
+            + self
+                .boundaries
+                .iter()
+                .map(BoundaryLayerState::annotation_count)
+                .sum::<usize>()
+    }
+
+    /// Total number of plain CAD `TEXT` items (`TextKind::Text`) across all loaded layers.
+    pub fn total_plain_text_count(&self) -> usize {
+        self.surfaces
+            .iter()
+            .map(SurfaceLayerState::plain_text_count)
+            .sum::<usize>()
+            + self
+                .boundaries
+                .iter()
+                .map(BoundaryLayerState::plain_text_count)
+                .sum::<usize>()
     }
 
     fn alloc_layer_id(&mut self, prefix: &str) -> String {
@@ -1142,7 +1517,8 @@ impl AppState {
         let text_count = raw.texts.len();
         if let Some(surf) = self.surfaces.iter_mut().find(|s| s.id == id) {
             surf.texts = raw.texts;
-            surf.show_texts = !surf.texts.is_empty();
+            surf.show_texts = surf.plain_text_count() > 0;
+            surf.show_annotations = false;
             surf.diagnostics_warnings = warnings;
             surf.diagnostics_hard_warnings = hard_warnings;
             surf.audit_recipe = Some(LayerAuditRecipe {
@@ -1194,7 +1570,8 @@ impl AppState {
         let text_count = raw.texts.len();
         if let Some(bnd) = self.boundaries.iter_mut().find(|b| b.id == id) {
             bnd.texts = raw.texts;
-            bnd.show_texts = !bnd.texts.is_empty();
+            bnd.show_texts = bnd.plain_text_count() > 0;
+            bnd.show_annotations = false;
             bnd.audit_recipe = Some(LayerAuditRecipe {
                 source_path: Some(path.display().to_string()),
                 source_sha256: sha,
@@ -1218,6 +1595,17 @@ impl AppState {
         path: PathBuf,
         import_as_boundary: bool,
     ) -> Result<(), AppError> {
+        self.open_dgn_import_dialog_for_group(path, import_as_boundary, None)
+    }
+
+    /// Inspect a MineScape `.dgn` file and open the layer-selection modal, optionally
+    /// targeting an existing CAD group to merge selected layers into.
+    pub fn open_dgn_import_dialog_for_group(
+        &mut self,
+        path: PathBuf,
+        import_as_boundary: bool,
+        target_group: Option<String>,
+    ) -> Result<(), AppError> {
         let summary = inspect_dgn_file(&path)?;
         if summary.layers.is_empty() {
             return Err(AppError::NoGeometryInFile(path.display().to_string()));
@@ -1239,6 +1627,7 @@ impl AppState {
             summary,
             selected,
             import_as_boundary,
+            target_group,
         });
         self.status_message =
             format!("Loaded .dgn inventory ({count} layer(s)). Select layers to import.");
@@ -1292,7 +1681,8 @@ impl AppState {
                 )?;
                 if let Some(bnd) = self.boundaries.iter_mut().find(|b| b.id == bid) {
                     bnd.texts = raw.texts;
-                    bnd.show_texts = !bnd.texts.is_empty();
+                    bnd.show_texts = bnd.plain_text_count() > 0;
+                    bnd.show_annotations = false;
                     bnd.audit_recipe = Some(LayerAuditRecipe {
                         source_path: Some(path.display().to_string()),
                         source_sha256: sha.clone(),
@@ -1328,7 +1718,8 @@ impl AppState {
                 if let Some(surf) = self.surfaces.iter_mut().find(|s| s.id == sid) {
                     surf.source_layer_name = Some(layer_name.clone());
                     surf.texts = raw.texts;
-                    surf.show_texts = !surf.texts.is_empty();
+                    surf.show_texts = surf.plain_text_count() > 0;
+                    surf.show_annotations = false;
                     surf.diagnostics_warnings = warnings;
                     surf.diagnostics_hard_warnings = hard_warnings;
                     surf.audit_recipe = Some(LayerAuditRecipe {
@@ -1385,6 +1776,16 @@ impl AppState {
         tin: TinMesh,
         source_path: Option<PathBuf>,
     ) -> Result<String, AppError> {
+        self.add_surface_tin_in_group(name, tin, source_path, None)
+    }
+
+    fn add_surface_tin_in_group(
+        &mut self,
+        name: impl Into<String>,
+        tin: TinMesh,
+        source_path: Option<PathBuf>,
+        group_override: Option<String>,
+    ) -> Result<String, AppError> {
         let origin = self.ensure_project_origin(tin.aabb)?;
         let bvh = FlatBvh::build(&tin);
         let id = self.alloc_layer_id("surf");
@@ -1404,24 +1805,34 @@ impl AppState {
         );
 
         let active_area_2d_m2 = tin.area_2d();
+        let group_name = group_override.or_else(|| {
+            source_path
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .and_then(|s| s.to_str())
+                .map(ToOwned::to_owned)
+        });
         let entry = SurfaceLayerState {
             id: id.clone(),
             name: name.into(),
             source_path,
             source_layer_name: None,
-            base_tin: tin,
-            base_bvh: bvh,
+            group_name,
+            base_tin: Arc::new(tin),
+            base_bvh: Arc::new(bvh),
             trimmed_tin: None,
             trimmed_bvh: None,
             cropped_tin: None,
             cropped_bvh: None,
             active_area_2d_m2,
             visible: true,
+            display_visible: true,
             show_mesh: true,
             show_wireframe: false,
             show_breaklines: false,
             show_contours: false,
             show_texts: false,
+            show_annotations: false,
             texts: Vec::new(),
             solid_color: color,
             wireframe_color: [0.12, 0.14, 0.18, 0.85],
@@ -1452,7 +1863,10 @@ impl AppState {
             audit_recipe: None,
         };
 
+        let resolved_group = entry.resolved_group_name();
         self.surfaces.push(entry);
+        self.ensure_surface_group(&resolved_group);
+        self.sync_display_order();
         Ok(id)
     }
 
@@ -1489,6 +1903,12 @@ impl AppState {
             .and_then(|p| p.file_name())
             .and_then(|s| s.to_str())
             .map(ToOwned::to_owned);
+        self.cad_cache_tick = self.cad_cache_tick.saturating_add(1);
+        let tick = self.cad_cache_tick;
+        let est_bytes = estimate_cad_layer_ram_bytes(None, &features, &[]);
+        let resolved_group = file_group_name
+            .clone()
+            .unwrap_or_else(|| "Imported Layers".to_string());
         self.boundaries.push(BoundaryLayerState {
             id: id.clone(),
             name: name.into(),
@@ -1496,15 +1916,25 @@ impl AppState {
             file_group_name,
             features,
             raw_data: None,
+            cold_source: None,
+            estimated_ram_bytes: est_bytes,
+            last_access_tick: tick,
             bounds_aabb: Some(union_aabb),
             built_surface_id: None,
             visible: true,
+            display_visible: true,
             color,
+            line_width_px: DEFAULT_LINE_WIDTH_PX,
+            linetype: LineTypePattern::Solid,
+            use_entity_styles: true,
             elevation_z: elev_z,
             show_texts: false,
+            show_annotations: false,
             texts: Vec::new(),
             audit_recipe: None,
         });
+        self.ensure_cad_group(&resolved_group);
+        self.sync_display_order();
         Ok(id)
     }
 
@@ -1514,7 +1944,7 @@ impl AppState {
         &mut self,
         file_group_name: impl Into<String>,
         layer_name: impl Into<String>,
-        raw_data: RawImportData,
+        mut raw_data: RawImportData,
         features: Vec<BoundaryFeature>,
         source_path: Option<PathBuf>,
         audit_recipe: Option<LayerAuditRecipe>,
@@ -1536,48 +1966,102 @@ impl AppState {
             });
         }
 
-        let origin = if let Some(bb) = union_aabb {
-            self.ensure_project_origin(bb)?
-        } else {
-            self.project_origin.unwrap_or([0.0, 0.0, 0.0])
-        };
+        if let Some(bb) = union_aabb {
+            self.ensure_project_origin(bb)?;
+        }
 
         let id = self.alloc_layer_id("cad");
-        let color = self.next_palette_color();
-        let texts = raw_data.texts.clone();
-        let show_texts = !texts.is_empty();
+        let layer_name_str = layer_name.into();
+        let dxf_layer_style = raw_data
+            .layer_styles
+            .get(&layer_name_str)
+            .or_else(|| raw_data.layer_styles.values().next());
+        let first_entity_color = raw_data
+            .polyline_styles
+            .iter()
+            .find_map(|s| s.as_ref().and_then(|e| e.color))
+            .or_else(|| {
+                raw_data
+                    .mesh_triangle_colors
+                    .iter()
+                    .copied()
+                    .flatten()
+                    .next()
+            })
+            .or_else(|| raw_data.point_colors.iter().copied().flatten().next());
+        let color = dxf_layer_style
+            .and_then(|s| s.color)
+            .or(first_entity_color)
+            .unwrap_or_else(|| self.next_palette_color());
+        let line_width_px = dxf_layer_style
+            .and_then(|s| s.lineweight_mm)
+            .map(lineweight_mm_to_px)
+            .unwrap_or(DEFAULT_LINE_WIDTH_PX);
+        let linetype = dxf_layer_style
+            .map(|s| s.linetype.clone())
+            .unwrap_or(LineTypePattern::Solid);
+        // Move texts out of raw_data instead of cloning to avoid duplicating text memory.
+        let texts = std::mem::take(&mut raw_data.texts);
+        let show_texts = texts.iter().any(|t| !t.is_annotation());
+        let show_annotations = false;
+        self.cad_cache_tick = self.cad_cache_tick.saturating_add(1);
+        let tick = self.cad_cache_tick;
+        let est_bytes = estimate_cad_layer_ram_bytes(Some(&raw_data), &features, &texts);
 
         let bnd = BoundaryLayerState {
             id: id.clone(),
-            name: layer_name.into(),
+            name: layer_name_str,
             source_path,
             file_group_name: Some(file_group_name.into()),
             features,
             raw_data: Some(raw_data),
+            cold_source: None,
+            estimated_ram_bytes: est_bytes,
+            last_access_tick: tick,
             bounds_aabb: union_aabb,
             built_surface_id: None,
-            visible: true,
+            visible: false,
+            display_visible: true,
             color,
+            line_width_px,
+            linetype,
+            use_entity_styles: true,
             elevation_z: elev_z,
             show_texts,
+            show_annotations,
             texts,
             audit_recipe,
         };
-        let geom = build_cad_layer_lines(&bnd, origin);
-        self.line_manager
-            .upsert_overlay(id.clone(), LineKind::Boundary, geom, true);
+        let resolved_group = bnd.resolved_file_group();
         self.boundaries.push(bnd);
+        self.ensure_cad_group(&resolved_group);
+        self.sync_display_order();
         Ok(id)
     }
 
     /// Synchronously import a DXF / CSV / `.dat` file into Group 1 (`CAD Layers`), split per CAD layer.
     pub fn import_cad_file(&mut self, path: &Path) -> Result<Vec<String>, AppError> {
+        self.import_cad_file_into_group(path, None)
+    }
+
+    /// Synchronously import a DXF / CSV / `.dat` file into a specific CAD group (or the file name
+    /// when `target_group` is `None`).
+    pub fn import_cad_file_into_group(
+        &mut self,
+        path: &Path,
+        target_group: Option<&str>,
+    ) -> Result<Vec<String>, AppError> {
         let (raw, report) = load_raw_file(path)?;
         let file_name = path
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("CAD File")
             .to_string();
+        let group_name = target_group
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| file_name.clone());
         let fallback_name = path
             .file_stem()
             .and_then(|s| s.to_str())
@@ -1606,7 +2090,7 @@ impl AppState {
                 ..LayerAuditRecipe::default()
             });
             let id = self.add_cad_layer(
-                file_name.clone(),
+                group_name.clone(),
                 layer_name,
                 layer_raw,
                 features,
@@ -1620,16 +2104,37 @@ impl AppState {
             self.selected_tree_item = Some(SelectedTreeItem::CadLayer(first_id.clone()));
         }
         self.last_import_report = Some(report);
-        self.status_message = format!("Imported '{}' ({} CAD layer(s)).", file_name, ids.len());
+        self.status_message = format!(
+            "Imported '{}' into group '{}' ({} CAD layer(s)).",
+            file_name,
+            group_name,
+            ids.len()
+        );
         self.last_error = None;
         Ok(ids)
     }
 
-    /// Import selected layers from a MineScape `.dgn` file directly into Group 1 (`CAD Layers`).
+    /// Import selected layers from a MineScape `.dgn` file directly into Group 1 (`CAD Layers`),
+    /// using the `.dgn` file name as the CAD group.
     pub fn import_dgn_cad_layers(
         &mut self,
         path: &Path,
         layer_names: &[String],
+    ) -> Result<usize, AppError> {
+        self.import_dgn_cad_layers_into_group(path, layer_names, None)
+    }
+
+    /// Import selected layers from a MineScape `.dgn` file into a specific CAD group (or the `.dgn`
+    /// file name when `target_group` is `None`).
+    ///
+    /// Indexes the `.dgn` file in a single pass. When importing more than
+    /// [`DGN_AUTO_COLD_LAYER_THRESHOLD`] layers at once, layers start Cold (`visible = false`,
+    /// `raw_data = None`) and are loaded on demand via byte-range reads when toggled visible.
+    pub fn import_dgn_cad_layers_into_group(
+        &mut self,
+        path: &Path,
+        layer_names: &[String],
+        target_group: Option<&str>,
     ) -> Result<usize, AppError> {
         if layer_names.is_empty() {
             return Err(AppError::InvalidParameter(
@@ -1642,45 +2147,111 @@ impl AppState {
             .and_then(|s| s.to_str())
             .unwrap_or("design.dgn")
             .to_string();
+        let group_name = target_group
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| file_name.clone());
+        self.ensure_cad_group(&group_name);
+        let index = index_dgn_file(path)?;
+        let by_upper: std::collections::HashMap<String, DgnLayerIndex> = index
+            .layers
+            .into_iter()
+            .map(|l| (l.summary.name.trim().to_ascii_uppercase(), l))
+            .collect();
+
         let sha = compute_file_sha256(path).ok();
         let now_unix = current_unix_timestamp();
+        let start_cold = layer_names.len() > DGN_AUTO_COLD_LAYER_THRESHOLD;
+        let elev_z = self
+            .surfaces
+            .first()
+            .map_or(0.0, |s| s.active_tin().aabb.max.z + 0.25);
+
         let mut imported = 0usize;
         let mut first_id: Option<String> = None;
         let mut last_report: Option<DiagnosticReport> = None;
 
         for layer_name in layer_names {
-            let (raw, report) = read_dgn_file(
-                path,
-                &DgnReadOptions {
-                    layer_filter: Some(vec![layer_name.clone()]),
-                },
-            )?;
-            let features = extract_boundary_features_with_mode(
-                &raw,
-                None,
-                0.001,
-                BoundaryHoleMode::Independent,
-            )
-            .unwrap_or_default();
+            let key = layer_name.trim().to_ascii_uppercase();
+            let Some(layer_idx) = by_upper.get(&key) else {
+                continue;
+            };
+            let cold = DgnColdSource {
+                path: path.to_path_buf(),
+                origin: index.origin,
+                layer_name: layer_idx.summary.name.clone(),
+                records: layer_idx.records.clone(),
+                summary: layer_idx.summary.clone(),
+                total_record_bytes: layer_idx.total_record_bytes,
+            };
             let recipe = Some(LayerAuditRecipe {
                 source_path: Some(path.display().to_string()),
                 source_sha256: sha.clone(),
                 imported_at_unix: Some(now_unix),
                 ..LayerAuditRecipe::default()
             });
-            let id = self.add_cad_layer(
-                file_name.clone(),
-                layer_name.clone(),
-                raw,
-                features,
-                Some(path.to_path_buf()),
-                recipe,
-            )?;
-            if first_id.is_none() {
-                first_id = Some(id);
+
+            if start_cold {
+                let id = self.alloc_layer_id("cad");
+                let color = self.next_palette_color();
+                self.cad_cache_tick = self.cad_cache_tick.saturating_add(1);
+                let tick = self.cad_cache_tick;
+                self.boundaries.push(BoundaryLayerState {
+                    id: id.clone(),
+                    name: cold.layer_name.clone(),
+                    source_path: Some(path.to_path_buf()),
+                    file_group_name: Some(group_name.clone()),
+                    features: Vec::new(),
+                    raw_data: None,
+                    cold_source: Some(cold),
+                    estimated_ram_bytes: 0,
+                    last_access_tick: tick,
+                    bounds_aabb: None,
+                    built_surface_id: None,
+                    visible: false,
+                    display_visible: true,
+                    color,
+                    line_width_px: DEFAULT_LINE_WIDTH_PX,
+                    linetype: LineTypePattern::Solid,
+                    use_entity_styles: true,
+                    elevation_z: elev_z,
+                    show_texts: false,
+                    show_annotations: false,
+                    texts: Vec::new(),
+                    audit_recipe: recipe,
+                });
+                if first_id.is_none() {
+                    first_id = Some(id);
+                }
+                imported += 1;
+            } else {
+                let (raw, report) =
+                    read_dgn_layer_from_index(path, index.origin, &cold.layer_name, &cold.records)?;
+                let features = extract_boundary_features_with_mode(
+                    &raw,
+                    None,
+                    0.001,
+                    BoundaryHoleMode::Independent,
+                )
+                .unwrap_or_default();
+                let id = self.add_cad_layer(
+                    group_name.clone(),
+                    cold.layer_name.clone(),
+                    raw,
+                    features,
+                    Some(path.to_path_buf()),
+                    recipe,
+                )?;
+                if let Some(bnd) = self.boundaries.iter_mut().find(|b| b.id == id) {
+                    bnd.cold_source = Some(cold);
+                }
+                if first_id.is_none() {
+                    first_id = Some(id);
+                }
+                imported += 1;
+                last_report = Some(report);
             }
-            imported += 1;
-            last_report = Some(report);
         }
 
         if let Some(rep) = last_report {
@@ -1689,13 +2260,263 @@ impl AppState {
         if let Some(fid) = first_id {
             self.selected_tree_item = Some(SelectedTreeItem::CadLayer(fid));
         }
-        self.status_message = format!("Imported {imported} .dgn CAD layer(s) from '{file_name}'.");
+        self.status_message = if start_cold {
+            format!(
+                "Indexed {imported} .dgn layer(s) into group '{group_name}' as hidden/on-demand (check layers to load)."
+            )
+        } else {
+            format!("Imported {imported} .dgn CAD layer(s) into group '{group_name}'.")
+        };
         self.last_error = None;
         Ok(imported)
     }
 
-    /// Build a TIN `SurfaceLayerState` (Group 2) from a single CAD layer in Group 1 (`CAD Layers`).
+    /// Hydrate a Cold `.dgn` CAD layer on demand by reading only its byte-range records from disk.
+    ///
+    /// Returns `Ok(true)` if the layer was hydrated from disk, or `Ok(false)` if already resident.
+    pub fn hydrate_cad_layer(&mut self, boundary_id: &str) -> Result<bool, AppError> {
+        let idx = self
+            .boundaries
+            .iter()
+            .position(|b| b.id == boundary_id)
+            .ok_or_else(|| AppError::LayerNotFound(boundary_id.to_string()))?;
+
+        if self.boundaries[idx].raw_data.is_some() {
+            self.cad_cache_tick = self.cad_cache_tick.saturating_add(1);
+            self.boundaries[idx].last_access_tick = self.cad_cache_tick;
+            return Ok(false);
+        }
+
+        let Some(cold) = self.boundaries[idx].cold_source.clone() else {
+            return Ok(false);
+        };
+
+        let (mut raw, report) =
+            read_dgn_layer_from_index(&cold.path, cold.origin, &cold.layer_name, &cold.records)?;
+        let features =
+            extract_boundary_features_with_mode(&raw, None, 0.001, BoundaryHoleMode::Independent)
+                .unwrap_or_default();
+
+        let elev_z = self.boundaries[idx].elevation_z;
+        let mut union_aabb = compute_raw_data_aabb(&raw);
+        for feat in &features {
+            let b = feat.aabb_3d(elev_z);
+            union_aabb = Some(match union_aabb {
+                None => b,
+                Some(mut cur) => {
+                    cur.expand_aabb(b);
+                    cur
+                }
+            });
+        }
+        if let Some(bb) = union_aabb {
+            self.ensure_project_origin(bb)?;
+        }
+
+        let first_entity_color = raw
+            .polyline_styles
+            .iter()
+            .find_map(|s| s.as_ref().and_then(|e| e.color))
+            .or_else(|| raw.mesh_triangle_colors.iter().copied().flatten().next())
+            .or_else(|| raw.point_colors.iter().copied().flatten().next());
+        let texts = std::mem::take(&mut raw.texts);
+        let show_texts = texts.iter().any(|t| !t.is_annotation());
+        let est_bytes = estimate_cad_layer_ram_bytes(Some(&raw), &features, &texts);
+
+        self.cad_cache_tick = self.cad_cache_tick.saturating_add(1);
+        let tick = self.cad_cache_tick;
+        let bnd = &mut self.boundaries[idx];
+        if let Some(c) = first_entity_color {
+            bnd.color = c;
+        }
+        bnd.features = features;
+        bnd.raw_data = Some(raw);
+        bnd.bounds_aabb = union_aabb;
+        bnd.texts = texts;
+        bnd.show_texts = show_texts;
+        bnd.show_annotations = false;
+        bnd.estimated_ram_bytes = est_bytes;
+        bnd.last_access_tick = tick;
+        self.last_import_report = Some(report);
+        Ok(true)
+    }
+
+    /// Returns `true` if a CAD/boundary layer is actively referenced by cropping, volume
+    /// calculations, or picking and therefore must not be evicted to Cold.
+    pub fn is_boundary_pinned(&self, boundary_id: &str) -> bool {
+        if self.surfaces.iter().any(|s| {
+            s.crop_boundary_layer_id.as_deref() == Some(boundary_id)
+                || s.own_boundary_layer_id.as_deref() == Some(boundary_id)
+        }) {
+            return true;
+        }
+        if self
+            .volume
+            .cut_fill_boundaries
+            .entries
+            .iter()
+            .chain(self.volume.sr_boundaries.entries.iter())
+            .chain(self.volume.overdig_boundaries.entries.iter())
+            .any(|e| e.boundary_layer_id == boundary_id)
+        {
+            return true;
+        }
+        match &self.interaction_mode {
+            InteractionMode::PickBoundary {
+                boundary_layer_id, ..
+            } => boundary_layer_id.as_deref() == Some(boundary_id),
+            InteractionMode::PickVolumeBoundary { selected, .. } => {
+                selected.iter().any(|(bid, _)| bid == boundary_id)
+            }
+            _ => false,
+        }
+    }
+
+    /// Evict oldest unpinned hidden Warm CAD layers back to Cold whenever total Warm RAM
+    /// exceeds `cad_warm_cache_budget_bytes`. Returns `(evicted_layers, freed_bytes)`.
+    pub fn enforce_cad_warm_cache_budget(&mut self) -> (usize, usize) {
+        let mut candidates: Vec<(usize, u64, usize)> = self
+            .boundaries
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| {
+                !b.visible
+                    && b.raw_data.is_some()
+                    && b.cold_source.is_some()
+                    && !self.is_boundary_pinned(&b.id)
+            })
+            .map(|(idx, b)| (idx, b.last_access_tick, b.estimated_ram_bytes))
+            .collect();
+
+        let mut warm_total: usize = candidates.iter().map(|&(_, _, bytes)| bytes).sum();
+        if warm_total <= self.cad_warm_cache_budget_bytes {
+            return (0, 0);
+        }
+
+        // Oldest accessed first (LRU).
+        candidates.sort_by_key(|&(_, tick, _)| tick);
+        let mut evicted = 0usize;
+        let mut freed = 0usize;
+        for (idx, _, bytes) in candidates {
+            if warm_total <= self.cad_warm_cache_budget_bytes {
+                break;
+            }
+            let bnd = &mut self.boundaries[idx];
+            bnd.raw_data = None;
+            bnd.features = Vec::new();
+            bnd.texts = Vec::new();
+            bnd.estimated_ram_bytes = 0;
+            warm_total = warm_total.saturating_sub(bytes);
+            freed = freed.saturating_add(bytes);
+            evicted += 1;
+        }
+        (evicted, freed)
+    }
+
+    /// Evict all unpinned hidden Cold-backed CAD layers immediately, regardless of Warm budget.
+    pub fn evict_all_hidden_cold_layers(&mut self) -> (usize, usize) {
+        let pinned_ids: std::collections::HashSet<String> = self
+            .boundaries
+            .iter()
+            .filter(|b| self.is_boundary_pinned(&b.id))
+            .map(|b| b.id.clone())
+            .collect();
+        let mut evicted = 0usize;
+        let mut freed = 0usize;
+        for bnd in &mut self.boundaries {
+            if !bnd.visible
+                && bnd.raw_data.is_some()
+                && bnd.cold_source.is_some()
+                && !pinned_ids.contains(&bnd.id)
+            {
+                freed = freed.saturating_add(bnd.estimated_ram_bytes);
+                bnd.raw_data = None;
+                bnd.features = Vec::new();
+                bnd.texts = Vec::new();
+                bnd.estimated_ram_bytes = 0;
+                evicted += 1;
+            }
+        }
+        (evicted, freed)
+    }
+
+    /// Open the modal dialog to build a TIN surface from a CAD layer, letting the user
+    /// choose an existing surface group (or type a new one if none exist) and edit the surface name.
+    pub fn open_build_tin_dialog(&mut self, cad_layer_id: &str) -> Result<(), AppError> {
+        let bnd = self
+            .boundaries
+            .iter()
+            .find(|b| b.id == cad_layer_id)
+            .ok_or_else(|| AppError::LayerNotFound(cad_layer_id.to_string()))?;
+
+        let source_layer_name = bnd.name.clone();
+        let cad_group_name = bnd.resolved_file_group();
+        let existing_groups: Vec<String> = self
+            .ordered_surface_groups()
+            .into_iter()
+            .map(|(g, _)| g)
+            .collect();
+
+        let (create_new_group, selected_group, new_group_name) = if existing_groups.is_empty() {
+            (true, String::new(), String::new())
+        } else {
+            let default_sel = existing_groups
+                .iter()
+                .find(|g| g.eq_ignore_ascii_case(&cad_group_name))
+                .cloned()
+                .unwrap_or_else(|| existing_groups[0].clone());
+            (false, default_sel, String::new())
+        };
+
+        self.build_tin_dialog = Some(BuildTinDialogState {
+            cad_layer_id: cad_layer_id.to_string(),
+            source_layer_name: source_layer_name.clone(),
+            selected_group,
+            create_new_group,
+            new_group_name,
+            surface_name: source_layer_name,
+            error: None,
+        });
+        Ok(())
+    }
+
+    /// Build a TIN `SurfaceLayerState` (Group 2) from a single CAD layer in Group 1 (`CAD Layers`),
+    /// defaulting surface name to the CAD layer name and group to the CAD layer's group.
     pub fn build_surface_from_cad_layer(&mut self, cad_layer_id: &str) -> Result<String, AppError> {
+        let bnd = self
+            .boundaries
+            .iter()
+            .find(|b| b.id == cad_layer_id)
+            .ok_or_else(|| AppError::LayerNotFound(cad_layer_id.to_string()))?;
+        let default_name = bnd.name.clone();
+        let default_group = bnd.resolved_file_group();
+        self.build_surface_from_cad_layer_with_options(cad_layer_id, &default_name, &default_group)
+    }
+
+    /// Build a TIN `SurfaceLayerState` from a single CAD layer with an explicit surface name and
+    /// target surface group (creating the surface group automatically if it does not yet exist).
+    pub fn build_surface_from_cad_layer_with_options(
+        &mut self,
+        cad_layer_id: &str,
+        surface_name: &str,
+        surface_group: &str,
+    ) -> Result<String, AppError> {
+        let target_name = surface_name.trim();
+        if target_name.is_empty() {
+            return Err(AppError::InvalidParameter(
+                "surface name cannot be empty".to_string(),
+            ));
+        }
+        let target_group = surface_group.trim();
+        if target_group.is_empty() {
+            return Err(AppError::InvalidParameter(
+                "surface group name cannot be empty".to_string(),
+            ));
+        }
+        let target_name = target_name.to_string();
+        let target_group = target_group.to_string();
+
+        self.hydrate_cad_layer(cad_layer_id)?;
         let idx = self
             .boundaries
             .iter()
@@ -1706,7 +2527,8 @@ impl AppState {
             .raw_data
             .clone()
             .ok_or_else(|| AppError::NoGeometryInFile(self.boundaries[idx].name.clone()))?;
-        let name = self.boundaries[idx].name.clone();
+        let source_name = self.boundaries[idx].name.clone();
+        let cad_color = self.boundaries[idx].color;
         let source_path = self.boundaries[idx].source_path.clone();
         let has_polygons = !self.boundaries[idx].features.is_empty();
         let source_sha = self.boundaries[idx]
@@ -1731,16 +2553,26 @@ impl AppState {
                 sanitize_cfg.min_triangle_area,
             )?
         } else {
-            return Err(AppError::NoGeometryInFile(name));
+            return Err(AppError::NoGeometryInFile(source_name));
         };
 
         let warnings = report.warning_count();
         let hard_warnings = report.hard_warning_count();
         let now_unix = current_unix_timestamp();
-        let sid = self.add_surface_tin(name.clone(), tin, source_path.clone())?;
+        let sid = self.add_surface_tin_in_group(
+            target_name.clone(),
+            tin,
+            source_path.clone(),
+            Some(target_group.clone()),
+        )?;
 
         if let Some(surf) = self.surfaces.iter_mut().find(|s| s.id == sid) {
-            surf.source_layer_name = Some(name.clone());
+            surf.source_layer_name = Some(source_name.clone());
+            surf.group_name = Some(target_group.clone());
+            surf.solid_color = cad_color;
+            let _ =
+                self.mesh_manager
+                    .set_style(&sid, surf.resolved_color_mode(), surf.shading_mode);
             if has_polygons {
                 surf.own_boundary_layer_id = Some(cad_layer_id.to_string());
                 surf.crop_boundary_layer_id = Some(cad_layer_id.to_string());
@@ -1755,7 +2587,7 @@ impl AppState {
                     source_path: source_path
                         .as_ref()
                         .map(|p| p.display().to_string())
-                        .unwrap_or_else(|| name.clone()),
+                        .unwrap_or_else(|| source_name.clone()),
                     source_sha256: source_sha,
                     imported_at_unix: now_unix,
                     config: sanitize_cfg,
@@ -1764,6 +2596,7 @@ impl AppState {
             });
         }
 
+        self.ensure_surface_group(&target_group);
         if let Some(cad) = self.boundaries.iter_mut().find(|b| b.id == cad_layer_id) {
             cad.built_surface_id = Some(sid.clone());
         }
@@ -1771,13 +2604,292 @@ impl AppState {
         self.selected_tree_item = Some(SelectedTreeItem::Surface(sid.clone()));
         self.last_import_report = Some(report);
         self.status_message = format!(
-            "Built surface '{name}' (warnings: {warnings}, hard warnings: {hard_warnings})."
+            "Built surface '{target_name}' in group '{target_group}' (warnings: {warnings}, hard warnings: {hard_warnings})."
         );
         self.last_error = None;
         Ok(sid)
     }
 
-    /// Unload all CAD layers belonging to a file group in Group 1 (`CAD Layers`).
+    /// Ensure a CAD group exists in `cad_groups` while preserving insertion order.
+    pub fn ensure_cad_group(&mut self, name: &str) {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() && !self.cad_groups.iter().any(|g| g == trimmed) {
+            self.cad_groups.push(trimmed.to_string());
+        }
+    }
+
+    /// Ensure a Surface group exists in `surface_groups` while preserving insertion order.
+    pub fn ensure_surface_group(&mut self, name: &str) {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() && !self.surface_groups.iter().any(|g| g == trimmed) {
+            self.surface_groups.push(trimmed.to_string());
+        }
+    }
+
+    /// Collect CAD groups (including empty groups) with their member indices in deterministic order.
+    pub fn ordered_cad_groups(&self) -> Vec<(String, Vec<usize>)> {
+        let mut groups: Vec<(String, Vec<usize>)> = self
+            .cad_groups
+            .iter()
+            .map(|g| (g.clone(), Vec::new()))
+            .collect();
+        for (idx, bnd) in self.boundaries.iter().enumerate() {
+            let gname = bnd.resolved_file_group();
+            if let Some((_, indices)) = groups.iter_mut().find(|(g, _)| g == &gname) {
+                indices.push(idx);
+            } else {
+                groups.push((gname, vec![idx]));
+            }
+        }
+        groups
+    }
+
+    /// Collect Surface groups (including empty groups) with their member indices in deterministic order.
+    pub fn ordered_surface_groups(&self) -> Vec<(String, Vec<usize>)> {
+        let mut groups: Vec<(String, Vec<usize>)> = self
+            .surface_groups
+            .iter()
+            .map(|g| (g.clone(), Vec::new()))
+            .collect();
+        for (idx, surf) in self.surfaces.iter().enumerate() {
+            let gname = surf.resolved_group_name();
+            if let Some((_, indices)) = groups.iter_mut().find(|(g, _)| g == &gname) {
+                indices.push(idx);
+            } else {
+                groups.push((gname, vec![idx]));
+            }
+        }
+        groups
+    }
+
+    /// Generate a unique default name (`"New Group"`, `"New Group 2"`, ...) for a new group.
+    pub fn next_default_group_name(&self, domain: GroupDomain) -> String {
+        let existing: Vec<String> = match domain {
+            GroupDomain::Cad => self
+                .ordered_cad_groups()
+                .into_iter()
+                .map(|(g, _)| g)
+                .collect(),
+            GroupDomain::Surface => self
+                .ordered_surface_groups()
+                .into_iter()
+                .map(|(g, _)| g)
+                .collect(),
+        };
+        if !existing.iter().any(|g| g.eq_ignore_ascii_case("New Group")) {
+            return "New Group".to_string();
+        }
+        for n in 2..=9999 {
+            let candidate = format!("New Group {n}");
+            if !existing.iter().any(|g| g.eq_ignore_ascii_case(&candidate)) {
+                return candidate;
+            }
+        }
+        "New Group".to_string()
+    }
+
+    /// Open the modal dialog to create a new CAD or Surface group.
+    pub fn open_new_group_dialog(&mut self, domain: GroupDomain) {
+        let default_name = self.next_default_group_name(domain);
+        self.group_dialog = Some(GroupDialogState {
+            mode: GroupDialogMode::Create { domain },
+            input_name: default_name,
+            error: None,
+        });
+    }
+
+    /// Open the modal dialog to rename an existing CAD or Surface group.
+    pub fn open_rename_group_dialog(&mut self, domain: GroupDomain, old_name: String) {
+        self.group_dialog = Some(GroupDialogState {
+            mode: GroupDialogMode::Rename {
+                domain,
+                old_name: old_name.clone(),
+            },
+            input_name: old_name,
+            error: None,
+        });
+    }
+
+    /// Create a new empty CAD group under `CAD Layers`.
+    pub fn create_cad_group(&mut self, name: &str) -> Result<String, AppError> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(AppError::InvalidParameter(
+                "group name cannot be empty".to_string(),
+            ));
+        }
+        if self
+            .ordered_cad_groups()
+            .iter()
+            .any(|(g, _)| g.eq_ignore_ascii_case(trimmed))
+        {
+            return Err(AppError::InvalidParameter(format!(
+                "CAD group '{trimmed}' already exists"
+            )));
+        }
+        let created = trimmed.to_string();
+        self.cad_groups.push(created.clone());
+        self.selected_tree_item = Some(SelectedTreeItem::CadFile(created.clone()));
+        self.status_message = format!("Created CAD group '{created}'.");
+        self.last_error = None;
+        Ok(created)
+    }
+
+    /// Rename an existing CAD group and reassign all member layers to the new group name.
+    pub fn rename_cad_group(&mut self, old_name: &str, new_name: &str) -> Result<String, AppError> {
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() {
+            return Err(AppError::InvalidParameter(
+                "group name cannot be empty".to_string(),
+            ));
+        }
+        if old_name == trimmed {
+            return Ok(trimmed.to_string());
+        }
+        let existing = self.ordered_cad_groups();
+        if !existing.iter().any(|(g, _)| g == old_name) {
+            return Err(AppError::LayerNotFound(old_name.to_string()));
+        }
+        if existing
+            .iter()
+            .any(|(g, _)| g != old_name && g.eq_ignore_ascii_case(trimmed))
+        {
+            return Err(AppError::InvalidParameter(format!(
+                "CAD group '{trimmed}' already exists"
+            )));
+        }
+
+        let renamed = trimmed.to_string();
+        if let Some(slot) = self.cad_groups.iter_mut().find(|g| g.as_str() == old_name) {
+            *slot = renamed.clone();
+        } else {
+            self.cad_groups.push(renamed.clone());
+        }
+        for bnd in &mut self.boundaries {
+            if bnd.resolved_file_group() == old_name {
+                bnd.file_group_name = Some(renamed.clone());
+            }
+        }
+        if matches!(
+            &self.selected_tree_item,
+            Some(SelectedTreeItem::CadFile(g)) if g == old_name
+        ) {
+            self.selected_tree_item = Some(SelectedTreeItem::CadFile(renamed.clone()));
+        }
+        self.status_message = format!("Renamed CAD group '{old_name}' to '{renamed}'.");
+        self.last_error = None;
+        Ok(renamed)
+    }
+
+    /// Create a new empty Surface group under `Surfaces`.
+    pub fn create_surface_group(&mut self, name: &str) -> Result<String, AppError> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(AppError::InvalidParameter(
+                "group name cannot be empty".to_string(),
+            ));
+        }
+        if self
+            .ordered_surface_groups()
+            .iter()
+            .any(|(g, _)| g.eq_ignore_ascii_case(trimmed))
+        {
+            return Err(AppError::InvalidParameter(format!(
+                "Surface group '{trimmed}' already exists"
+            )));
+        }
+        let created = trimmed.to_string();
+        self.surface_groups.push(created.clone());
+        self.selected_tree_item = Some(SelectedTreeItem::SurfaceGroup(created.clone()));
+        self.status_message = format!("Created surface group '{created}'.");
+        self.last_error = None;
+        Ok(created)
+    }
+
+    /// Rename an existing Surface group and reassign all member surfaces to the new group name.
+    pub fn rename_surface_group(
+        &mut self,
+        old_name: &str,
+        new_name: &str,
+    ) -> Result<String, AppError> {
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() {
+            return Err(AppError::InvalidParameter(
+                "group name cannot be empty".to_string(),
+            ));
+        }
+        if old_name == trimmed {
+            return Ok(trimmed.to_string());
+        }
+        let existing = self.ordered_surface_groups();
+        if !existing.iter().any(|(g, _)| g == old_name) {
+            return Err(AppError::LayerNotFound(old_name.to_string()));
+        }
+        if existing
+            .iter()
+            .any(|(g, _)| g != old_name && g.eq_ignore_ascii_case(trimmed))
+        {
+            return Err(AppError::InvalidParameter(format!(
+                "Surface group '{trimmed}' already exists"
+            )));
+        }
+
+        let renamed = trimmed.to_string();
+        if let Some(slot) = self
+            .surface_groups
+            .iter_mut()
+            .find(|g| g.as_str() == old_name)
+        {
+            *slot = renamed.clone();
+        } else {
+            self.surface_groups.push(renamed.clone());
+        }
+        for surf in &mut self.surfaces {
+            if surf.resolved_group_name() == old_name {
+                surf.group_name = Some(renamed.clone());
+            }
+        }
+        if matches!(
+            &self.selected_tree_item,
+            Some(SelectedTreeItem::SurfaceGroup(g)) if g == old_name
+        ) {
+            self.selected_tree_item = Some(SelectedTreeItem::SurfaceGroup(renamed.clone()));
+        }
+        self.status_message = format!("Renamed surface group '{old_name}' to '{renamed}'.");
+        self.last_error = None;
+        Ok(renamed)
+    }
+
+    /// Unload all surfaces belonging to a Surface group and remove the group.
+    pub fn unload_surface_group(&mut self, group_name: &str) -> usize {
+        let ids: Vec<String> = self
+            .surfaces
+            .iter()
+            .filter(|s| s.resolved_group_name() == group_name)
+            .map(|s| s.id.clone())
+            .collect();
+        let mut removed = 0usize;
+        for id in ids {
+            if self.unload_surface(&id).is_ok() {
+                removed += 1;
+            }
+        }
+        self.surface_groups.retain(|g| g != group_name);
+        if matches!(
+            &self.selected_tree_item,
+            Some(SelectedTreeItem::SurfaceGroup(g)) if g == group_name
+        ) {
+            self.selected_tree_item = None;
+        }
+        self.status_message = if removed > 0 {
+            format!("Unloaded surface group '{group_name}' ({removed} surface(s)).")
+        } else {
+            format!("Removed empty surface group '{group_name}'.")
+        };
+        removed
+    }
+
+    /// Unload all CAD layers belonging to a group in Group 1 (`CAD Layers`) and remove the group.
     pub fn unload_cad_file_group(&mut self, file_group_name: &str) -> usize {
         let ids: Vec<String> = self
             .boundaries
@@ -1791,20 +2903,22 @@ impl AppState {
                 removed += 1;
             }
         }
+        self.cad_groups.retain(|g| g != file_group_name);
         if matches!(
             &self.selected_tree_item,
             Some(SelectedTreeItem::CadFile(g)) if g == file_group_name
         ) {
             self.selected_tree_item = None;
         }
-        if removed > 0 {
-            self.status_message =
-                format!("Unloaded CAD file '{file_group_name}' ({removed} layer(s)).");
-        }
+        self.status_message = if removed > 0 {
+            format!("Unloaded CAD group '{file_group_name}' ({removed} layer(s)).")
+        } else {
+            format!("Removed empty CAD group '{file_group_name}'.")
+        };
         removed
     }
 
-    /// Rebuild a CAD layer's line geometry in `LineLayerManager` after a color change.
+    /// Rebuild a CAD layer's line and point geometry in GPU managers after a color/style change.
     pub fn sync_boundary_layer_color(&mut self, boundary_id: &str) -> Result<(), AppError> {
         let origin = self.project_origin.unwrap_or([0.0, 0.0, 0.0]);
         let bnd = self
@@ -1812,10 +2926,27 @@ impl AppState {
             .iter()
             .find(|b| b.id == boundary_id)
             .ok_or_else(|| AppError::LayerNotFound(boundary_id.to_string()))?;
+        if !bnd.visible {
+            self.line_manager
+                .remove_overlay(&bnd.id, LineKind::Boundary);
+            self.point_manager.remove_layer(&bnd.id);
+            return Ok(());
+        }
         let geom = build_cad_layer_lines(bnd, origin);
-        let visible = bnd.visible;
-        self.line_manager
-            .upsert_overlay(bnd.id.clone(), LineKind::Boundary, geom, visible);
+        if geom.is_empty() {
+            self.line_manager
+                .remove_overlay(&bnd.id, LineKind::Boundary);
+        } else {
+            self.line_manager
+                .upsert_overlay(bnd.id.clone(), LineKind::Boundary, geom, true);
+        }
+        let pt_geom = build_cad_layer_points(bnd, origin);
+        if pt_geom.is_empty() {
+            self.point_manager.remove_layer(&bnd.id);
+        } else {
+            self.point_manager
+                .upsert_layer(bnd.id.clone(), pt_geom, true);
+        }
         Ok(())
     }
 
@@ -1967,6 +3098,7 @@ impl AppState {
         let removed = self.boundaries.remove(idx);
 
         self.line_manager.remove_layer_overlays(&removed.id);
+        self.point_manager.remove_layer(&removed.id);
 
         // Restore uncropped base TIN on any surface referencing this boundary.
         let affected_surfaces: Vec<String> = self
@@ -2031,9 +3163,13 @@ impl AppState {
         let boundary_count = self.boundaries.len();
         self.surfaces.clear();
         self.boundaries.clear();
+        self.cad_groups.clear();
+        self.surface_groups.clear();
         self.selected_tree_item = None;
+        self.display_order.clear();
         self.mesh_manager = MeshLayerManager::new();
         self.line_manager = LineLayerManager::new();
+        self.point_manager = PointLayerManager::new();
         self.reset_empty_scene_state();
         self.last_import_report = None;
         self.diagnostics.focused_point = None;
@@ -2479,6 +3615,7 @@ impl AppState {
             };
 
             let surf = &mut self.surfaces[idx];
+            let displayed = surf.is_displayed();
             let chunks = build_spatial_chunks(
                 surf.active_tin(),
                 deviations.as_deref(),
@@ -2489,7 +3626,7 @@ impl AppState {
                 surf.id.clone(),
                 chunks,
                 origin[2],
-                surf.visible && surf.show_mesh,
+                displayed && surf.show_mesh,
                 color_mode,
                 surf.shading_mode,
             );
@@ -2497,36 +3634,49 @@ impl AppState {
         } else {
             let surf = &self.surfaces[idx];
             self.mesh_manager
-                .set_visibility(&surf.id, surf.visible && surf.show_mesh)?;
+                .set_visibility(&surf.id, surf.is_displayed() && surf.show_mesh)?;
             self.mesh_manager
                 .set_style(&surf.id, surf.resolved_color_mode(), surf.shading_mode)?;
         }
 
         // 2. Sync independent line overlays (never touches mesh_manager.mesh_dirty).
         let surf = &mut self.surfaces[idx];
-        let wf_visible = surf.visible && surf.show_wireframe;
-        if wf_visible && !surf.wireframe_built {
+        let displayed = surf.is_displayed();
+        let wf_visible = displayed && surf.show_wireframe;
+        if wf_visible
+            && (!surf.wireframe_built
+                || !self
+                    .line_manager
+                    .has_renderable_overlay(&surf.id, LineKind::Wireframe))
+        {
             let geom = build_wireframe_lines(surf.active_tin(), origin, surf.wireframe_color);
             self.line_manager
                 .upsert_overlay(surf.id.clone(), LineKind::Wireframe, geom, true);
             surf.wireframe_built = true;
         } else if surf.wireframe_built {
-            self.line_manager
-                .set_visibility(&surf.id, LineKind::Wireframe, wf_visible)?;
+            let _ = self
+                .line_manager
+                .set_visibility(&surf.id, LineKind::Wireframe, wf_visible);
         }
 
-        let bl_visible = surf.visible && surf.show_breaklines;
-        if bl_visible && !surf.breaklines_built {
+        let bl_visible = displayed && surf.show_breaklines;
+        if bl_visible
+            && (!surf.breaklines_built
+                || !self
+                    .line_manager
+                    .has_renderable_overlay(&surf.id, LineKind::Breaklines))
+        {
             let geom = build_breakline_lines(surf.active_tin(), origin, surf.breakline_color);
             self.line_manager
                 .upsert_overlay(surf.id.clone(), LineKind::Breaklines, geom, true);
             surf.breaklines_built = true;
         } else if surf.breaklines_built {
-            self.line_manager
-                .set_visibility(&surf.id, LineKind::Breaklines, bl_visible)?;
+            let _ = self
+                .line_manager
+                .set_visibility(&surf.id, LineKind::Breaklines, bl_visible);
         }
 
-        let ct_visible = surf.visible && surf.show_contours;
+        let ct_visible = displayed && surf.show_contours;
         let interval = surf.contour_interval;
         let major_interval = surf.contour_major_interval;
         if ct_visible {
@@ -2536,7 +3686,13 @@ impl AppState {
                 ));
             }
             let key = (interval.to_bits(), major_interval.to_bits());
-            if surf.contours_built_for != Some(key) {
+            let has_contours = self
+                .line_manager
+                .has_renderable_overlay(&surf.id, LineKind::ContourMajor)
+                || self
+                    .line_manager
+                    .has_renderable_overlay(&surf.id, LineKind::ContourMinor);
+            if surf.contours_built_for != Some(key) || !has_contours {
                 let opts = ContourOptions {
                     interval,
                     major_interval: if major_interval.is_finite() && major_interval > 0.0 {
@@ -2583,16 +3739,179 @@ impl AppState {
         Ok(())
     }
 
-    /// Synchronize a boundary layer's visibility to `LineLayerManager`.
+    /// Synchronize a boundary / CAD layer's visibility with 3-tier Hot/Warm/Cold residency:
+    /// - Visible: hydrates Cold `.dgn` layers on demand and builds GPU line overlay lazily.
+    /// - Hidden: immediately drops GPU/CPU line overlay and enforces the Warm RAM LRU budget.
     pub fn sync_boundary_layer(&mut self, boundary_id: &str) -> Result<(), AppError> {
-        let bnd = self
+        let idx = self
             .boundaries
             .iter()
-            .find(|b| b.id == boundary_id)
+            .position(|b| b.id == boundary_id)
             .ok_or_else(|| AppError::LayerNotFound(boundary_id.to_string()))?;
-        self.line_manager
-            .set_visibility(&bnd.id, LineKind::Boundary, bnd.visible)?;
+        let visible = self.boundaries[idx].visible;
+        let display_visible = self.boundaries[idx].display_visible;
+        if visible {
+            if !display_visible {
+                // Temporarily muted via Display tab lamp: keep GPU/Warm resources resident, just hide.
+                let _ = self
+                    .line_manager
+                    .set_visibility(boundary_id, LineKind::Boundary, false);
+                let _ = self.point_manager.set_visibility(boundary_id, false);
+                return Ok(());
+            }
+            let had_origin = self.project_origin.is_some();
+            let hydrated = self.hydrate_cad_layer(boundary_id)?;
+            self.cad_cache_tick = self.cad_cache_tick.saturating_add(1);
+            self.boundaries[idx].last_access_tick = self.cad_cache_tick;
+
+            let origin = self.project_origin.unwrap_or([0.0, 0.0, 0.0]);
+            if !self
+                .line_manager
+                .has_renderable_overlay(boundary_id, LineKind::Boundary)
+            {
+                let geom = build_cad_layer_lines(&self.boundaries[idx], origin);
+                if !geom.is_empty() {
+                    self.line_manager.upsert_overlay(
+                        boundary_id.to_string(),
+                        LineKind::Boundary,
+                        geom,
+                        true,
+                    );
+                }
+            } else {
+                self.line_manager
+                    .set_visibility(boundary_id, LineKind::Boundary, true)?;
+            }
+
+            if !self.point_manager.has_renderable_layer(boundary_id) {
+                let pt_geom = build_cad_layer_points(&self.boundaries[idx], origin);
+                if !pt_geom.is_empty() {
+                    self.point_manager
+                        .upsert_layer(boundary_id.to_string(), pt_geom, true);
+                }
+            } else {
+                self.point_manager.set_visibility(boundary_id, true)?;
+            }
+            if hydrated && !had_origin {
+                let _ = self.fit_camera_to_visible(16.0 / 9.0);
+            }
+        } else {
+            // Drop GPU + CPU line & point overlays immediately when hidden so hidden layers cost 0 bytes.
+            self.line_manager
+                .remove_overlay(boundary_id, LineKind::Boundary);
+            self.point_manager.remove_layer(boundary_id);
+            self.enforce_cad_warm_cache_budget();
+        }
+        self.sync_display_order();
         Ok(())
+    }
+
+    /// Synchronize `display_order` with loaded surfaces & boundaries and push ranks to GPU managers.
+    /// Index `0` is top-most (highest `draw_order`, drawn last with micro reverse-Z bias).
+    pub fn sync_display_order(&mut self) {
+        self.display_order.retain(|id| {
+            self.surfaces.iter().any(|s| s.id == *id) || self.boundaries.iter().any(|b| b.id == *id)
+        });
+        for surf in &self.surfaces {
+            if !self.display_order.iter().any(|id| id == &surf.id) {
+                self.display_order.insert(0, surf.id.clone());
+            }
+        }
+        for bnd in &self.boundaries {
+            if !self.display_order.iter().any(|id| id == &bnd.id) {
+                self.display_order.insert(0, bnd.id.clone());
+            }
+        }
+
+        let total = self.display_order.len() as i32;
+        for (pos, id) in self.display_order.iter().enumerate() {
+            let rank = total - 1 - pos as i32;
+            self.mesh_manager.set_draw_order(id, rank);
+            self.line_manager.set_layer_draw_order(id, rank);
+            self.point_manager.set_draw_order(id, rank);
+        }
+    }
+
+    fn is_layer_checked(&self, layer_id: &str) -> bool {
+        if let Some(s) = self.surfaces.iter().find(|s| s.id == layer_id) {
+            return s.visible;
+        }
+        if let Some(b) = self.boundaries.iter().find(|b| b.id == layer_id) {
+            return b.visible;
+        }
+        false
+    }
+
+    /// Return layer IDs currently checked (`visible == true`) in Layer Tree, ordered top-to-bottom.
+    pub fn active_display_order_ids(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for id in &self.display_order {
+            if self.is_layer_checked(id) {
+                out.push(id.clone());
+            }
+        }
+        // Include any checked layer not yet present in `display_order`.
+        for surf in &self.surfaces {
+            if surf.visible && !out.iter().any(|id| id == &surf.id) {
+                out.push(surf.id.clone());
+            }
+        }
+        for bnd in &self.boundaries {
+            if bnd.visible && !out.iter().any(|id| id == &bnd.id) {
+                out.push(bnd.id.clone());
+            }
+        }
+        out
+    }
+
+    /// Move `layer_id` up by one visible slot in the Display order (higher priority on coplanar ties).
+    pub fn move_display_layer_up(&mut self, layer_id: &str) -> bool {
+        self.sync_display_order();
+        let Some(pos) = self.display_order.iter().position(|id| id == layer_id) else {
+            return false;
+        };
+        let Some(prev_pos) = (0..pos)
+            .rev()
+            .find(|&i| self.is_layer_checked(&self.display_order[i]))
+        else {
+            return false;
+        };
+        self.display_order.swap(pos, prev_pos);
+        self.sync_display_order();
+        true
+    }
+
+    /// Move `layer_id` down by one visible slot in the Display order (lower priority on coplanar ties).
+    pub fn move_display_layer_down(&mut self, layer_id: &str) -> bool {
+        self.sync_display_order();
+        let Some(pos) = self.display_order.iter().position(|id| id == layer_id) else {
+            return false;
+        };
+        let Some(next_pos) = ((pos + 1)..self.display_order.len())
+            .find(|&i| self.is_layer_checked(&self.display_order[i]))
+        else {
+            return false;
+        };
+        self.display_order.swap(pos, next_pos);
+        self.sync_display_order();
+        true
+    }
+
+    /// Toggle temporary viewport visibility (lamp icon in Display tab) without unloading from Layer Tree.
+    pub fn set_layer_display_visible(
+        &mut self,
+        layer_id: &str,
+        display_visible: bool,
+    ) -> Result<(), AppError> {
+        if let Some(surf) = self.surfaces.iter_mut().find(|s| s.id == layer_id) {
+            surf.display_visible = display_visible;
+            return self.sync_surface_layer(layer_id);
+        }
+        if let Some(bnd) = self.boundaries.iter_mut().find(|b| b.id == layer_id) {
+            bnd.display_visible = display_visible;
+            return self.sync_boundary_layer(layer_id);
+        }
+        Err(AppError::LayerNotFound(layer_id.to_string()))
     }
 
     /// Apply or disable non-destructive max-edge-length trimming on a surface layer,
@@ -2636,8 +3955,8 @@ impl AppState {
         surf.max_edge_preserve_breaklines = preserve_breaklines;
         surf.max_edge_boundary_only = boundary_only;
         if let Some((tin, bvh)) = new_trimmed {
-            surf.trimmed_tin = Some(tin);
-            surf.trimmed_bvh = Some(bvh);
+            surf.trimmed_tin = Some(Arc::new(tin));
+            surf.trimmed_bvh = Some(Arc::new(bvh));
         } else {
             surf.trimmed_tin = None;
             surf.trimmed_bvh = None;
@@ -2699,16 +4018,16 @@ impl AppState {
         if enabled && !polygons.is_empty() {
             let (src_tin, src_bvh) = if surf.max_edge_enabled {
                 match (&surf.trimmed_tin, &surf.trimmed_bvh) {
-                    (Some(t), Some(b)) => (t, b),
-                    _ => (&surf.base_tin, &surf.base_bvh),
+                    (Some(t), Some(b)) => (t.as_ref(), b.as_ref()),
+                    _ => (surf.base_tin.as_ref(), surf.base_bvh.as_ref()),
                 }
             } else {
-                (&surf.base_tin, &surf.base_bvh)
+                (surf.base_tin.as_ref(), surf.base_bvh.as_ref())
             };
             let clipped = clip_tin_to_boundaries(src_tin, src_bvh, &polygons, 1e-10)?;
             let clipped_bvh = FlatBvh::build(&clipped);
-            surf.cropped_tin = Some(clipped);
-            surf.cropped_bvh = Some(clipped_bvh);
+            surf.cropped_tin = Some(Arc::new(clipped));
+            surf.cropped_bvh = Some(Arc::new(clipped_bvh));
         } else {
             surf.cropped_tin = None;
             surf.cropped_bvh = None;
@@ -3457,16 +4776,27 @@ impl AppState {
         Ok(found)
     }
 
-    /// Evict GPU VRAM buffers for all hidden mesh and line layers while preserving CPU data.
+    /// Evict GPU VRAM buffers for all hidden mesh and line layers, and evict unpinned hidden
+    /// Cold-backed CAD layers from Warm RAM.
     pub fn evict_hidden_vram(&mut self) -> (usize, u64) {
         let (m_count, m_bytes) = self.mesh_manager.evict_hidden();
         let (l_count, l_bytes) = self.line_manager.evict_hidden();
-        let total_count = m_count + l_count;
-        let total_bytes = m_bytes + l_bytes;
-        self.status_message = format!(
-            "Evicted {total_count} hidden GPU resource(s), freed {:.2} MB VRAM",
-            total_bytes as f64 / (1024.0 * 1024.0)
-        );
+        let (p_count, p_bytes) = self.point_manager.evict_hidden();
+        let (c_count, c_bytes) = self.evict_all_hidden_cold_layers();
+        let total_count = m_count + l_count + p_count;
+        let total_bytes = m_bytes + l_bytes + p_bytes;
+        self.status_message = if c_count > 0 {
+            format!(
+                "Evicted {total_count} hidden GPU resource(s) ({:.2} MB VRAM) & {c_count} cached CAD layer(s) ({:.2} MB RAM)",
+                total_bytes as f64 / (1024.0 * 1024.0),
+                c_bytes as f64 / (1024.0 * 1024.0)
+            )
+        } else {
+            format!(
+                "Evicted {total_count} hidden GPU resource(s), freed {:.2} MB VRAM",
+                total_bytes as f64 / (1024.0 * 1024.0)
+            )
+        };
         (total_count, total_bytes)
     }
 
@@ -3604,7 +4934,7 @@ impl AppState {
             .screen_to_world_ray(screen_x, screen_y, viewport_w, viewport_h)?;
 
         let visible_surfaces: Vec<&SurfaceLayerState> =
-            self.surfaces.iter().filter(|s| s.visible).collect();
+            self.surfaces.iter().filter(|s| s.is_displayed()).collect();
         if visible_surfaces.is_empty() {
             return Ok(None);
         }
@@ -3661,33 +4991,23 @@ impl AppState {
 
     fn rebuild_measure_overlay(&mut self, p1: Vec3, p2: Vec3) {
         let origin = self.project_origin.unwrap_or([0.0, 0.0, 0.0]);
-        let a_local = [p1.x - origin[0], p1.y - origin[1], p1.z - origin[2]];
-        let b_local = [p2.x - origin[0], p2.y - origin[1], p2.z - origin[2]];
-        let min = [
-            a_local[0].min(b_local[0]),
-            a_local[1].min(b_local[1]),
-            a_local[2].min(b_local[2]),
-        ];
-        let max = [
-            a_local[0].max(b_local[0]),
-            a_local[1].max(b_local[1]),
-            a_local[2].max(b_local[2]),
-        ];
         let color = [1.0, 0.92, 0.15, 1.0];
-        let geom = LineGeometry {
-            vertices: vec![
-                LineVertex {
-                    position_rtc: world_to_rtc_f32([p1.x, p1.y, p1.z], origin),
-                    color,
-                },
-                LineVertex {
-                    position_rtc: world_to_rtc_f32([p2.x, p2.y, p2.z], origin),
-                    color,
-                },
-            ],
-            local_aabb_min: min,
-            local_aabb_max: max,
-        };
+        let mut geom = LineGeometry::default();
+        let mut has_points = false;
+        let len_m = p1.distance_3d(p2) as f32;
+        geom.push_world_segment_styled(
+            [p1.x, p1.y, p1.z],
+            [p2.x, p2.y, p2.z],
+            origin,
+            color,
+            LineStyle {
+                width_px: 2.25,
+                dash_pattern: [0.0; 4],
+            },
+            0.0,
+            len_m,
+            &mut has_points,
+        );
         self.line_manager
             .upsert_overlay(MEASURE_OVERLAY_ID, LineKind::Boundary, geom, true);
     }
@@ -3844,29 +5164,28 @@ impl AppState {
         }
         let origin = self.project_origin.unwrap_or([0.0, 0.0, 0.0]);
         let color = [0.22, 0.90, 0.96, 1.0];
-        let mut vertices = Vec::with_capacity((self.section.draft_points.len() - 1) * 2);
-        let mut min = [f64::INFINITY; 3];
-        let mut max = [f64::NEG_INFINITY; 3];
-
-        for pair in self.section.draft_points.windows(2) {
-            for p in pair {
-                let loc = [p.x - origin[0], p.y - origin[1], p.z - origin[2]];
-                for axis in 0..3 {
-                    min[axis] = min[axis].min(loc[axis]);
-                    max[axis] = max[axis].max(loc[axis]);
-                }
-                vertices.push(LineVertex {
-                    position_rtc: world_to_rtc_f32([p.x, p.y, p.z], origin),
-                    color,
-                });
-            }
-        }
-
-        let geom = LineGeometry {
-            vertices,
-            local_aabb_min: min,
-            local_aabb_max: max,
+        let mut geom = LineGeometry::default();
+        let mut has_points = false;
+        let style = LineStyle {
+            width_px: 2.25,
+            dash_pattern: [0.0; 4],
         };
+        let mut cum = 0.0_f64;
+        for pair in self.section.draft_points.windows(2) {
+            let d0 = cum as f32;
+            cum += pair[0].distance_3d(pair[1]);
+            let d1 = cum as f32;
+            geom.push_world_segment_styled(
+                [pair[0].x, pair[0].y, pair[0].z],
+                [pair[1].x, pair[1].y, pair[1].z],
+                origin,
+                color,
+                style,
+                d0,
+                d1,
+                &mut has_points,
+            );
+        }
         self.line_manager
             .upsert_overlay(SECTION_LINE_OVERLAY_ID, LineKind::Boundary, geom, true);
     }
@@ -4122,11 +5441,7 @@ impl AppState {
             Some(id) => {
                 let s = self.surface_by_id(id)?;
                 used_ids.push(s.id.clone());
-                Some((
-                    s.name.clone(),
-                    s.active_tin().clone(),
-                    s.active_bvh().clone(),
-                ))
+                Some((s.name.clone(), s.active_tin_arc(), s.active_bvh_arc()))
             }
             None => None,
         };
@@ -4134,11 +5449,7 @@ impl AppState {
             Some(id) => {
                 let s = self.surface_by_id(id)?;
                 used_ids.push(s.id.clone());
-                Some((
-                    s.name.clone(),
-                    s.active_tin().clone(),
-                    s.active_bvh().clone(),
-                ))
+                Some((s.name.clone(), s.active_tin_arc(), s.active_bvh_arc()))
             }
             None => None,
         };
@@ -4155,10 +5466,10 @@ impl AppState {
                 used_ids.push(floor.id.clone());
                 seams.push(OwnedSeamSectionInput {
                     name: seam.name.clone(),
-                    roof: roof.active_tin().clone(),
-                    roof_bvh: roof.active_bvh().clone(),
-                    floor: floor.active_tin().clone(),
-                    floor_bvh: floor.active_bvh().clone(),
+                    roof: roof.active_tin_arc(),
+                    roof_bvh: roof.active_bvh_arc(),
+                    floor: floor.active_tin_arc(),
+                    floor_bvh: floor.active_bvh_arc(),
                 });
             }
         }
@@ -4171,8 +5482,8 @@ impl AppState {
                 id: s.id.clone(),
                 name: s.name.clone(),
                 color: s.solid_color,
-                mesh: s.active_tin().clone(),
-                bvh: s.active_bvh().clone(),
+                mesh: s.active_tin_arc(),
+                bvh: s.active_bvh_arc(),
             })
             .collect();
 
@@ -4273,9 +5584,9 @@ impl AppState {
             "Cut/Fill Volume",
             JobRequest::ComputeCutFill {
                 top_name: top.name.clone(),
-                top: top.active_tin().clone(),
+                top: top.active_tin_arc(),
                 bottom_name: bottom.name.clone(),
-                bottom: bottom.active_tin().clone(),
+                bottom: bottom.active_tin_arc(),
                 boundaries,
             },
         );
@@ -4400,8 +5711,8 @@ impl AppState {
             let floor = self.surface_by_id(fid)?;
             seams.push(OwnedSeamSrInput {
                 name: row.name.clone(),
-                roof: roof.active_tin().clone(),
-                floor: floor.active_tin().clone(),
+                roof: roof.active_tin_arc(),
+                floor: floor.active_tin_arc(),
                 sg: row.sg,
                 recovery: row.recovery,
                 cot: row.cot_m,
@@ -4412,9 +5723,9 @@ impl AppState {
             "Multi-Seam SR",
             JobRequest::ComputeMultiSeamSr {
                 topo_name: topo.name.clone(),
-                topo: topo.active_tin().clone(),
+                topo: topo.active_tin_arc(),
                 pit_base_name: pit_base.name.clone(),
-                pit_base: pit_base.active_tin().clone(),
+                pit_base: pit_base.active_tin_arc(),
                 seams,
                 boundaries,
             },
@@ -4508,9 +5819,9 @@ impl AppState {
             "Overdig / Underdig",
             JobRequest::ComputeOverdig {
                 actual_name: actual.name.clone(),
-                actual: actual.active_tin().clone(),
+                actual: actual.active_tin_arc(),
                 design_name: design.name.clone(),
-                design: design.active_tin().clone(),
+                design: design.active_tin_arc(),
                 tolerance_m: self.volume.overdig_tolerance_m,
                 boundaries,
             },
@@ -4535,6 +5846,114 @@ impl AppState {
 
     /// Dispatch a CAD file import (DXF / CSV / `.dat`) into Group 1 (`CAD Layers`) onto the background worker.
     pub fn dispatch_import_cad_file(&mut self, path: PathBuf) {
+        self.dispatch_import_cad_file_into_group(path, None);
+    }
+
+    /// Handle OS drag-and-drop file paths:
+    /// - `.dgn` opens the MineScape DGN import modal as a new CAD group (same as Import Group).
+    /// - `.dxf` opens the CAD group chooser modal so the user picks an existing or new group.
+    pub fn handle_dropped_files(&mut self, paths: Vec<PathBuf>) {
+        let mut dgn_paths = Vec::new();
+        let mut dxf_paths = Vec::new();
+        for path in paths {
+            match path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(str::to_ascii_lowercase)
+                .as_deref()
+            {
+                Some("dgn") => dgn_paths.push(path),
+                Some("dxf") => dxf_paths.push(path),
+                _ => {}
+            }
+        }
+
+        if dgn_paths.is_empty() && dxf_paths.is_empty() {
+            self.last_error = Some("Drag-and-drop only supports .dgn and .dxf files.".to_string());
+            return;
+        }
+
+        if let Some(dgn_path) = dgn_paths.into_iter().next() {
+            if let Err(err) = self.open_dgn_import_dialog_for_group(dgn_path, false, None) {
+                self.last_error = Some(err.to_string());
+            }
+        }
+
+        if !dxf_paths.is_empty() {
+            self.open_dxf_import_group_dialog(dxf_paths);
+        }
+    }
+
+    /// Open the modal dialog allowing the user to pick or create a CAD group for dropped `.dxf` file(s).
+    pub fn open_dxf_import_group_dialog(&mut self, paths: Vec<PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
+        let existing_groups: Vec<String> = self
+            .ordered_cad_groups()
+            .into_iter()
+            .map(|(g, _)| g)
+            .collect();
+        let default_new_group = paths[0]
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| self.next_default_group_name(GroupDomain::Cad));
+        let create_new_group = existing_groups.is_empty();
+        let selected_group = existing_groups.into_iter().next().unwrap_or_default();
+        self.dxf_import_group_dialog = Some(DxfImportGroupDialogState {
+            paths,
+            selected_group,
+            create_new_group,
+            new_group_name: default_new_group,
+            error: None,
+        });
+        self.last_error = None;
+    }
+
+    /// Queue one or more `.dxf` files for background import into `target_group`.
+    pub fn confirm_dxf_import_group(
+        &mut self,
+        paths: Vec<PathBuf>,
+        target_group: &str,
+    ) -> Result<usize, AppError> {
+        let group = target_group.trim();
+        if group.is_empty() {
+            return Err(AppError::InvalidParameter(
+                "group name cannot be empty".to_string(),
+            ));
+        }
+        if paths.is_empty() {
+            return Err(AppError::InvalidParameter(
+                "no .dxf files to import".to_string(),
+            ));
+        }
+        let count = paths.len();
+        for path in paths {
+            self.pending_dxf_import_queue
+                .push_back((path, group.to_string()));
+        }
+        self.pump_pending_dxf_import();
+        Ok(count)
+    }
+
+    fn pump_pending_dxf_import(&mut self) {
+        if self.worker.is_busy() {
+            return;
+        }
+        if let Some((path, group)) = self.pending_dxf_import_queue.pop_front() {
+            self.dispatch_import_cad_file_into_group(path, Some(group));
+        }
+    }
+
+    /// Dispatch a CAD file import (DXF / CSV / `.dat`) into a specific CAD group (or file name
+    /// when `target_group` is `None`) onto the background worker.
+    pub fn dispatch_import_cad_file_into_group(
+        &mut self,
+        path: PathBuf,
+        target_group: Option<String>,
+    ) {
         let label = format!(
             "Import {}",
             path.file_name()
@@ -4543,7 +5962,7 @@ impl AppState {
         );
         let status = self
             .worker
-            .submit(label, JobRequest::ImportCadFile { path });
+            .submit(label, JobRequest::ImportCadFile { path, target_group });
         self.active_job = Some(status);
     }
 
@@ -4563,6 +5982,7 @@ impl AppState {
 
     /// Request cooperative cancellation of the currently active background job.
     pub fn cancel_active_job(&mut self) {
+        self.pending_dxf_import_queue.clear();
         if self.worker.cancel_active().is_some() {
             if let Some(ref mut job) = self.active_job {
                 job.cancel_requested = true;
@@ -4596,12 +6016,20 @@ impl AppState {
             JobOutcome::Completed { result, .. } => match *result {
                 JobResult::CadFileImported {
                     file_name,
+                    target_group,
                     source_path,
                     source_sha256,
                     layers,
                     report,
                     elapsed_ms,
                 } => {
+                    let group_name = target_group
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned)
+                        .unwrap_or_else(|| file_name.clone());
+                    self.ensure_cad_group(&group_name);
                     let now_unix = current_unix_timestamp();
                     let mut first_id: Option<String> = None;
                     let mut imported = 0usize;
@@ -4621,7 +6049,7 @@ impl AppState {
                             ..LayerAuditRecipe::default()
                         });
                         match self.add_cad_layer(
-                            file_name.clone(),
+                            group_name.clone(),
                             layer_name,
                             raw_data,
                             features,
@@ -4643,11 +6071,11 @@ impl AppState {
                         self.selected_tree_item = Some(SelectedTreeItem::CadLayer(fid));
                     }
                     self.last_import_report = Some(report);
-                    let _ = self.fit_camera_to_visible(viewport_aspect);
                     self.status_message = format!(
-                        "Imported '{file_name}' in {elapsed_ms:.0} ms ({imported} CAD layer(s), {total_polys} polygon(s))."
+                        "Imported '{file_name}' into group '{group_name}' in {elapsed_ms:.0} ms ({imported} CAD layer(s), {total_polys} polygon(s))."
                     );
                     self.last_error = last_err;
+                    self.pump_pending_dxf_import();
                     return imported > 0;
                 }
                 JobResult::SurfaceImported {
@@ -4666,7 +6094,8 @@ impl AppState {
                         let text_count = texts.len();
                         if let Some(surf) = self.surfaces.iter_mut().find(|s| s.id == id) {
                             surf.texts = texts;
-                            surf.show_texts = !surf.texts.is_empty();
+                            surf.show_texts = surf.plain_text_count() > 0;
+                            surf.show_annotations = false;
                             surf.diagnostics_warnings = warnings;
                             surf.diagnostics_hard_warnings = hard_warnings;
                             surf.audit_recipe = Some(LayerAuditRecipe {
@@ -4718,7 +6147,8 @@ impl AppState {
                         let text_count = texts.len();
                         if let Some(bnd) = self.boundaries.iter_mut().find(|b| b.id == id) {
                             bnd.texts = texts;
-                            bnd.show_texts = !bnd.texts.is_empty();
+                            bnd.show_texts = bnd.plain_text_count() > 0;
+                            bnd.show_annotations = false;
                             bnd.audit_recipe = Some(LayerAuditRecipe {
                                 source_path: Some(source_path.display().to_string()),
                                 source_sha256,
@@ -4912,6 +6342,7 @@ impl AppState {
                 self.last_error = Some(error);
             }
         }
+        self.pump_pending_dxf_import();
         false
     }
 
@@ -4992,27 +6423,24 @@ impl AppState {
                 [center.x, center.y, center.z + arm_m],
             ),
         ];
-        let mut vertices = Vec::with_capacity(6);
-        for (a, b) in segments {
-            vertices.push(LineVertex {
-                position_rtc: world_to_rtc_f32(a, origin),
-                color,
-            });
-            vertices.push(LineVertex {
-                position_rtc: world_to_rtc_f32(b, origin),
-                color,
-            });
-        }
-        let c_loc = [
-            center.x - origin[0],
-            center.y - origin[1],
-            center.z - origin[2],
-        ];
-        let geom = LineGeometry {
-            vertices,
-            local_aabb_min: [c_loc[0] - arm_m, c_loc[1] - arm_m, c_loc[2] - arm_m],
-            local_aabb_max: [c_loc[0] + arm_m, c_loc[1] + arm_m, c_loc[2] + arm_m],
+        let mut geom = LineGeometry::default();
+        let mut has_points = false;
+        let style = LineStyle {
+            width_px: 2.25,
+            dash_pattern: [0.0; 4],
         };
+        for (a, b) in segments {
+            geom.push_world_segment_styled(
+                a,
+                b,
+                origin,
+                color,
+                style,
+                0.0,
+                (arm_m * 2.0) as f32,
+                &mut has_points,
+            );
+        }
         self.line_manager
             .upsert_overlay(ISSUE_MARKER_OVERLAY_ID, LineKind::Boundary, geom, true);
     }
@@ -5072,11 +6500,7 @@ impl AppState {
             Some(id) => {
                 let s = self.surface_by_id(id)?;
                 used_ids.push(s.id.clone());
-                Some((
-                    s.name.clone(),
-                    s.active_tin().clone(),
-                    s.active_bvh().clone(),
-                ))
+                Some((s.name.clone(), s.active_tin_arc(), s.active_bvh_arc()))
             }
             None => None,
         };
@@ -5084,11 +6508,7 @@ impl AppState {
             Some(id) => {
                 let s = self.surface_by_id(id)?;
                 used_ids.push(s.id.clone());
-                Some((
-                    s.name.clone(),
-                    s.active_tin().clone(),
-                    s.active_bvh().clone(),
-                ))
+                Some((s.name.clone(), s.active_tin_arc(), s.active_bvh_arc()))
             }
             None => None,
         };
@@ -5105,10 +6525,10 @@ impl AppState {
                 used_ids.push(floor.id.clone());
                 seams.push(OwnedSeamSectionInput {
                     name: seam.name.clone(),
-                    roof: roof.active_tin().clone(),
-                    roof_bvh: roof.active_bvh().clone(),
-                    floor: floor.active_tin().clone(),
-                    floor_bvh: floor.active_bvh().clone(),
+                    roof: roof.active_tin_arc(),
+                    roof_bvh: roof.active_bvh_arc(),
+                    floor: floor.active_tin_arc(),
+                    floor_bvh: floor.active_bvh_arc(),
                 });
             }
         }
@@ -5121,8 +6541,8 @@ impl AppState {
                 id: s.id.clone(),
                 name: s.name.clone(),
                 color: s.solid_color,
-                mesh: s.active_tin().clone(),
-                bvh: s.active_bvh().clone(),
+                mesh: s.active_tin_arc(),
+                bvh: s.active_bvh_arc(),
             })
             .collect();
 
@@ -5215,7 +6635,10 @@ impl AppState {
             meta.aabb = Some(surf.base_tin.aabb);
             meta.recipe = surf.audit_recipe.clone();
             project.layers.push(meta);
-            geometries.insert(surf.id.clone(), HvxGeometry::TinMesh(surf.base_tin.clone()));
+            geometries.insert(
+                surf.id.clone(),
+                HvxGeometry::TinMesh((*surf.base_tin).clone()),
+            );
         }
 
         for bnd in &self.boundaries {
@@ -5378,6 +6801,7 @@ impl AppState {
         self.boundaries.clear();
         self.mesh_manager = MeshLayerManager::new();
         self.line_manager = LineLayerManager::new();
+        self.point_manager = PointLayerManager::new();
         self.hover_pick = None;
         self.last_click_pick = None;
         self.clear_measurement();
@@ -5426,24 +6850,34 @@ impl AppState {
                         .map(PathBuf::from);
 
                     let active_area_2d_m2 = tin.area_2d();
+                    let group_name = source_path
+                        .as_ref()
+                        .and_then(|p| p.file_name())
+                        .and_then(|s| s.to_str())
+                        .map(ToOwned::to_owned);
+                    let resolved_group =
+                        group_name.clone().unwrap_or_else(|| "Surfaces".to_string());
                     self.surfaces.push(SurfaceLayerState {
                         id: meta.id.clone(),
                         name: meta.name.clone(),
                         source_path,
                         source_layer_name: None,
-                        base_tin: tin,
-                        base_bvh: bvh,
+                        group_name,
+                        base_tin: Arc::new(tin),
+                        base_bvh: Arc::new(bvh),
                         trimmed_tin: None,
                         trimmed_bvh: None,
                         cropped_tin: None,
                         cropped_bvh: None,
                         active_area_2d_m2,
                         visible: meta.visible,
+                        display_visible: true,
                         show_mesh: true,
                         show_wireframe: false,
                         show_breaklines: false,
                         show_contours: false,
                         show_texts: false,
+                        show_annotations: false,
                         texts: Vec::new(),
                         solid_color: color,
                         wireframe_color: [0.12, 0.14, 0.18, 0.85],
@@ -5473,6 +6907,7 @@ impl AppState {
                         diagnostics_hard_warnings: 0,
                         audit_recipe: meta.recipe.clone(),
                     });
+                    self.ensure_surface_group(&resolved_group);
                     loaded_count += 1;
                 }
                 HvxGeometry::BoundaryPolygon(polygon) => {
@@ -5525,6 +6960,13 @@ impl AppState {
                             .and_then(|p| p.file_name())
                             .and_then(|s| s.to_str())
                             .map(ToOwned::to_owned);
+                        self.cad_cache_tick = self.cad_cache_tick.saturating_add(1);
+                        let tick = self.cad_cache_tick;
+                        let est_bytes =
+                            estimate_cad_layer_ram_bytes(None, std::slice::from_ref(&feature), &[]);
+                        let resolved_cad_group = file_group_name
+                            .clone()
+                            .unwrap_or_else(|| "Imported Layers".to_string());
                         self.boundaries.push(BoundaryLayerState {
                             id: meta.id.clone(),
                             name: meta.name.clone(),
@@ -5532,15 +6974,24 @@ impl AppState {
                             file_group_name,
                             features: vec![feature],
                             raw_data: None,
+                            cold_source: None,
+                            estimated_ram_bytes: est_bytes,
+                            last_access_tick: tick,
                             bounds_aabb: Some(union_aabb),
                             built_surface_id: None,
                             visible: meta.visible,
+                            display_visible: true,
                             color,
+                            line_width_px: DEFAULT_LINE_WIDTH_PX,
+                            linetype: LineTypePattern::Solid,
+                            use_entity_styles: true,
                             elevation_z: elev_z,
                             show_texts: false,
+                            show_annotations: false,
                             texts: Vec::new(),
                             audit_recipe: meta.recipe.clone(),
                         });
+                        self.ensure_cad_group(&resolved_cad_group);
                         loaded_count += 1;
                     }
                 }
@@ -5548,6 +6999,7 @@ impl AppState {
             }
         }
         self.next_layer_seq = (loaded_count as u64) + 1;
+        self.sync_display_order();
 
         // Restore SR config
         if let Some(sr_cfg) = bundle.project.sr_configs.first() {
@@ -5623,7 +7075,7 @@ impl AppState {
                 path,
                 description,
                 kind: Box::new(ExportJobKind::TinDxf {
-                    mesh: surf.active_tin().clone(),
+                    mesh: surf.active_tin_arc(),
                     layer_name: surf.name.clone(),
                     breakline_layer,
                 }),
@@ -5665,7 +7117,7 @@ impl AppState {
                 path,
                 description,
                 kind: Box::new(ExportJobKind::ContoursDxf {
-                    mesh: surf.active_tin().clone(),
+                    mesh: surf.active_tin_arc(),
                     options,
                     major_layer: "CONTOUR_MAJOR".to_string(),
                     minor_layer: "CONTOUR_MINOR".to_string(),

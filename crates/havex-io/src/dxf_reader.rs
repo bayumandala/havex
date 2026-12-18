@@ -1,6 +1,12 @@
+use crate::cad_style::{
+    aci_to_rgba, dxf_lineweight_to_mm, truecolor_to_rgba, CadEntityStyle, CadLayerStyle,
+    LineTypePattern,
+};
 use crate::diagnostics::{DiagnosticReport, Severity, UnsupportedEntityCount};
 use crate::error::IoError;
-use havex_geom::{PointCloud, Polyline3D, RawTriangleMesh, StringSet, TextAnnotation, Vec3};
+use havex_geom::{
+    PointCloud, Polyline3D, RawTriangleMesh, StringSet, TextAnnotation, TextKind, Vec3,
+};
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
@@ -14,6 +20,14 @@ pub struct RawImportData {
     pub mesh: RawTriangleMesh,
     /// Display-only text annotations (`TEXT`/`MTEXT`); excluded from surface/TIN generation.
     pub texts: Vec<TextAnnotation>,
+    /// Per-layer CAD default visual styles parsed from DXF `TABLES -> LAYER` (color, lineweight, linetype).
+    pub layer_styles: BTreeMap<String, CadLayerStyle>,
+    /// Optional per-entity style overrides synchronized 1:1 with `strings.polylines` (`None` = ByLayer).
+    pub polyline_styles: Vec<Option<CadEntityStyle>>,
+    /// Optional per-entity colors synchronized 1:1 with `points.points` (`None` = ByLayer).
+    pub point_colors: Vec<Option<[f32; 4]>>,
+    /// Optional per-entity colors synchronized 1:1 with `mesh.triangles` (`None` = ByLayer).
+    pub mesh_triangle_colors: Vec<Option<[f32; 4]>>,
 }
 
 /// Options controlling ASCII DXF parsing.
@@ -70,9 +84,17 @@ pub fn read_dxf_reader<R: BufRead>(
     let mut code_buf = String::new();
     let mut val_buf = String::new();
 
-    // Section tracking: only parse entities inside SECTION -> ENTITIES ... ENDSEC.
-    let mut in_entities = false;
+    // Section tracking: parse TABLES (LAYER, LTYPE) and ENTITIES.
+    let mut active_section = ActiveSection::None;
     let mut expecting_section_name = false;
+
+    // TABLES section state.
+    let mut active_table = ActiveTable::None;
+    let mut expecting_table_name = false;
+    let mut current_layer_rec: Option<LayerTableBuilder> = None;
+    let mut current_ltype_rec: Option<LtypeTableBuilder> = None;
+    // Uppercase linetype name -> code-49 dash/gap elements.
+    let mut ltype_defs: BTreeMap<String, Vec<f64>> = BTreeMap::new();
 
     // Active entity accumulator.
     let mut current: Option<EntityBuilder> = None;
@@ -116,7 +138,7 @@ pub fn read_dxf_reader<R: BufRead>(
         let value = val_buf.trim_end_matches(['\r', '\n']).trim();
 
         if code == 0 {
-            // Flush any previous entity before handling the new record.
+            // Flush any previous entity or table record before handling the new record.
             if let Some(builder) = current.take() {
                 flush_entity(
                     builder,
@@ -126,6 +148,12 @@ pub fn read_dxf_reader<R: BufRead>(
                     &mut report,
                     &mut unsupported,
                 );
+            }
+            if let Some(rec) = current_layer_rec.take() {
+                flush_layer_record(rec, &mut data.layer_styles);
+            }
+            if let Some(rec) = current_ltype_rec.take() {
+                flush_ltype_record(rec, &mut ltype_defs);
             }
 
             let tag = value.to_ascii_uppercase();
@@ -138,21 +166,57 @@ pub fn read_dxf_reader<R: BufRead>(
                 if let Some(poly) = active_polyline.take() {
                     finalize_legacy_polyline(poly, options, &mut data, &mut report);
                 }
-                in_entities = false;
+                active_section = ActiveSection::None;
+                active_table = ActiveTable::None;
                 expecting_section_name = false;
-            } else if in_entities {
+                expecting_table_name = false;
+            } else if active_section == ActiveSection::Tables {
+                if tag == "TABLE" {
+                    expecting_table_name = true;
+                    active_table = ActiveTable::None;
+                } else if tag == "ENDTAB" {
+                    active_table = ActiveTable::None;
+                    expecting_table_name = false;
+                } else if active_table == ActiveTable::Layer && tag == "LAYER" {
+                    current_layer_rec = Some(LayerTableBuilder::default());
+                } else if active_table == ActiveTable::Ltype && tag == "LTYPE" {
+                    current_ltype_rec = Some(LtypeTableBuilder::default());
+                }
+            } else if active_section == ActiveSection::Entities {
                 current = Some(EntityBuilder::new(tag));
             }
             continue;
         }
 
         if expecting_section_name && code == 2 {
-            in_entities = value.eq_ignore_ascii_case("ENTITIES");
+            active_section = if value.eq_ignore_ascii_case("ENTITIES") {
+                ActiveSection::Entities
+            } else if value.eq_ignore_ascii_case("TABLES") {
+                ActiveSection::Tables
+            } else {
+                ActiveSection::None
+            };
             expecting_section_name = false;
             continue;
         }
 
-        if let Some(builder) = current.as_mut() {
+        if expecting_table_name && code == 2 {
+            active_table = if value.eq_ignore_ascii_case("LAYER") {
+                ActiveTable::Layer
+            } else if value.eq_ignore_ascii_case("LTYPE") {
+                ActiveTable::Ltype
+            } else {
+                ActiveTable::None
+            };
+            expecting_table_name = false;
+            continue;
+        }
+
+        if let Some(rec) = current_layer_rec.as_mut() {
+            rec.feed(code, value);
+        } else if let Some(rec) = current_ltype_rec.as_mut() {
+            rec.feed(code, value);
+        } else if let Some(builder) = current.as_mut() {
             builder.feed(code, value, line_num)?;
         }
     }
@@ -170,6 +234,14 @@ pub fn read_dxf_reader<R: BufRead>(
     if let Some(poly) = active_polyline.take() {
         finalize_legacy_polyline(poly, options, &mut data, &mut report);
     }
+    if let Some(rec) = current_layer_rec.take() {
+        flush_layer_record(rec, &mut data.layer_styles);
+    }
+    if let Some(rec) = current_ltype_rec.take() {
+        flush_ltype_record(rec, &mut ltype_defs);
+    }
+
+    resolve_dxf_linetypes(&mut data, &ltype_defs);
 
     report.unsupported_entities = unsupported
         .into_iter()
@@ -187,6 +259,145 @@ pub fn read_dxf_reader<R: BufRead>(
     Ok((data, report))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActiveSection {
+    None,
+    Tables,
+    Entities,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActiveTable {
+    None,
+    Layer,
+    Ltype,
+}
+
+#[derive(Debug, Default)]
+struct LayerTableBuilder {
+    name: String,
+    flags_70: i32,
+    aci_62: Option<i32>,
+    truecolor_420: Option<i32>,
+    linetype_6: Option<String>,
+    lineweight_370: Option<i32>,
+}
+
+impl LayerTableBuilder {
+    fn feed(&mut self, code: i32, value: &str) {
+        match code {
+            2 => self.name = value.to_string(),
+            6 => {
+                if !value.is_empty() {
+                    self.linetype_6 = Some(value.to_string());
+                }
+            }
+            62 => {
+                if let Ok(v) = value.parse::<i32>() {
+                    self.aci_62 = Some(v);
+                }
+            }
+            70 => {
+                if let Ok(v) = value.parse::<i32>() {
+                    self.flags_70 = v;
+                }
+            }
+            370 => {
+                if let Ok(v) = value.parse::<i32>() {
+                    self.lineweight_370 = Some(v);
+                }
+            }
+            420 => {
+                if let Ok(v) = value.parse::<i32>() {
+                    self.truecolor_420 = Some(v);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct LtypeTableBuilder {
+    name: String,
+    elements: Vec<f64>,
+}
+
+impl LtypeTableBuilder {
+    fn feed(&mut self, code: i32, value: &str) {
+        match code {
+            2 => self.name = value.to_string(),
+            49 => {
+                if let Ok(v) = value.parse::<f64>() {
+                    if v.is_finite() {
+                        self.elements.push(v);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn flush_layer_record(rec: LayerTableBuilder, layer_styles: &mut BTreeMap<String, CadLayerStyle>) {
+    let name = rec.name.trim();
+    if name.is_empty() {
+        return;
+    }
+    let is_off_aci = rec.aci_62.is_some_and(|c| c < 0);
+    let is_frozen = (rec.flags_70 & 1) != 0;
+    let color = rec
+        .truecolor_420
+        .and_then(truecolor_to_rgba)
+        .or_else(|| rec.aci_62.and_then(|c| aci_to_rgba(c.abs())));
+    let lineweight_mm = rec.lineweight_370.and_then(dxf_lineweight_to_mm);
+    let linetype_name = rec.linetype_6;
+    let linetype = linetype_name
+        .as_deref()
+        .map_or(LineTypePattern::Solid, |lt| {
+            LineTypePattern::from_dxf_ltype(lt, None)
+        });
+
+    layer_styles.insert(
+        name.to_string(),
+        CadLayerStyle {
+            color,
+            lineweight_mm,
+            linetype_name,
+            linetype,
+            is_off: is_off_aci || is_frozen,
+        },
+    );
+}
+
+fn flush_ltype_record(rec: LtypeTableBuilder, ltype_defs: &mut BTreeMap<String, Vec<f64>>) {
+    let name = rec.name.trim();
+    if !name.is_empty() && !rec.elements.is_empty() {
+        ltype_defs.insert(name.to_ascii_uppercase(), rec.elements);
+    }
+}
+
+fn resolve_dxf_linetypes(data: &mut RawImportData, ltype_defs: &BTreeMap<String, Vec<f64>>) {
+    for style in data.layer_styles.values_mut() {
+        if let Some(ref lt_name) = style.linetype_name {
+            let elems = ltype_defs
+                .get(&lt_name.to_ascii_uppercase())
+                .map(Vec::as_slice);
+            style.linetype = LineTypePattern::from_dxf_ltype(lt_name, elems);
+        }
+    }
+    for ent_opt in &mut data.polyline_styles {
+        if let Some(ent) = ent_opt.as_mut() {
+            if let Some(ref lt_name) = ent.linetype_name {
+                let elems = ltype_defs
+                    .get(&lt_name.to_ascii_uppercase())
+                    .map(Vec::as_slice);
+                ent.linetype = Some(LineTypePattern::from_dxf_ltype(lt_name, elems));
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct LwVertex {
     x: f64,
@@ -201,6 +412,7 @@ struct LegacyPolylineState {
     is_3d: bool,
     default_z: f64,
     vertices: Vec<(Vec3, f64)>,
+    entity_style: Option<CadEntityStyle>,
 }
 
 #[derive(Debug)]
@@ -218,16 +430,28 @@ struct EntityBuilder {
     p2: [f64; 3],
     p3: [f64; 3],
     has_p1: bool,
+    has_p2: bool,
     has_p3: bool,
     has_z30: bool,
     bulge_42: f64,
+    has_42: bool,
     lw_vertices: Vec<LwVertex>,
-    // Text entity fields (TEXT / MTEXT)
+    // Text & annotation entity fields (TEXT / MTEXT / ATTRIB / ATTDEF / DIMENSION / MLEADER)
     text_chunks: String,
+    text_style: String,
     text_height: f64,
     rotation_deg: f64,
     h_align_72: i32,
     v_align_73: i32,
+    in_acad_annotative: bool,
+    annotative_1070_count: u8,
+    is_annotative: bool,
+    // CAD visual style overrides (None = ByLayer)
+    aci_62: Option<i32>,
+    truecolor_420: Option<i32>,
+    linetype_6: Option<String>,
+    lineweight_370: Option<i32>,
+    linetype_scale_48: Option<f64>,
 }
 
 impl EntityBuilder {
@@ -245,15 +469,26 @@ impl EntityBuilder {
             p2: [0.0; 3],
             p3: [0.0; 3],
             has_p1: false,
+            has_p2: false,
             has_p3: false,
             has_z30: false,
             bulge_42: 0.0,
+            has_42: false,
             lw_vertices: Vec::new(),
             text_chunks: String::new(),
+            text_style: String::new(),
             text_height: 1.0,
             rotation_deg: 0.0,
             h_align_72: 0,
             v_align_73: 0,
+            in_acad_annotative: false,
+            annotative_1070_count: 0,
+            is_annotative: false,
+            aci_62: None,
+            truecolor_420: None,
+            linetype_6: None,
+            lineweight_370: None,
+            linetype_scale_48: None,
         }
     }
 
@@ -273,19 +508,76 @@ impl EntityBuilder {
 
         match code {
             1 | 3 => {
-                if self.kind == "TEXT" || self.kind == "MTEXT" {
+                if matches!(
+                    self.kind.as_str(),
+                    "TEXT"
+                        | "MTEXT"
+                        | "ATTRIB"
+                        | "ATTDEF"
+                        | "DIMENSION"
+                        | "MLEADER"
+                        | "MULTILEADER"
+                ) {
                     self.text_chunks.push_str(value);
                 }
             }
+            304 => {
+                if matches!(self.kind.as_str(), "MLEADER" | "MULTILEADER") {
+                    self.text_chunks.push_str(value);
+                }
+            }
+            7 => self.text_style = value.to_string(),
+            6 => {
+                let trimmed = value.trim();
+                if !trimmed.is_empty()
+                    && !trimmed.eq_ignore_ascii_case("BYLAYER")
+                    && !trimmed.eq_ignore_ascii_case("BYBLOCK")
+                {
+                    self.linetype_6 = Some(trimmed.to_string());
+                }
+            }
             8 => self.layer = value.to_string(),
+            48 => {
+                let s = parse_f64(value)?;
+                if s.is_finite() && s > 0.0 {
+                    self.linetype_scale_48 = Some(s);
+                }
+            }
+            62 => self.aci_62 = Some(parse_i32(value)?),
+            370 => self.lineweight_370 = Some(parse_i32(value)?),
+            420 => self.truecolor_420 = Some(parse_i32(value)?),
             40 => {
-                if self.kind == "TEXT" || self.kind == "MTEXT" {
+                if matches!(
+                    self.kind.as_str(),
+                    "TEXT" | "MTEXT" | "ATTRIB" | "ATTDEF" | "MLEADER" | "MULTILEADER"
+                ) {
                     self.text_height = parse_f64(value)?;
                 }
             }
             50 => {
-                if self.kind == "TEXT" || self.kind == "MTEXT" {
+                if matches!(
+                    self.kind.as_str(),
+                    "TEXT" | "MTEXT" | "ATTRIB" | "ATTDEF" | "MLEADER" | "MULTILEADER"
+                ) {
                     self.rotation_deg = parse_f64(value)?;
+                }
+            }
+            1001 => {
+                self.in_acad_annotative = value.eq_ignore_ascii_case("AcadAnnotative");
+                self.annotative_1070_count = 0;
+            }
+            1002 => {
+                if value == "}" {
+                    self.in_acad_annotative = false;
+                }
+            }
+            1070 => {
+                if self.in_acad_annotative {
+                    let flag = parse_i32(value)?;
+                    self.annotative_1070_count = self.annotative_1070_count.saturating_add(1);
+                    if self.annotative_1070_count == 2 {
+                        self.is_annotative = flag != 0;
+                    }
                 }
             }
             70 => self.flags_70 = parse_i32(value)?,
@@ -341,6 +633,7 @@ impl EntityBuilder {
                     }
                 } else {
                     self.bulge_42 = b;
+                    self.has_42 = true;
                 }
             }
             11 => {
@@ -355,9 +648,18 @@ impl EntityBuilder {
                 self.p1[2] = parse_f64(value)?;
                 self.has_p1 = true;
             }
-            12 => self.p2[0] = parse_f64(value)?,
-            22 => self.p2[1] = parse_f64(value)?,
-            32 => self.p2[2] = parse_f64(value)?,
+            12 => {
+                self.p2[0] = parse_f64(value)?;
+                self.has_p2 = true;
+            }
+            22 => {
+                self.p2[1] = parse_f64(value)?;
+                self.has_p2 = true;
+            }
+            32 => {
+                self.p2[2] = parse_f64(value)?;
+                self.has_p2 = true;
+            }
             13 => {
                 self.p3[0] = parse_f64(value)?;
                 self.has_p3 = true;
@@ -383,6 +685,40 @@ impl EntityBuilder {
             || self.extrusion[1].abs() > 1e-6
             || (self.extrusion[2] - 1.0).abs() > 1e-6
     }
+
+    fn resolved_entity_color(&self) -> Option<[f32; 4]> {
+        self.truecolor_420
+            .and_then(truecolor_to_rgba)
+            .or_else(|| self.aci_62.and_then(aci_to_rgba))
+    }
+
+    fn build_entity_style(&self) -> Option<CadEntityStyle> {
+        let color = self.resolved_entity_color();
+        let lineweight_mm = self.lineweight_370.and_then(dxf_lineweight_to_mm);
+        let linetype_name = self.linetype_6.clone();
+        let linetype = linetype_name
+            .as_deref()
+            .map(|lt| LineTypePattern::from_dxf_ltype(lt, None));
+        let linetype_scale = self.linetype_scale_48.and_then(|s| {
+            if (s - 1.0).abs() > 1e-6 {
+                Some(s as f32)
+            } else {
+                None
+            }
+        });
+        let style = CadEntityStyle {
+            color,
+            lineweight_mm,
+            linetype_name,
+            linetype,
+            linetype_scale,
+        };
+        if style.is_empty() {
+            None
+        } else {
+            Some(style)
+        }
+    }
 }
 
 fn flush_entity(
@@ -395,11 +731,14 @@ fn flush_entity(
 ) {
     match builder.kind.as_str() {
         "POINT" => {
+            let color = builder.resolved_entity_color();
             let pt = Vec3::from_array(builder.p0);
             data.points.push(pt, builder.layer.clone());
+            data.point_colors.push(color);
             report.layers.entry(builder.layer).or_default().points += 1;
         }
         "LINE" => {
+            let style = builder.build_entity_style();
             let poly = Polyline3D {
                 vertices: vec![Vec3::from_array(builder.p0), Vec3::from_array(builder.p1)],
                 closed: false,
@@ -407,6 +746,7 @@ fn flush_entity(
                 string_id: None,
             };
             data.strings.polylines.push(poly);
+            data.polyline_styles.push(style);
             report.layers.entry(builder.layer).or_default().polylines += 1;
         }
         "LWPOLYLINE" => {
@@ -435,6 +775,7 @@ fn flush_entity(
                 0.0
             };
             let closed = (builder.flags_70 & 1) != 0;
+            let style = builder.build_entity_style();
             let raw_verts: Vec<(Vec3, f64)> = builder
                 .lw_vertices
                 .into_iter()
@@ -449,6 +790,7 @@ fn flush_entity(
                     layer: builder.layer.clone(),
                     string_id: None,
                 });
+                data.polyline_styles.push(style);
                 report.layers.entry(builder.layer).or_default().polylines += 1;
             }
         }
@@ -481,12 +823,14 @@ fn flush_entity(
                     Some(builder.layer.clone()),
                 );
             }
+            let entity_style = builder.build_entity_style();
             *active_polyline = Some(LegacyPolylineState {
                 layer: builder.layer,
                 closed,
                 is_3d,
                 default_z: builder.p0[2],
                 vertices: Vec::new(),
+                entity_style,
             });
         }
         "VERTEX" => {
@@ -511,29 +855,58 @@ fn flush_entity(
             }
         }
         "3DFACE" => {
+            let color = builder.resolved_entity_color();
             let v0 = Vec3::from_array(builder.p0);
             let v1 = Vec3::from_array(builder.p1);
             let v2 = Vec3::from_array(builder.p2);
             let v3 = Vec3::from_array(builder.p3);
             data.mesh.push_triangle(v0, v1, v2, builder.layer.clone());
+            data.mesh_triangle_colors.push(color);
             let mut tri_added = 1usize;
             if builder.has_p3 && v3.distance_3d(v2) > 1e-12 && v3.distance_3d(v0) > 1e-12 {
                 // Split 4-vertex quad deterministically into two triangles: (0,1,2) and (0,2,3).
                 data.mesh.push_triangle(v0, v2, v3, builder.layer.clone());
+                data.mesh_triangle_colors.push(color);
                 tri_added += 1;
             }
             report.layers.entry(builder.layer).or_default().triangles += tri_added;
         }
-        "TEXT" | "MTEXT" => {
-            let cleaned = clean_dxf_text(&builder.text_chunks);
+        "TEXT" | "MTEXT" | "ATTRIB" | "ATTDEF" | "DIMENSION" | "MLEADER" | "MULTILEADER" => {
+            let mut cleaned = clean_dxf_text(&builder.text_chunks);
+            if builder.kind == "DIMENSION" && builder.has_42 && builder.bulge_42.is_finite() {
+                let measured = format!("{:.2}", builder.bulge_42);
+                if cleaned.is_empty() {
+                    cleaned = measured;
+                } else if cleaned.contains("<>") {
+                    cleaned = cleaned.replace("<>", &measured);
+                }
+            }
             if !cleaned.is_empty() {
-                let use_align = builder.kind == "TEXT"
-                    && builder.has_p1
-                    && (builder.h_align_72 != 0 || builder.v_align_73 != 0);
-                let pos = if use_align {
-                    Vec3::from_array(builder.p1)
-                } else {
-                    Vec3::from_array(builder.p0)
+                let pos = match builder.kind.as_str() {
+                    "TEXT" | "ATTRIB" | "ATTDEF" => {
+                        let use_align =
+                            builder.has_p1 && (builder.h_align_72 != 0 || builder.v_align_73 != 0);
+                        if use_align {
+                            Vec3::from_array(builder.p1)
+                        } else {
+                            Vec3::from_array(builder.p0)
+                        }
+                    }
+                    "DIMENSION" => {
+                        if builder.has_p1 {
+                            Vec3::from_array(builder.p1)
+                        } else {
+                            Vec3::from_array(builder.p0)
+                        }
+                    }
+                    "MLEADER" | "MULTILEADER" => {
+                        if builder.has_p2 {
+                            Vec3::from_array(builder.p2)
+                        } else {
+                            Vec3::from_array(builder.p0)
+                        }
+                    }
+                    _ => Vec3::from_array(builder.p0),
                 };
                 if pos.is_finite() {
                     let height = if builder.text_height.is_finite() && builder.text_height > 0.0 {
@@ -546,12 +919,19 @@ fn flush_entity(
                     } else {
                         0.0
                     };
+                    let kind = classify_dxf_text_kind(
+                        &builder.kind,
+                        builder.is_annotative,
+                        &builder.layer,
+                        &builder.text_style,
+                    );
                     data.texts.push(TextAnnotation {
                         position: pos,
                         text: cleaned,
                         height,
                         rotation_deg,
                         layer: builder.layer.clone(),
+                        kind,
                     });
                     report.layers.entry(builder.layer).or_default().texts += 1;
                 }
@@ -580,6 +960,7 @@ fn finalize_legacy_polyline(
             layer: poly.layer.clone(),
             string_id: None,
         });
+        data.polyline_styles.push(poly.entity_style);
         report.layers.entry(poly.layer).or_default().polylines += 1;
     }
 }
@@ -737,4 +1118,45 @@ fn clean_dxf_text(raw: &str) -> String {
     }
 
     out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn classify_dxf_text_kind(
+    entity_kind: &str,
+    is_annotative: bool,
+    layer: &str,
+    style: &str,
+) -> TextKind {
+    if entity_kind != "TEXT" || is_annotative || is_annotation_layer_or_style(layer, style) {
+        TextKind::Annotation
+    } else {
+        TextKind::Text
+    }
+}
+
+fn is_annotation_layer_or_style(layer: &str, style: &str) -> bool {
+    let matches_name = |name: &str| -> bool {
+        let lower = name.to_ascii_lowercase();
+        if lower.contains("anno") {
+            return true;
+        }
+        lower
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|tok| {
+                matches!(
+                    tok,
+                    "label"
+                        | "labels"
+                        | "lbl"
+                        | "dim"
+                        | "dims"
+                        | "dimension"
+                        | "note"
+                        | "notes"
+                        | "callout"
+                        | "leader"
+                        | "mleader"
+                )
+            })
+    };
+    matches_name(layer) || matches_name(style)
 }

@@ -21,7 +21,7 @@ var<uniform> material: MeshMaterialUniform;
 
 struct VertexInput {
     @location(0) position_rtc: vec3<f32>,
-    @location(1) normal: vec3<f32>,
+    @location(1) normal: vec4<f32>,
     @location(2) deviation: f32,
 };
 
@@ -36,9 +36,12 @@ struct VertexOutput {
 fn vs_main(in: VertexInput) -> VertexOutput {
     var out: VertexOutput;
     let world_rtc = in.position_rtc + material.chunk_offset_rtc.xyz;
-    out.clip_position = camera.view_proj * vec4<f32>(world_rtc, 1.0);
+    var clip = camera.view_proj * vec4<f32>(world_rtc, 1.0);
+    // Reverse-Z micro depth bias (near=1.0, far=0.0): breaks coplanar TIN ties per display order.
+    clip.z = clip.z + material.chunk_offset_rtc.w * clip.w;
+    out.clip_position = clip;
     out.world_rtc = world_rtc;
-    out.smooth_normal = in.normal;
+    out.smooth_normal = in.normal.xyz;
     out.deviation = in.deviation;
     return out;
 }
