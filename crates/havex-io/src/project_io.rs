@@ -11,6 +11,7 @@ use crate::safe_write::{build_sibling_temp_path, write_bytes_atomic_sibling};
 use havex_domain::{
     AssetOrigin, CrsInfo, ExternalLinkStatus, LayerKind, LengthUnit, Project, ProjectMode,
 };
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -26,8 +27,10 @@ pub const PROJECT_MANIFEST_FILE: &str = "project.json";
 pub const PROJECT_LAYERS_DIR: &str = "layers";
 /// Subdirectory storing diagnostic reports.
 pub const PROJECT_DIAGNOSTICS_DIR: &str = "diagnostics";
-/// On-demand working folder for `.dgn` and CAD design strings.
-pub const PROJECT_DESIGNS_DIR: &str = "designs";
+/// On-demand working folder for `.hvxgrp` group containers and `.dgn` design files.
+pub const PROJECT_GROUP_DIR: &str = "group";
+/// On-demand working folder for `.hvxsfc` surface containers.
+pub const PROJECT_SURFACE_DIR: &str = "surface";
 /// On-demand folder for adopted raw survey/CAD inputs (`.dxf`, `.dat`, `.csv`).
 pub const PROJECT_IMPORTS_DIR: &str = "imports";
 /// On-demand default output folder for spatial/CAD exports (`.dxf`).
@@ -38,6 +41,64 @@ pub const PROJECT_REPORTS_DIR: &str = "reports";
 pub const PROJECT_BACKUPS_DIR: &str = "backups";
 /// MineScape project metadata marker file.
 pub const MINESCAPE_PROJECT_FILE: &str = ".mnsproject";
+/// File extension for the project launcher file (`<project_name>.havex`) in the project root.
+pub const HAVEX_LAUNCHER_EXT: &str = "havex";
+
+/// Lightweight launcher file (`<project_name>.havex`) placed inside the project root
+/// so double-clicking or passing it to `havex-app` opens the project directly.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HavexProjectLauncher {
+    pub schema_version: u32,
+    pub project_name: String,
+    pub manifest: String,
+}
+
+/// Build a safe `<project_name>.havex` launcher filename for the project root.
+pub fn project_launcher_filename(project_name: &str) -> String {
+    let mut sanitized = String::with_capacity(project_name.len());
+    for ch in project_name.trim().chars() {
+        let invalid =
+            matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || ch.is_control();
+        if invalid {
+            sanitized.push('_');
+        } else {
+            sanitized.push(ch);
+        }
+    }
+    let stem = sanitized.trim().trim_matches('.');
+    let stem = if stem.is_empty() { "project" } else { stem };
+    format!("{stem}.{HAVEX_LAUNCHER_EXT}")
+}
+
+/// Resolve a project root directory from either a project folder, a `<name>.havex` launcher file,
+/// or a `<project_root>/.havex` internal directory.
+pub fn resolve_project_dir_from_path(path: &Path) -> PathBuf {
+    let is_havex_ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case(HAVEX_LAUNCHER_EXT));
+    if path.is_file() && is_havex_ext {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                return parent.to_path_buf();
+            }
+        }
+    }
+    if path.is_dir()
+        && path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n == HAVEX_INTERNAL_DIR)
+        && path.join(PROJECT_MANIFEST_FILE).is_file()
+    {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                return parent.to_path_buf();
+            }
+        }
+    }
+    path.to_path_buf()
+}
 
 /// Detection result when opening a candidate project folder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,7 +123,8 @@ pub enum ExportCategory {
 /// Target workspace folder when adopting an external asset into the project.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AdoptTargetFolder {
-    Designs,
+    Group,
+    Surface,
     Imports,
 }
 
@@ -231,6 +293,18 @@ pub fn save_project(project_dir: &Path, bundle: &ProjectBundle) -> Result<(), Io
     let manifest_json = serde_json::to_vec_pretty(&manifest)
         .map_err(|e| IoError::InvalidProject(format!("failed to serialize project.json: {e}")))?;
     write_bytes_atomic_sibling(&internal_dir.join(PROJECT_MANIFEST_FILE), &manifest_json)?;
+
+    // Write lightweight `<project_name>.havex` launcher in project root so double-clicking
+    // or passing it on the CLI opens this project directly in Havex.
+    let launcher = HavexProjectLauncher {
+        schema_version: manifest.schema_version,
+        project_name: manifest.name.clone(),
+        manifest: format!("{HAVEX_INTERNAL_DIR}/{PROJECT_MANIFEST_FILE}"),
+    };
+    let launcher_json = serde_json::to_vec_pretty(&launcher)
+        .map_err(|e| IoError::InvalidProject(format!("failed to serialize launcher: {e}")))?;
+    let launcher_path = project_dir.join(project_launcher_filename(&manifest.name));
+    write_bytes_atomic_sibling(&launcher_path, &launcher_json)?;
 
     Ok(())
 }
@@ -437,7 +511,7 @@ pub fn resolve_asset_path(
     }
 }
 
-/// Adopt (copy) an external file into `designs/` or `imports/` (with optional subfolder)
+/// Adopt (copy) an external file into `group/` or `imports/` (with optional subfolder)
 /// on-demand using an atomic write. Never modifies `source_path` and never overwrites an
 /// existing destination file silently.
 pub fn adopt_external_asset(
@@ -455,7 +529,8 @@ pub fn adopt_external_asset(
     }
 
     let base_dir = match target_folder {
-        AdoptTargetFolder::Designs => PROJECT_DESIGNS_DIR,
+        AdoptTargetFolder::Group => PROJECT_GROUP_DIR,
+        AdoptTargetFolder::Surface => PROJECT_SURFACE_DIR,
         AdoptTargetFolder::Imports => PROJECT_IMPORTS_DIR,
     };
 
@@ -510,6 +585,90 @@ pub fn adopt_external_asset(
     write_bytes_atomic_sibling(&dest_path, &bytes)?;
 
     Ok(AssetOrigin::Internal { rel_path })
+}
+
+/// Adopt an external Mincom `.dgn` file into `group/` by converting it into a native
+/// compressed `.hvxgrp` container (never modifying the source `.dgn`).
+pub fn adopt_dgn_as_hvxgrp(
+    project_root: &Path,
+    source_dgn_path: &Path,
+    subfolder: Option<&str>,
+    file_name_override: Option<&str>,
+) -> Result<(AssetOrigin, crate::hvxgrp::HvxGrpIndex), IoError> {
+    if !source_dgn_path.is_file() {
+        return Err(IoError::InvalidProject(format!(
+            "source .dgn '{}' does not exist or is not a file",
+            source_dgn_path.display()
+        )));
+    }
+
+    let mut rel_parts: Vec<String> = vec![PROJECT_GROUP_DIR.to_string()];
+    if let Some(sub) = subfolder {
+        let trimmed = sub.trim();
+        if !trimmed.is_empty() {
+            validate_safe_relative_path(trimmed)?;
+            for seg in trimmed.split(['/', '\\']) {
+                if !seg.is_empty() && seg != "." {
+                    rel_parts.push(seg.to_string());
+                }
+            }
+        }
+    }
+
+    let raw_name = match file_name_override {
+        Some(name) if !name.trim().is_empty() => {
+            let trimmed = name.trim();
+            validate_single_file_name(trimmed)?;
+            trimmed.to_string()
+        }
+        _ => {
+            let stem = source_dgn_path
+                .file_stem()
+                .ok_or_else(|| {
+                    IoError::InvalidProject(format!(
+                        "source .dgn '{}' has no filename",
+                        source_dgn_path.display()
+                    ))
+                })?
+                .to_string_lossy()
+                .into_owned();
+            validate_single_file_name(&stem)?;
+            stem
+        }
+    };
+
+    let hvxgrp_name = if raw_name.to_ascii_lowercase().ends_with(".hvxgrp") {
+        raw_name
+    } else if raw_name.to_ascii_lowercase().ends_with(".dgn") {
+        format!("{}.hvxgrp", &raw_name[..raw_name.len() - 4])
+    } else {
+        format!("{raw_name}.hvxgrp")
+    };
+    validate_single_file_name(&hvxgrp_name)?;
+
+    rel_parts.push(hvxgrp_name);
+    let rel_path = rel_parts.join("/");
+    validate_safe_relative_path(&rel_path)?;
+
+    let dest_path = project_root.join(&rel_path);
+    if dest_path.exists() {
+        return Err(IoError::InvalidProject(format!(
+            "target group '{rel_path}' already exists in project"
+        )));
+    }
+
+    let backup_dir = project_root
+        .join(HAVEX_INTERNAL_DIR)
+        .join(PROJECT_BACKUPS_DIR);
+    let safe_opts = crate::safe_write::SafeWriteOptions {
+        backup_dir: Some(backup_dir),
+        max_backups: crate::safe_write::DEFAULT_MAX_BACKUPS,
+        expected_fingerprint: None,
+    };
+    let (index, _fp) =
+        crate::hvxgrp::convert_dgn_file_to_hvxgrp(source_dgn_path, &dest_path, &safe_opts)?;
+
+    Ok((AssetOrigin::Internal { rel_path }, index))
 }
 
 /// Ensure the on-demand export directory (`exports/` or `reports/`) exists and return its path.
@@ -599,6 +758,10 @@ fn should_skip_workspace_entry(name: &str) -> bool {
         || name == MINESCAPE_PROJECT_FILE
         || name.starts_with('.')
         || name.ends_with(".tmp")
+        || Path::new(name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case(HAVEX_LAUNCHER_EXT))
 }
 
 fn validate_layer_id(id: &str) -> Result<(), IoError> {

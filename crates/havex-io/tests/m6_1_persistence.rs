@@ -958,11 +958,11 @@ fn t6_adopt_external_asset_and_on_demand_export_dirs() {
     fs::write(&src, b"immutable_source_bytes").unwrap();
     let src_hash = compute_file_sha256(&src).unwrap();
 
-    assert!(!dir.join("designs").exists());
+    assert!(!dir.join("group").exists());
     let origin = adopt_external_asset(
         &dir,
         &src,
-        AdoptTargetFolder::Designs,
+        AdoptTargetFolder::Group,
         Some("pit8/2026-12"),
         None,
     )
@@ -970,11 +970,11 @@ fn t6_adopt_external_asset_and_on_demand_export_dirs() {
     assert_eq!(
         origin,
         AssetOrigin::Internal {
-            rel_path: "designs/pit8/2026-12/pit8_raw.dgn".to_string()
+            rel_path: "group/pit8/2026-12/pit8_raw.dgn".to_string()
         }
     );
 
-    let adopted_path = dir.join("designs/pit8/2026-12/pit8_raw.dgn");
+    let adopted_path = dir.join("group/pit8/2026-12/pit8_raw.dgn");
     assert_eq!(fs::read(&adopted_path).unwrap(), b"immutable_source_bytes");
     assert_eq!(compute_file_sha256(&src).unwrap(), src_hash);
 
@@ -982,7 +982,7 @@ fn t6_adopt_external_asset_and_on_demand_export_dirs() {
     let dup = adopt_external_asset(
         &dir,
         &src,
-        AdoptTargetFolder::Designs,
+        AdoptTargetFolder::Group,
         Some("pit8/2026-12"),
         None,
     );

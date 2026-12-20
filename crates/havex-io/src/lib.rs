@@ -10,6 +10,8 @@ pub mod dxf_reader;
 pub mod dxf_writer;
 pub mod error;
 pub mod hvxbin;
+pub mod hvxgrp;
+pub mod hvxsfc;
 pub mod mnsproject;
 pub mod project_io;
 pub mod safe_write;
@@ -67,14 +69,30 @@ pub use hvxbin::{
     DEFAULT_ZSTD_LEVEL, FLAG_HAS_BREAKLINES, FLAG_HAS_PART_OFFSETS, FLAG_ZSTD_COMPRESSED,
     HVXBIN_HEADER_SIZE, HVXBIN_MAGIC, HVXBIN_SCHEMA_VERSION,
 };
+pub use hvxgrp::{
+    convert_dgn_file_to_hvxgrp, create_empty_hvxgrp_file, delete_layer_from_hvxgrp,
+    inspect_dxf_layers, inspect_hvxgrp_file, partition_raw_import_for_hvxgrp,
+    read_hvxgrp_all_layers, read_hvxgrp_layer_by_name, rename_layer_in_hvxgrp,
+    summarize_raw_import_layers, upsert_layers_into_hvxgrp, DxfLayerSummary, HvxGrpIndex,
+    HvxGrpLayerEntry, HvxGrpLayerInput, LayerConflictPolicy, HVXGRP_FLAG_ZSTD, HVXGRP_HEADER_SIZE,
+    HVXGRP_MAGIC, HVXGRP_SCHEMA_VERSION,
+};
+pub use hvxsfc::{
+    delete_surface_from_hvxsfc, inspect_hvxsfc_file, read_hvxsfc_surface_by_name,
+    rename_surface_in_hvxsfc, upsert_surfaces_into_hvxsfc, write_hvxsfc_file, HvxSfcIndex,
+    HvxSfcSurfaceData, HvxSfcSurfaceEntry, HvxSfcSurfaceInput, SurfaceConflictPolicy,
+    HVXSFC_FLAG_ZSTD, HVXSFC_HEADER_SIZE, HVXSFC_MAGIC, HVXSFC_SCHEMA_VERSION,
+};
 pub use mnsproject::{parse_mnsproject_file, parse_mnsproject_str, MnsProjectMeta};
 pub use project_io::{
-    adopt_external_asset, compute_bytes_sha256, compute_file_sha256, detect_project_folder,
-    ensure_export_dir, list_project_workspace_entries, load_project, resolve_asset_path,
-    save_project, AdoptTargetFolder, ExportCategory, ProjectBundle, ProjectFsEntry,
-    ProjectOpenKind, HAVEX_INTERNAL_DIR, MINESCAPE_PROJECT_FILE, PROJECT_BACKUPS_DIR,
-    PROJECT_DESIGNS_DIR, PROJECT_DIAGNOSTICS_DIR, PROJECT_EXPORTS_DIR, PROJECT_IMPORTS_DIR,
-    PROJECT_LAYERS_DIR, PROJECT_MANIFEST_FILE, PROJECT_REPORTS_DIR,
+    adopt_dgn_as_hvxgrp, adopt_external_asset, compute_bytes_sha256, compute_file_sha256,
+    detect_project_folder, ensure_export_dir, list_project_workspace_entries, load_project,
+    project_launcher_filename, resolve_asset_path, resolve_project_dir_from_path, save_project,
+    AdoptTargetFolder, ExportCategory, HavexProjectLauncher, ProjectBundle, ProjectFsEntry,
+    ProjectOpenKind, HAVEX_INTERNAL_DIR, HAVEX_LAUNCHER_EXT, MINESCAPE_PROJECT_FILE,
+    PROJECT_BACKUPS_DIR, PROJECT_DIAGNOSTICS_DIR, PROJECT_EXPORTS_DIR, PROJECT_GROUP_DIR,
+    PROJECT_IMPORTS_DIR, PROJECT_LAYERS_DIR, PROJECT_MANIFEST_FILE, PROJECT_REPORTS_DIR,
+    PROJECT_SURFACE_DIR,
 };
 pub use safe_write::{
     compute_file_fingerprint, safe_write_bytes_with_backup, FileFingerprint, SafeWriteOptions,

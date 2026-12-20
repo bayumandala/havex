@@ -729,8 +729,16 @@ impl ExportConventions {
     }
 }
 
+/// Default RAM budget (MB) for keeping recently hidden Cold-backed surface layers Warm
+/// before evicting the oldest hidden surfaces back to Cold.
+pub const DEFAULT_SURFACE_WARM_CACHE_BUDGET_MB: u32 = 256;
+
+fn default_surface_warm_cache_budget_mb() -> u32 {
+    DEFAULT_SURFACE_WARM_CACHE_BUDGET_MB
+}
+
 /// Persisted project-level settings stored inside `project.json`.
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProjectSettings {
     #[serde(default)]
     pub info: ProjectInfoSettings,
@@ -740,6 +748,21 @@ pub struct ProjectSettings {
     pub mining_defaults: MiningDefaults,
     #[serde(default)]
     pub export: ExportConventions,
+    /// RAM budget in MiB for hidden Warm surface layers before LRU eviction to Cold (`32..=4096`).
+    #[serde(default = "default_surface_warm_cache_budget_mb")]
+    pub surface_warm_cache_budget_mb: u32,
+}
+
+impl Default for ProjectSettings {
+    fn default() -> Self {
+        Self {
+            info: ProjectInfoSettings::default(),
+            units: UnitSettings::default(),
+            mining_defaults: MiningDefaults::default(),
+            export: ExportConventions::default(),
+            surface_warm_cache_budget_mb: default_surface_warm_cache_budget_mb(),
+        }
+    }
 }
 
 impl ProjectSettings {
@@ -749,6 +772,7 @@ impl ProjectSettings {
             units: self.units.sanitized(),
             mining_defaults: self.mining_defaults.sanitized(),
             export: self.export.sanitized(),
+            surface_warm_cache_budget_mb: self.surface_warm_cache_budget_mb.clamp(32, 4096),
         }
     }
 }

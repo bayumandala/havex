@@ -28,6 +28,12 @@ pub enum IoError {
     #[error("Invalid .hvxbin file: {0}")]
     InvalidHvxBin(String),
 
+    #[error("Invalid .hvxgrp file: {0}")]
+    InvalidHvxGrp(String),
+
+    #[error("Invalid .hvxsfc file: {0}")]
+    InvalidHvxSfc(String),
+
     #[error("Unsupported {context} schema_version {found} (supported: {supported})")]
     UnsupportedSchemaVersion {
         context: &'static str,

@@ -20,7 +20,7 @@ use havex_io::{
     save_project, write_hvxbin_writer, AdoptTargetFolder, DiagnosticReport, ExportCategory,
     HvxGeometry, IoError, ProjectBundle, ProjectOpenKind, SafeWriteOptions, Severity,
     DEFAULT_MAX_BACKUPS, DEFAULT_ZSTD_LEVEL, HAVEX_INTERNAL_DIR, MINESCAPE_PROJECT_FILE,
-    PROJECT_BACKUPS_DIR, PROJECT_DESIGNS_DIR, PROJECT_EXPORTS_DIR, PROJECT_IMPORTS_DIR,
+    PROJECT_BACKUPS_DIR, PROJECT_EXPORTS_DIR, PROJECT_GROUP_DIR, PROJECT_IMPORTS_DIR,
     PROJECT_MANIFEST_FILE, PROJECT_REPORTS_DIR,
 };
 use std::collections::BTreeMap;
@@ -792,7 +792,7 @@ fn t4_relative_path_portability_and_path_traversal_guards() {
         adopt_external_asset(
             &pc_b,
             &src,
-            AdoptTargetFolder::Designs,
+            AdoptTargetFolder::Group,
             Some("../escape"),
             None
         ),
@@ -802,7 +802,7 @@ fn t4_relative_path_portability_and_path_traversal_guards() {
         adopt_external_asset(
             &pc_b,
             &src,
-            AdoptTargetFolder::Designs,
+            AdoptTargetFolder::Group,
             None,
             Some("..\\evil.dgn")
         ),
@@ -812,7 +812,7 @@ fn t4_relative_path_portability_and_path_traversal_guards() {
         adopt_external_asset(
             &pc_b,
             &src,
-            AdoptTargetFolder::Designs,
+            AdoptTargetFolder::Group,
             None,
             Some("bad\0.dgn")
         ),
@@ -907,28 +907,22 @@ fn t6_adopt_external_asset_on_demand_designs_and_custom_subfolders() {
     let src_csv_fp = compute_file_fingerprint(&src_csv).unwrap();
 
     // Folders do not exist before on-demand creation.
-    assert!(!project_dir.join(PROJECT_DESIGNS_DIR).exists());
+    assert!(!project_dir.join(PROJECT_GROUP_DIR).exists());
     assert!(!project_dir.join(PROJECT_IMPORTS_DIR).exists());
     assert!(!project_dir.join(PROJECT_EXPORTS_DIR).exists());
     assert!(!project_dir.join(PROJECT_REPORTS_DIR).exists());
 
-    // 1. Adopt directly into designs/
-    let origin_root = adopt_external_asset(
-        &project_dir,
-        &src_dgn,
-        AdoptTargetFolder::Designs,
-        None,
-        None,
-    )
-    .unwrap();
+    // 1. Adopt directly into group/
+    let origin_root =
+        adopt_external_asset(&project_dir, &src_dgn, AdoptTargetFolder::Group, None, None).unwrap();
     assert_eq!(
         origin_root,
         AssetOrigin::Internal {
-            rel_path: "designs/pit8_design.dgn".to_string()
+            rel_path: "group/pit8_design.dgn".to_string()
         }
     );
     assert_eq!(
-        fs::read(project_dir.join("designs/pit8_design.dgn")).unwrap(),
+        fs::read(project_dir.join("group/pit8_design.dgn")).unwrap(),
         b"external_dgn_payload_v1"
     );
 
@@ -936,7 +930,7 @@ fn t6_adopt_external_asset_on_demand_designs_and_custom_subfolders() {
     let origin_nested = adopt_external_asset(
         &project_dir,
         &src_dgn,
-        AdoptTargetFolder::Designs,
+        AdoptTargetFolder::Group,
         Some("pit8/2026-12/rev2"),
         Some("pit8_final.dgn"),
     )
@@ -944,11 +938,11 @@ fn t6_adopt_external_asset_on_demand_designs_and_custom_subfolders() {
     assert_eq!(
         origin_nested,
         AssetOrigin::Internal {
-            rel_path: "designs/pit8/2026-12/rev2/pit8_final.dgn".to_string()
+            rel_path: "group/pit8/2026-12/rev2/pit8_final.dgn".to_string()
         }
     );
     assert_eq!(
-        fs::read(project_dir.join("designs/pit8/2026-12/rev2/pit8_final.dgn")).unwrap(),
+        fs::read(project_dir.join("group/pit8/2026-12/rev2/pit8_final.dgn")).unwrap(),
         b"external_dgn_payload_v1"
     );
 
@@ -982,7 +976,7 @@ fn t6_adopt_external_asset_on_demand_designs_and_custom_subfolders() {
         adopt_external_asset(
             &project_dir,
             &src_dgn,
-            AdoptTargetFolder::Designs,
+            AdoptTargetFolder::Group,
             Some("pit8/2026-12/rev2"),
             Some("pit8_final.dgn"),
         ),
