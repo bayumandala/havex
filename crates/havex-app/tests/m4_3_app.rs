@@ -1,7 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use havex_app::state::{AppState, Measure3DResult, SurfaceColorChoice, MEASURE_OVERLAY_ID};
-use havex_domain::BoundarySelection;
 use havex_geom::{BoundaryFeature, BoundaryPolygon, RawTriangleMesh, TinMesh, Vec2, Vec3};
 use havex_render::{ColorMode, LineKind, ShadingMode};
 use std::fs;
@@ -306,41 +305,70 @@ fn non_destructive_crop_to_boundary_and_overdig_deviation() {
         .iter()
         .find(|s| s.id == actual_id)
         .unwrap()
-        .base_tin
+        .active_tin()
+        .unwrap()
         .area_2d();
+    assert!((base_area - 10_000.0).abs() < 1e-4);
 
-    state
-        .apply_surface_crop(
-            &actual_id,
-            true,
-            Some(bnd_id.clone()),
-            BoundarySelection::AllInLayer {
-                layer_id: bnd_id.clone(),
+    // Baked crop via `build_and_save_surface_sync` produces a 3600 m^2 cropped surface.
+    let raw_crop = havex_io::RawImportData {
+        points: havex_geom::PointCloud {
+            points: state
+                .surfaces
+                .iter()
+                .find(|s| s.id == actual_id)
+                .unwrap()
+                .active_tin()
+                .unwrap()
+                .vertices
+                .iter()
+                .map(|&[x, y, z]| Vec3::new(x, y, z))
+                .collect(),
+            layers: Vec::new(),
+        },
+        ..Default::default()
+    };
+    let crop_poly = state
+        .boundaries
+        .iter()
+        .find(|b| b.id == bnd_id)
+        .unwrap()
+        .features[0]
+        .polygon
+        .clone();
+    let cropped_id = state
+        .build_and_save_surface_sync(
+            havex_app::worker::BuildSurfaceSourcePayload::CadLayer {
+                cad_layer_id: bnd_id.clone(),
+                source_layer_name: "Actual".to_string(),
+                raw: raw_crop,
+                source_path: None,
+                source_sha256: None,
             },
+            havex_app::worker::BakeSurfaceOptions {
+                surface_name: "ActualCropped".to_string(),
+                solid_color: [0.5, 0.7, 0.5, 1.0],
+                conflict_policy: havex_io::SurfaceConflictPolicy::AutoRename,
+                trim_max_edge_enabled: false,
+                trim_max_edge_length_m: 100.0,
+                trim_preserve_breaklines: true,
+                trim_boundary_only: false,
+                crop_polygons: vec![crop_poly],
+            },
+            "PitBlocks",
+            None,
         )
         .unwrap();
 
     let cropped_area = state
         .surfaces
         .iter()
-        .find(|s| s.id == actual_id)
+        .find(|s| s.id == cropped_id)
         .unwrap()
         .active_tin()
+        .unwrap()
         .area_2d();
     assert!((cropped_area - 3600.0).abs() < 1e-4);
-
-    // Disable crop -> base TIN must be restored completely untouched.
-    state
-        .apply_surface_crop(&actual_id, false, Some(bnd_id), BoundarySelection::None)
-        .unwrap();
-    let restored_area = state
-        .surfaces
-        .iter()
-        .find(|s| s.id == actual_id)
-        .unwrap()
-        .active_tin()
-        .area_2d();
-    assert!((restored_area - base_area).abs() < 1e-6);
 }
 
 #[test]
@@ -423,20 +451,11 @@ fn dxf_text_and_mtext_display_only_excluded_from_surface_tin() {
     let _ = fs::remove_file(&dxf_path);
 
     let surf = state.surfaces.iter().find(|s| s.id == id).unwrap();
-    assert_eq!(surf.base_tin.triangles.len(), 2);
-    assert!((surf.base_tin.aabb.max.z - 50.0).abs() < 1e-9);
-    assert!((surf.base_tin.aabb.min.z - 50.0).abs() < 1e-9);
-    assert!(surf.show_texts);
+    let tin = surf.active_tin().unwrap();
+    assert_eq!(tin.triangles.len(), 2);
+    assert!((tin.aabb.max.z - 50.0).abs() < 1e-9);
+    assert!((tin.aabb.min.z - 50.0).abs() < 1e-9);
     assert!(!surf.show_annotations);
-    assert_eq!(surf.texts.len(), 2);
-    assert_eq!(surf.plain_text_count(), 1);
-    assert_eq!(surf.annotation_count(), 1);
-    assert_eq!(state.total_plain_text_count(), 1);
-    assert_eq!(state.total_annotation_count(), 1);
-    assert_eq!(surf.texts[0].text, "RLM 75");
-    assert!(!surf.texts[0].is_annotation());
-    assert_eq!(surf.texts[1].text, "RLM 50 Bench");
-    assert!(surf.texts[1].is_annotation());
 
     let report = state.last_import_report.as_ref().unwrap();
     assert_eq!(report.total_texts_in, 2);
@@ -474,17 +493,7 @@ fn unload_surface_boundary_and_unload_all_clean_state_and_managers() {
         .add_boundary_features("PitBnd", vec![feat], None)
         .unwrap();
 
-    // Crop s1 with b1 and reference s2 in volume/section state.
-    state
-        .apply_surface_crop(
-            &s1,
-            true,
-            Some(b1.clone()),
-            BoundarySelection::AllInLayer {
-                layer_id: b1.clone(),
-            },
-        )
-        .unwrap();
+    // Reference s1, s2, and b1 in volume/section state.
     state.volume.cut_fill_top_id = Some(s1.clone());
     state.volume.cut_fill_bottom_id = Some(s2.clone());
     state.volume.cut_fill_boundaries.enabled = true;
@@ -499,14 +508,11 @@ fn unload_surface_boundary_and_unload_all_clean_state_and_managers() {
         });
     state.section.topo_layer_id = Some(s1.clone());
 
-    // Unloading boundary must restore uncropped base TIN on s1 and clear boundary refs.
+    // Unloading boundary must clear boundary refs cleanly.
     state.unload_boundary(&b1).unwrap();
     assert!(state.boundaries.is_empty());
     assert!(state.line_manager.get(&b1, LineKind::Boundary).is_none());
     assert!(state.volume.cut_fill_boundaries.entries.is_empty());
-    let s1_ref = state.surfaces.iter().find(|s| s.id == s1).unwrap();
-    assert!(!s1_ref.crop_enabled);
-    assert!(s1_ref.cropped_tin.is_none());
 
     // Unloading s2 removes its GPU mesh and clears stale refs while preserving s1.
     state.unload_surface(&s2).unwrap();
@@ -705,27 +711,43 @@ fn non_destructive_edge_trim_updates_active_tin_area_and_restores_on_disable() {
     let base_tris = tin.triangle_count();
 
     let mut state = AppState::new();
-    let sid = state.add_surface_tin("ConcavePit", tin, None).unwrap();
+    let _sid = state.add_surface_tin("ConcavePit", tin, None).unwrap();
     assert!((state.surfaces[0].active_area_2d_m2 - 8_200.0).abs() < 1e-6);
 
-    // Enable boundary-peel edge trim at 25 m -> all concave bridge triangles removed, area = 6400 m^2.
-    state
-        .apply_surface_edge_filter(&sid, true, 25.0, true, true)
+    // Bake boundary-peel edge trim at 25 m -> all concave bridge triangles removed, area = 6400 m^2.
+    let raw = havex_io::RawImportData {
+        points: havex_geom::PointCloud {
+            points: pts,
+            layers: Vec::new(),
+        },
+        ..Default::default()
+    };
+    let trimmed_id = state
+        .build_and_save_surface_sync(
+            havex_app::worker::BuildSurfaceSourcePayload::CadLayer {
+                cad_layer_id: "cad_1".to_string(),
+                source_layer_name: "ConcavePit".to_string(),
+                raw,
+                source_path: None,
+                source_sha256: None,
+            },
+            havex_app::worker::BakeSurfaceOptions {
+                surface_name: "ConcavePitTrimmed".to_string(),
+                solid_color: [0.5, 0.7, 0.5, 1.0],
+                conflict_policy: havex_io::SurfaceConflictPolicy::AutoRename,
+                trim_max_edge_enabled: true,
+                trim_max_edge_length_m: 25.0,
+                trim_preserve_breaklines: true,
+                trim_boundary_only: true,
+                crop_polygons: Vec::new(),
+            },
+            "Pit",
+            None,
+        )
         .unwrap();
-    assert!(state.surfaces[0].max_edge_enabled);
-    assert!(state.surfaces[0].trimmed_tin.is_some());
-    assert!(state.surfaces[0].cropped_tin.is_none());
-    assert!(state.surfaces[0].active_tin().triangle_count() < base_tris);
-    assert!((state.surfaces[0].active_area_2d_m2 - 6_400.0).abs() < 1e-6);
-
-    // Disable edge trim -> base_tin and full 8200 m^2 restored non-destructively.
-    state
-        .apply_surface_edge_filter(&sid, false, 25.0, true, true)
-        .unwrap();
-    assert!(!state.surfaces[0].max_edge_enabled);
-    assert!(state.surfaces[0].trimmed_tin.is_none());
-    assert_eq!(state.surfaces[0].active_tin().triangle_count(), base_tris);
-    assert!((state.surfaces[0].active_area_2d_m2 - 8_200.0).abs() < 1e-6);
+    let trimmed_surf = state.surfaces.iter().find(|s| s.id == trimmed_id).unwrap();
+    assert!(trimmed_surf.triangle_count() < base_tris);
+    assert!((trimmed_surf.active_area_2d_m2 - 6_400.0).abs() < 1e-6);
 }
 
 #[test]

@@ -1,9 +1,7 @@
-use crate::state::{
-    AppState, GroupDomain, InteractionMode, LowerPaneTab, SelectedTreeItem, SurfaceColorChoice,
-};
+use crate::state::{AppState, GroupDomain, LowerPaneTab, SelectedTreeItem, SurfaceColorChoice};
 use crate::worker::ExternalTargetRef;
 use egui::{Color32, RichText, Sense, Vec2 as EguiVec2};
-use havex_domain::{AssetOrigin, BoundarySelection, ExternalLinkStatus};
+use havex_domain::{AssetOrigin, ExternalLinkStatus, ProjectMode};
 use havex_io::LineTypePattern;
 use havex_render::ShadingMode;
 
@@ -14,6 +12,10 @@ pub struct LayerTreeAction {
     pub zoom_to_polygon: Option<(String, u32)>,
     /// Right-click `CAD Layers` -> `Import Group` (opens `.dgn`-only file picker).
     pub import_cad_group_dgn: bool,
+    /// Right-click `CAD Layers` -> `Refresh Groups` (re-scans `group/` for newly added `.hvxgrp`/`.dgn`).
+    pub refresh_cad_groups: bool,
+    /// Right-click `Surfaces` -> `Open Surface Group (.hvxsfc)...`.
+    pub open_surface_group_hvxsfc: bool,
     /// Right-click a CAD group -> `Import Layer` (opens `.dgn` / `.dxf` file picker into this group).
     pub import_cad_layer_into_group: Option<String>,
     /// Right-click an `[External]` item -> `Relink File...` (opens OS file picker deferred by 1 frame).
@@ -70,6 +72,103 @@ fn paint_lock_icon(ui: &mut egui::Ui, locked: bool, color: Color32) {
             stroke,
         );
     }
+}
+
+/// Draw a stacked isometric planes icon (matching "Design Data") for the `CAD Layers` root node.
+fn paint_cad_layers_icon(ui: &mut egui::Ui, color: Color32) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(EguiVec2::new(14.0, 12.0), Sense::click());
+    if !ui.is_rect_visible(rect) {
+        return resp;
+    }
+    let p = |u: f32, v: f32| {
+        egui::pos2(
+            rect.left() + u * rect.width(),
+            rect.top() + v * rect.height(),
+        )
+    };
+    let painter = ui.painter();
+    let stroke = egui::Stroke::new(1.3, color);
+
+    // Top solid skewed parallelogram.
+    painter.add(egui::Shape::convex_polygon(
+        vec![p(0.34, 0.06), p(0.94, 0.06), p(0.66, 0.40), p(0.06, 0.40)],
+        color,
+        egui::Stroke::NONE,
+    ));
+    // Middle and bottom visible plane edges separated by equal ~1.8 px dark gaps.
+    painter.add(egui::Shape::line(
+        vec![p(0.06, 0.61), p(0.66, 0.61), p(0.94, 0.27)],
+        stroke,
+    ));
+    painter.add(egui::Shape::line(
+        vec![p(0.06, 0.87), p(0.66, 0.87), p(0.94, 0.53)],
+        stroke,
+    ));
+    resp
+}
+
+/// Draw a subdivided wireframe triangle icon (matching "Mesh") for the `Surfaces` root node.
+fn paint_surfaces_icon(ui: &mut egui::Ui, color: Color32) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(EguiVec2::new(14.0, 12.0), Sense::click());
+    if !ui.is_rect_visible(rect) {
+        return resp;
+    }
+    let p = |u: f32, v: f32| {
+        egui::pos2(
+            rect.left() + u * rect.width(),
+            rect.top() + v * rect.height(),
+        )
+    };
+    let painter = ui.painter();
+
+    let top = p(0.50, 0.09);
+    let bl = p(0.09, 0.91);
+    let br = p(0.91, 0.91);
+    let ml = p(0.295, 0.50);
+    let mr = p(0.705, 0.50);
+    let mb = p(0.50, 0.91);
+
+    painter.add(egui::Shape::closed_line(
+        vec![top, br, bl],
+        egui::Stroke::new(1.25, color),
+    ));
+    painter.add(egui::Shape::closed_line(
+        vec![ml, mr, mb],
+        egui::Stroke::new(1.1, color),
+    ));
+    resp
+}
+
+fn show_root_group_header(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    title: String,
+    paint_icon: fn(&mut egui::Ui, Color32) -> egui::Response,
+    add_body: impl FnOnce(&mut egui::Ui),
+) -> egui::Response {
+    let id = ui.make_persistent_id(id_salt);
+    let cstate =
+        egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, true);
+    let (toggle_resp, header_inner, _body_resp) = cstate
+        .show_header(ui, |ui| {
+            let icon_color = ui.visuals().text_color();
+            let icon_resp = paint_icon(ui, icon_color);
+            let label_resp = ui.add(
+                egui::Label::new(crate::theme::text_ui_medium(title, crate::theme::SIZE_UI))
+                    .sense(Sense::click()),
+            );
+            icon_resp.union(label_resp)
+        })
+        .body(add_body);
+
+    let content_resp = header_inner.inner;
+    if content_resp.clicked() {
+        let mut next =
+            egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, true);
+        next.toggle(ui);
+        next.store(ui.ctx());
+    }
+    toggle_resp.union(content_resp)
 }
 
 /// Render the `[External]` / `[External · Missing]` badge beside a Layer Tree item.
@@ -249,25 +348,23 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
 
     // Pending mutations collected during UI pass and executed cleanly after borrows end.
     let mut dirty_surface_ids: Vec<String> = Vec::new();
-    let mut edge_trim_updates: Vec<(String, bool, f64, bool, bool)> = Vec::new();
-    let mut crop_updates: Vec<(String, bool, Option<String>, BoundarySelection)> = Vec::new();
     let mut dirty_boundary_vis_ids: Vec<String> = Vec::new();
     let mut dirty_boundary_color_ids: Vec<String> = Vec::new();
     let mut unload_surface_ids: Vec<String> = Vec::new();
+    let mut delete_surface_ids: Vec<String> = Vec::new();
+    let mut hydrate_surface_ids: Vec<String> = Vec::new();
     let mut unload_surface_groups: Vec<String> = Vec::new();
     let mut unload_boundary_ids: Vec<String> = Vec::new();
     let mut unload_file_groups: Vec<String> = Vec::new();
     let mut open_new_group: Option<GroupDomain> = None;
     let mut open_rename_group: Option<(GroupDomain, String)> = None;
     let mut build_surface_cad_id: Option<String> = None;
-    let mut pick_boundary_target: Option<String> = None;
-    let mut extract_own_polygons_target: Option<String> = None;
     let mut adopt_external_target: Option<ExternalTargetRef> = None;
     let mut toggle_unlock_external_target: Option<ExternalTargetRef> = None;
     let mut save_dgn_boundary_id: Option<String> = None;
-    let mut commit_pick = false;
-    let mut cancel_pick = false;
+    let mut convert_project_dgn_path: Option<std::path::PathBuf> = None;
     let in_project_mode = state.is_project_mode();
+    let is_native_project = in_project_mode && state.project_mode == ProjectMode::Native;
     let worker_busy = state.worker.is_busy();
 
     let available_h = ui.available_height().max(120.0);
@@ -301,13 +398,12 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
 
             // Group 1: CAD Layers (Group -> Sub-layers)
-            let cad_header = egui::CollapsingHeader::new(crate::theme::text_ui_medium(
+            let cad_header_resp = show_root_group_header(
+                ui,
+                "group_cad_layers",
                 format!("CAD Layers ({})", state.boundaries.len()),
-                crate::theme::SIZE_UI,
-            ))
-            .id_salt("group_cad_layers")
-            .default_open(true)
-            .show(ui, |ui| {
+                paint_cad_layers_icon,
+                |ui| {
                 if file_groups.is_empty() {
                     ui.weak(
                         "No CAD groups yet. Right-click CAD Layers to Import Group or New Group.",
@@ -325,12 +421,16 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
                     );
 
                     ui.push_id(group_name, |ui| {
-                        let header_id = ui.make_persistent_id(("cad_file_node", group_name));
+                        let header_id = ui.make_persistent_id((
+                            "cad_file_node",
+                            state.tree_collapse_generation,
+                            group_name,
+                        ));
                         let mut cstate =
                             egui::collapsing_header::CollapsingState::load_with_default_open(
                                 ui.ctx(),
                                 header_id,
-                                true,
+                                false,
                             );
 
                         let mut group_label_text_x = ui.cursor().min.x;
@@ -398,6 +498,23 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
                                 found
                             };
 
+                            let group_internal_dgn_path: Option<std::path::PathBuf> =
+                                if is_native_project && group_ext_info.is_none() {
+                                    member_indices.iter().find_map(|&i| {
+                                        let b = state.boundaries.get(i)?;
+                                        if b.is_external() || b.is_missing() {
+                                            return None;
+                                        }
+                                        let p = b.source_path.as_deref()?;
+                                        p.extension()
+                                            .and_then(|e| e.to_str())
+                                            .is_some_and(|e| e.eq_ignore_ascii_case("dgn"))
+                                            .then(|| p.to_path_buf())
+                                    })
+                                } else {
+                                    None
+                                };
+
                             lbl_resp.context_menu(|ui| {
                                 if ui.button("Import Layer...").clicked() {
                                     action.import_cad_layer_into_group = Some(group_name.clone());
@@ -407,6 +524,22 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
                                     open_rename_group =
                                         Some((GroupDomain::Cad, group_name.clone()));
                                     ui.close();
+                                }
+                                if let Some(ref dgn_path) = group_internal_dgn_path {
+                                    ui.separator();
+                                    if ui
+                                        .add_enabled(
+                                            !worker_busy,
+                                            egui::Button::new("Convert to Havex (.hvxgrp)..."),
+                                        )
+                                        .on_hover_text(
+                                            "Convert this project .dgn to .hvxgrp and delete the old .dgn",
+                                        )
+                                        .clicked()
+                                    {
+                                        convert_project_dgn_path = Some(dgn_path.clone());
+                                        ui.close();
+                                    }
                                 }
                                 if let Some((ref ext_orig, ext_status)) = group_ext_info {
                                     ui.separator();
@@ -493,6 +626,15 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
                                         .and_then(|p| p.extension())
                                         .and_then(|e| e.to_str())
                                         .is_some_and(|e| e.eq_ignore_ascii_case("dgn"));
+                                    let internal_dgn_path = if is_native_project
+                                        && is_dgn_backed
+                                        && !is_external
+                                        && !is_missing
+                                    {
+                                        bnd.source_path.clone()
+                                    } else {
+                                        None
+                                    };
                                     let origin_clone = bnd.source_origin.clone();
                                     let status_copy = bnd.source_status;
 
@@ -542,6 +684,24 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
                                                     {
                                                         save_dgn_boundary_id = Some(bnd_id.clone());
                                                         ui.close();
+                                                    }
+                                                    if let Some(ref dgn_path) = internal_dgn_path {
+                                                        if ui
+                                                            .add_enabled(
+                                                                !worker_busy,
+                                                                egui::Button::new(
+                                                                    "Convert to Havex (.hvxgrp)...",
+                                                                ),
+                                                            )
+                                                            .on_hover_text(
+                                                                "Convert this project .dgn to .hvxgrp and delete the old .dgn",
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            convert_project_dgn_path =
+                                                                Some(dgn_path.clone());
+                                                            ui.close();
+                                                        }
                                                     }
                                                     ui.separator();
                                                 }
@@ -602,7 +762,7 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
                     });
                 }
             });
-            cad_header.header_response.context_menu(|ui| {
+            cad_header_resp.context_menu(|ui| {
                 if ui.button("Import Group...").clicked() {
                     action.import_cad_group_dgn = true;
                     ui.close();
@@ -611,19 +771,30 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
                     open_new_group = Some(GroupDomain::Cad);
                     ui.close();
                 }
+                if state.is_project_mode() {
+                    ui.separator();
+                    if ui
+                        .button("Refresh Groups")
+                        .on_hover_text(
+                            "Re-scan project group/ folder for newly pasted .hvxgrp or .dgn files",
+                        )
+                        .clicked()
+                    {
+                        action.refresh_cad_groups = true;
+                        ui.close();
+                    }
+                }
             });
 
             ui.add_space(2.0);
 
             // Group 2: Surfaces (Group -> TIN Surfaces)
-            let surf_header =
-                egui::CollapsingHeader::new(crate::theme::text_ui_medium(
-                    format!("Surfaces ({})", state.surfaces.len()),
-                    crate::theme::SIZE_UI,
-                ))
-                .id_salt("group_surfaces")
-                .default_open(true)
-                .show(ui, |ui| {
+            let surf_header_resp = show_root_group_header(
+                ui,
+                "group_surfaces",
+                format!("Surfaces ({})", state.surfaces.len()),
+                paint_surfaces_icon,
+                |ui| {
                     if surface_groups.is_empty() {
                         ui.weak("No surfaces yet. Right-click a CAD layer to Build TIN Surface.");
                     }
@@ -639,12 +810,16 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
                         );
 
                         ui.push_id(("surf_group", group_name), |ui| {
-                            let header_id = ui.make_persistent_id(("surf_group_node", group_name));
+                            let header_id = ui.make_persistent_id((
+                                "surf_group_node",
+                                state.tree_collapse_generation,
+                                group_name,
+                            ));
                             let mut cstate =
                                 egui::collapsing_header::CollapsingState::load_with_default_open(
                                     ui.ctx(),
                                     header_id,
-                                    true,
+                                    false,
                                 );
 
                             let mut group_label_text_x = ui.cursor().min.x;
@@ -732,8 +907,16 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
                                 let is_external = surf.is_external();
                                 let is_writable = surf.is_writable();
                                 let is_missing = surf.is_missing();
+                                let is_cold = surf.is_cold();
+                                let is_hvxsfc = surf.hvxsfc_cold_source.is_some();
+                                let tri_count = surf.triangle_count();
                                 let origin_clone = surf.source_origin.clone();
                                 let status_copy = surf.source_status;
+                                let hover_text = if is_cold {
+                                    format!("{} ({tri_count} tris) [Cold — toggle visible to load]", surf.name)
+                                } else {
+                                    format!("{} ({tri_count} tris)", surf.name)
+                                };
 
                                 ui.push_id(&surf_id, |ui| {
                                     ui.horizontal(|ui| {
@@ -749,7 +932,7 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
                                                 is_sel,
                                                 crate::theme::text_mono(&surf.name, tree_font_size),
                                             )
-                                            .on_hover_text(&surf.name);
+                                            .on_hover_text(&hover_text);
                                         if lbl_resp.clicked() {
                                             state.selected_tree_item =
                                                 Some(SelectedTreeItem::Surface(surf_id.clone()));
@@ -795,7 +978,23 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
                                                 unload_surface_ids.push(surf_id.clone());
                                                 ui.close();
                                             }
+                                            if is_hvxsfc
+                                                && (!is_external || is_writable)
+                                                && ui.button("Delete from .hvxsfc").clicked()
+                                            {
+                                                delete_surface_ids.push(surf_id.clone());
+                                                ui.close();
+                                            }
                                         });
+                                        if is_cold {
+                                            ui.label(
+                                                crate::theme::text_mono(
+                                                    "[Cold]",
+                                                    crate::theme::SIZE_MICRO,
+                                                )
+                                                .color(Color32::from_rgb(130, 175, 220)),
+                                            );
+                                        }
                                         paint_external_badge(
                                             ui,
                                             origin_clone.as_ref(),
@@ -809,7 +1008,11 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
                         });
                     }
                 });
-            surf_header.header_response.context_menu(|ui| {
+            surf_header_resp.context_menu(|ui| {
+                if ui.button("+ Open Surface Group (.hvxsfc)...").clicked() {
+                    action.open_surface_group_hvxsfc = true;
+                    ui.close();
+                }
                 if ui.button("New Group...").clicked() {
                     open_new_group = Some(GroupDomain::Surface);
                     ui.close();
@@ -879,21 +1082,6 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
                 .iter()
                 .map(|s| (s.id.clone(), s.name.clone()))
                 .collect();
-            // Only CAD layers containing closed polygons can be used for Crop to Polygon.
-            let polygon_layer_options: Vec<(String, String, usize)> = state
-                .boundaries
-                .iter()
-                .filter(|b| !b.features.is_empty())
-                .map(|b| (b.id.clone(), b.name.clone(), b.features.len()))
-                .collect();
-            let active_pick_state: Option<(String, usize)> = match &state.interaction_mode {
-                InteractionMode::PickBoundary {
-                    target_surface_id,
-                    selected_feature_ids,
-                    ..
-                } => Some((target_surface_id.clone(), selected_feature_ids.len())),
-                _ => None,
-            };
 
             let selected = state.selected_tree_item.clone();
             egui::ScrollArea::both()
@@ -998,7 +1186,7 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
                 } else {
                     let tri_total: usize = members
                         .iter()
-                        .map(|&i| state.surfaces[i].active_tin().triangles.len())
+                        .map(|&i| state.surfaces[i].triangle_count())
                         .sum();
                     ui.group(|ui| {
                         ui.horizontal(|ui| {
@@ -1263,11 +1451,10 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
 
                 if let Some(surf) = state.surfaces.iter_mut().find(|s| s.id == *surf_id) {
                     let mut changed = false;
-                    let mut edge_trim_changed = false;
-                    let mut crop_changed = false;
-                    let tri_count = surf.active_tin().triangles.len();
-                    let base_tris = surf.base_tin.triangles.len();
+                    let tri_count = surf.triangle_count();
+                    let vtx_count = surf.vertex_count();
                     let area_m2 = surf.active_area_2d_m2;
+                    let is_cold = surf.is_cold();
 
                     ui.push_id(("props_surf", surf_id), |ui| {
                         ui.group(|ui| {
@@ -1275,53 +1462,75 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
                                 ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
                                 ui.strong(&surf.name);
                                 ui.weak("(Surface)");
-                                let badge = if is_resident {
+                                let badge = if is_cold {
+                                    "Cold".to_string()
+                                } else if is_resident {
                                     format!(
                                         "GPU {:.1} MB",
                                         vram_bytes as f64 / (1024.0 * 1024.0)
                                     )
                                 } else {
-                                    "CPU".to_string()
+                                    "Warm".to_string()
                                 };
                                 ui.small(badge);
+                                if is_cold && ui.small_button("Load").clicked() {
+                                    hydrate_surface_ids.push(surf_id.clone());
+                                }
                                 if ui.small_button("Unload").clicked() {
                                     unload_surface_ids.push(surf_id.clone());
                                 }
                             });
 
-                            ui.small(if tri_count != base_tris {
-                                format!(
-                                    "Triangles: {tri_count} / {base_tris} | Area: {area_m2:.1} m²"
-                                )
-                            } else {
-                                format!("Triangles: {tri_count} | Area: {area_m2:.1} m²")
-                            });
+                            ui.small(format!(
+                                "Vertices: {vtx_count} | Triangles: {tri_count} | Area: {area_m2:.1} m²"
+                            ));
 
                             ui.separator();
 
-                            // Display checkboxes: Mesh and Contours only (Wireframe & Breaklines removed).
+                            // Visual display toggles (Mesh, Wireframe, Breaklines, Contours)
                             ui.horizontal_wrapped(|ui| {
                                 if ui.checkbox(&mut surf.show_mesh, "Mesh").changed() {
+                                    changed = true;
+                                }
+                                if ui.checkbox(&mut surf.show_wireframe, "Wireframe").changed() {
+                                    changed = true;
+                                }
+                                if ui.checkbox(&mut surf.show_breaklines, "Breaklines").changed() {
                                     changed = true;
                                 }
                                 if ui.checkbox(&mut surf.show_contours, "Contours").changed() {
                                     changed = true;
                                 }
-                                let plain_txt_cnt = surf.plain_text_count();
-                                if plain_txt_cnt > 0 {
-                                    ui.checkbox(
-                                        &mut surf.show_texts,
-                                        format!("Text ({plain_txt_cnt})"),
-                                    );
-                                }
-                                let anno_cnt = surf.annotation_count();
-                                if anno_cnt > 0 {
-                                    ui.checkbox(
-                                        &mut surf.show_annotations,
-                                        format!("Annotation ({anno_cnt})"),
-                                    );
-                                }
                             });
+
+                            if surf.show_wireframe || surf.show_breaklines {
+                                ui.horizontal_wrapped(|ui| {
+                                    if surf.show_wireframe {
+                                        ui.label("Wire:");
+                                        if ui
+                                            .color_edit_button_rgba_unmultiplied(
+                                                &mut surf.wireframe_color,
+                                            )
+                                            .changed()
+                                        {
+                                            surf.wireframe_built = false;
+                                            changed = true;
+                                        }
+                                    }
+                                    if surf.show_breaklines {
+                                        ui.label("Break:");
+                                        if ui
+                                            .color_edit_button_rgba_unmultiplied(
+                                                &mut surf.breakline_color,
+                                            )
+                                            .changed()
+                                        {
+                                            surf.breaklines_built = false;
+                                            changed = true;
+                                        }
+                                    }
+                                });
+                            }
 
                             if surf.show_contours {
                                 ui.horizontal(|ui| {
@@ -1425,11 +1634,12 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
                             });
 
                             if surf.color_choice == SurfaceColorChoice::Hypsometric {
-                                let aabb = surf.active_tin().aabb;
-                                ui.small(format!(
-                                    "Elevation Z: {:.2} m .. {:.2} m",
-                                    aabb.min.z, aabb.max.z
-                                ));
+                                if let Some(aabb) = surf.bounds_aabb() {
+                                    ui.small(format!(
+                                        "Elevation Z: {:.2} m .. {:.2} m",
+                                        aabb.min.z, aabb.max.z
+                                    ));
+                                }
                             }
 
                             if surf.color_choice == SurfaceColorChoice::OverdigDeviation {
@@ -1492,226 +1702,10 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
                                     }
                                 });
                             }
-
-                            // Edge trimming
-                            ui.separator();
-                            ui.horizontal_wrapped(|ui| {
-                                if ui
-                                    .checkbox(&mut surf.max_edge_enabled, "Trim Long Edges")
-                                    .on_hover_text(
-                                        "Remove long bridge triangles (equivalent to Minescape Max Side Length)",
-                                    )
-                                    .changed()
-                                {
-                                    edge_trim_changed = true;
-                                }
-                                if surf.max_edge_enabled {
-                                    ui.label("Max (m):");
-                                    let dv = ui.add(
-                                        egui::DragValue::new(&mut surf.max_edge_length_m)
-                                            .speed(1.0)
-                                            .range(0.5..=5000.0),
-                                    );
-                                    if dv.drag_stopped() || dv.lost_focus() {
-                                        edge_trim_changed = true;
-                                    }
-                                    if ui.small_button("Apply").clicked() {
-                                        edge_trim_changed = true;
-                                    }
-                                }
-                            });
-                            if surf.max_edge_enabled {
-                                ui.horizontal_wrapped(|ui| {
-                                    if ui
-                                        .checkbox(
-                                            &mut surf.max_edge_boundary_only,
-                                            "Boundary peel",
-                                        )
-                                        .on_hover_text(
-                                            "Peel only exterior bridge triangles without punching interior holes",
-                                        )
-                                        .changed()
-                                    {
-                                        edge_trim_changed = true;
-                                    }
-                                    if ui
-                                        .checkbox(
-                                            &mut surf.max_edge_preserve_breaklines,
-                                            "Keep breaklines",
-                                        )
-                                        .on_hover_text(
-                                            "Do not trim edges belonging to breakline strings",
-                                        )
-                                        .changed()
-                                    {
-                                        edge_trim_changed = true;
-                                    }
-                                });
-                            }
-
-                            // Non-destructive Crop to Polygon (using closed polygons from CAD Layers)
-                            let can_extract_own = surf.source_path.is_some();
-                            if !polygon_layer_options.is_empty() || can_extract_own {
-                                ui.separator();
-                                ui.horizontal_wrapped(|ui| {
-                                    if !polygon_layer_options.is_empty()
-                                        && ui
-                                            .checkbox(&mut surf.crop_enabled, "Crop to Polygon")
-                                            .changed()
-                                    {
-                                        if surf.crop_enabled
-                                            && surf.crop_boundary_layer_id.is_none()
-                                        {
-                                            if let Some((first_bid, _, _)) =
-                                                polygon_layer_options.first()
-                                            {
-                                                surf.crop_boundary_layer_id =
-                                                    Some(first_bid.clone());
-                                                surf.crop_selection =
-                                                    BoundarySelection::AllInLayer {
-                                                        layer_id: first_bid.clone(),
-                                                    };
-                                            }
-                                        }
-                                        crop_changed = true;
-                                    }
-                                    if can_extract_own
-                                        && ui
-                                            .small_button("Crop from Own Polygons")
-                                            .on_hover_text(
-                                                "Extract closed polygons embedded in this surface's source file, then choose All or Pick specific polygons",
-                                            )
-                                            .clicked()
-                                    {
-                                        extract_own_polygons_target = Some(surf.id.clone());
-                                    }
-                                });
-
-                                if surf.crop_enabled && !polygon_layer_options.is_empty() {
-                                    let bnd_label = surf
-                                        .crop_boundary_layer_id
-                                        .as_deref()
-                                        .and_then(|bid| {
-                                            polygon_layer_options
-                                                .iter()
-                                                .find(|(id, _, _)| id == bid)
-                                                .map(|(_, n, _)| n.as_str())
-                                        })
-                                        .unwrap_or("(Select CAD Polygon Layer)");
-                                    ui.horizontal_wrapped(|ui| {
-                                        egui::ComboBox::from_id_salt("crop_bnd")
-                                            .selected_text(bnd_label)
-                                            .show_ui(ui, |ui| {
-                                                for (bid, bname, count) in &polygon_layer_options {
-                                                    if ui
-                                                        .selectable_value(
-                                                            &mut surf.crop_boundary_layer_id,
-                                                            Some(bid.clone()),
-                                                            format!("{bname} ({count})"),
-                                                        )
-                                                        .changed()
-                                                    {
-                                                        surf.crop_selection =
-                                                            BoundarySelection::AllInLayer {
-                                                                layer_id: bid.clone(),
-                                                            };
-                                                        crop_changed = true;
-                                                    }
-                                                }
-                                            });
-                                        let is_picking_this = active_pick_state
-                                            .as_ref()
-                                            .is_some_and(|(sid, _)| sid == &surf.id);
-                                        if ui
-                                            .button("All")
-                                            .on_hover_text(
-                                                "Crop using all polygons in this CAD layer",
-                                            )
-                                            .clicked()
-                                        {
-                                            if let Some(ref bid) = surf.crop_boundary_layer_id {
-                                                surf.crop_selection =
-                                                    BoundarySelection::AllInLayer {
-                                                        layer_id: bid.clone(),
-                                                    };
-                                                crop_changed = true;
-                                            }
-                                        }
-                                        if ui
-                                            .selectable_label(is_picking_this, "Pick")
-                                            .on_hover_text(
-                                                "Click 1 or more polygons in 3D viewport to toggle, then press Enter to apply",
-                                            )
-                                            .clicked()
-                                        {
-                                            pick_boundary_target = Some(surf.id.clone());
-                                        }
-                                        if let Some((sid, sel_count)) = &active_pick_state {
-                                            if sid == &surf.id {
-                                                if ui
-                                                    .add_enabled(
-                                                        *sel_count > 0,
-                                                        egui::Button::new(format!(
-                                                            "Apply ({sel_count})"
-                                                        )),
-                                                    )
-                                                    .on_hover_text(
-                                                        "Apply crop to selected polygons (Enter)",
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    commit_pick = true;
-                                                }
-                                                if ui
-                                                    .small_button("Cancel")
-                                                    .on_hover_text("Cancel polygon picking (Esc)")
-                                                    .clicked()
-                                                {
-                                                    cancel_pick = true;
-                                                }
-                                            }
-                                        }
-                                    });
-                                    let sel_summary = match &surf.crop_selection {
-                                        BoundarySelection::AllInLayer { .. } => {
-                                            "Selection: All polygons".to_string()
-                                        }
-                                        BoundarySelection::SelectedFeatures {
-                                            feature_ids, ..
-                                        } => format!(
-                                            "Selection: {} polygon(s) ({})",
-                                            feature_ids.len(),
-                                            feature_ids
-                                                .iter()
-                                                .take(6)
-                                                .map(|id| format!("#{id}"))
-                                                .collect::<Vec<_>>()
-                                                .join(", ")
-                                        ),
-                                        BoundarySelection::None => "Selection: None".to_string(),
-                                    };
-                                    ui.small(sel_summary);
-                                }
-                            }
                         });
                     });
 
-                    if edge_trim_changed {
-                        edge_trim_updates.push((
-                            surf_id.clone(),
-                            surf.max_edge_enabled,
-                            surf.max_edge_length_m,
-                            surf.max_edge_preserve_breaklines,
-                            surf.max_edge_boundary_only,
-                        ));
-                    } else if crop_changed {
-                        crop_updates.push((
-                            surf_id.clone(),
-                            surf.crop_enabled,
-                            surf.crop_boundary_layer_id.clone(),
-                            surf.crop_selection.clone(),
-                        ));
-                    } else if changed {
+                    if changed {
                         dirty_surface_ids.push(surf_id.clone());
                     }
                 } else {
@@ -1872,26 +1866,10 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
         }
     }
 
-    if let Some(target_id) = extract_own_polygons_target {
-        if let Err(err) = state.extract_own_polygons_for_surface(&target_id) {
+    for id in hydrate_surface_ids {
+        if let Err(err) = state.hydrate_surface_layer(&id) {
             state.last_error = Some(err.to_string());
         }
-    }
-
-    if let Some(target_id) = pick_boundary_target {
-        if let Err(err) = state.begin_pick_boundary_for_surface(&target_id) {
-            state.last_error = Some(err.to_string());
-        }
-    }
-
-    if commit_pick {
-        if let Err(err) = state.commit_pick_boundary() {
-            state.last_error = Some(err.to_string());
-        }
-    }
-
-    if cancel_pick {
-        state.cancel_pick_boundary();
     }
 
     for id in dirty_surface_ids {
@@ -1900,16 +1878,8 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
         }
     }
 
-    for (surf_id, enabled, max_len, preserve_bl, boundary_only) in edge_trim_updates {
-        if let Err(err) =
-            state.apply_surface_edge_filter(&surf_id, enabled, max_len, preserve_bl, boundary_only)
-        {
-            state.last_error = Some(err.to_string());
-        }
-    }
-
-    for (surf_id, enabled, bnd_id, sel) in crop_updates {
-        if let Err(err) = state.apply_surface_crop(&surf_id, enabled, bnd_id, sel) {
+    for id in delete_surface_ids {
+        if let Err(err) = state.delete_surface_and_persist(&id) {
             state.last_error = Some(err.to_string());
         }
     }
@@ -1974,6 +1944,12 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
             ) {
                 state.last_error = Some(err.to_string());
             }
+        }
+    }
+
+    if let Some(dgn_path) = convert_project_dgn_path {
+        if let Err(err) = state.open_convert_project_dgn_modal(dgn_path) {
+            state.last_error = Some(err.to_string());
         }
     }
 

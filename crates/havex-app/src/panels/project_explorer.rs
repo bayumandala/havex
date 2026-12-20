@@ -22,6 +22,7 @@ pub struct ProjectExplorerAction {
     pub open_project: bool,
     pub refresh_workspace: bool,
     pub open_file: Option<PathBuf>,
+    pub convert_dgn_to_hvxgrp: Option<PathBuf>,
     pub adopt_external_target: Option<ExternalTargetRef>,
     pub toggle_unlock_external_target: Option<ExternalTargetRef>,
     pub relink_external_target: Option<ExternalTargetRef>,
@@ -125,6 +126,8 @@ fn extension_tag_and_color(name: &str) -> (&'static str, Color32) {
         .and_then(|e| e.to_str())
         .map(|s| s.to_ascii_lowercase());
     match ext.as_deref() {
+        Some("hvxgrp") => ("HVX", Color32::from_rgb(110, 210, 175)),
+        Some("hvxsfc") => ("SFC", Color32::from_rgb(235, 168, 92)),
         Some("dgn") => ("DGN", Color32::from_rgb(108, 188, 250)),
         Some("dxf") => ("DXF", Color32::from_rgb(120, 212, 162)),
         Some("dat") => ("DAT", Color32::from_rgb(235, 192, 92)),
@@ -223,7 +226,10 @@ pub fn show_project_explorer(ui: &mut egui::Ui, state: &mut AppState) -> Project
     ui.separator();
 
     // Persistent expanded directory set stored in egui memory (keyed by project root).
-    let expanded_id = ui.make_persistent_id("havex_project_explorer_expanded_dirs");
+    let expanded_id = ui.make_persistent_id((
+        "havex_project_explorer_expanded_dirs",
+        state.tree_collapse_generation,
+    ));
     let mut expanded_dirs: BTreeSet<String> = ui.ctx().data_mut(|d| {
         d.get_persisted_mut_or_default::<BTreeSet<String>>(expanded_id)
             .clone()
@@ -281,7 +287,7 @@ pub fn show_project_explorer(ui: &mut egui::Ui, state: &mut AppState) -> Project
                 .show(ui, |ui| {
                     ui.weak("No workspace files yet.");
                     ui.small(
-                        "Folders (designs/, imports/, exports/, reports/) are created on-demand.",
+                        "Folders (group/, surface/, imports/, exports/, reports/) are created on-demand.",
                     );
                 });
         } else if flat_rows.is_empty() {
@@ -372,6 +378,12 @@ pub fn show_project_explorer(ui: &mut egui::Ui, state: &mut AppState) -> Project
                                     if resp.double_clicked() && !busy {
                                         action.open_file = Some(full_path.clone());
                                     }
+                                    let is_native_project_dgn =
+                                        state.project_mode == ProjectMode::Native
+                                            && full_path
+                                                .extension()
+                                                .and_then(|e| e.to_str())
+                                                .is_some_and(|e| e.eq_ignore_ascii_case("dgn"));
                                     resp.context_menu(|ui| {
                                         if ui
                                             .add_enabled(
@@ -382,6 +394,25 @@ pub fn show_project_explorer(ui: &mut egui::Ui, state: &mut AppState) -> Project
                                         {
                                             action.open_file = Some(full_path.clone());
                                             ui.close();
+                                        }
+                                        if is_native_project_dgn {
+                                            ui.separator();
+                                            if ui
+                                                .add_enabled(
+                                                    !busy,
+                                                    egui::Button::new(
+                                                        "Convert to Havex (.hvxgrp)...",
+                                                    ),
+                                                )
+                                                .on_hover_text(
+                                                    "Convert this .dgn into a compressed .hvxgrp and delete the old .dgn",
+                                                )
+                                                .clicked()
+                                            {
+                                                action.convert_dgn_to_hvxgrp =
+                                                    Some(full_path.clone());
+                                                ui.close();
+                                            }
                                         }
                                     });
                                     if let Some(sz) = entry.size_bytes {

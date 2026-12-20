@@ -490,6 +490,27 @@ fn show_mining_defaults_tab(
         &mut dialog.apply_defaults_to_current,
         "Also update active Overdig tolerance & Cross-Section VE forms on Apply",
     );
+
+    ui.add_space(10.0);
+    ui.separator();
+    ui.strong("Memory & Cache");
+    ui.small(
+        "Hidden .hvxsfc surfaces stay Warm in RAM up to this budget for instant re-toggle; oldest hidden surfaces evict back to Cold.",
+    );
+    ui.add_space(4.0);
+    egui::Grid::new("proj_settings_memory_grid")
+        .num_columns(2)
+        .spacing([12.0, 6.0])
+        .show(ui, |ui| {
+            ui.label("Surface Warm Cache Budget:");
+            ui.add(
+                egui::DragValue::new(&mut dialog.draft_settings.surface_warm_cache_budget_mb)
+                    .speed(16.0)
+                    .range(32..=4096)
+                    .suffix(" MiB"),
+            );
+            ui.end_row();
+        });
 }
 
 fn show_export_tab(ui: &mut egui::Ui, dialog: &mut crate::state::ProjectSettingsDialogState) {

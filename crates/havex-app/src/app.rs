@@ -6,13 +6,16 @@ use crate::panels::project_explorer::{show_project_explorer, ProjectExplorerActi
 use crate::panels::project_settings::show_project_settings_modal;
 use crate::panels::viewport3d::{show_viewport3d, ViewportFrameOutput};
 use crate::panels::volume_panel::show_volume_panel;
-use crate::state::{AppState, GroupDialogMode, GroupDomain, InteractionMode};
+use crate::state::{
+    AppState, BuildSurfaceCropMode, BuildSurfaceDialogSource, DgnGroupConflictMode,
+    GroupDialogMode, GroupDomain, InteractionMode,
+};
 use crate::worker::ExternalTargetRef;
 use egui::{Color32, RichText, TextureId};
 use egui_dock::{DockArea, DockState, NodeIndex, Style, TabViewer};
 use havex_io::{
-    AdoptTargetFolder, ContourDxfMode, ExportCategory, SectionDxfMode, PROJECT_DESIGNS_DIR,
-    PROJECT_IMPORTS_DIR,
+    AdoptTargetFolder, ContourDxfMode, ExportCategory, LayerConflictPolicy, SectionDxfMode,
+    SurfaceConflictPolicy, PROJECT_GROUP_DIR, PROJECT_IMPORTS_DIR, PROJECT_SURFACE_DIR,
 };
 use havex_render::{OffscreenRenderTarget, RenderPipelines};
 use std::time::Instant;
@@ -154,6 +157,8 @@ impl GpuViewportBridge {
 enum PendingImportDialog {
     CadGroupDgn,
     CadLayerIntoGroup(String),
+    SurfaceGroupHvxsfc,
+    ImportSurfaceFile,
     RelinkExternal(ExternalTargetRef),
 }
 
@@ -169,6 +174,13 @@ pub struct HavexApp {
 
 impl HavexApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        Self::new_with_startup_path(cc, None)
+    }
+
+    pub fn new_with_startup_path(
+        cc: &eframe::CreationContext<'_>,
+        startup_path: Option<std::path::PathBuf>,
+    ) -> Self {
         crate::theme::configure_typography(&cc.egui_ctx);
 
         let mut dock_state = DockState::new(vec![PanelTab::Viewport3D]);
@@ -192,9 +204,13 @@ impl HavexApp {
         );
 
         let gpu = cc.wgpu_render_state.clone().map(GpuViewportBridge::new);
+        let mut state = AppState::new();
+        if let Some(path) = startup_path {
+            state.open_startup_path(path);
+        }
 
         Self {
-            state: AppState::new(),
+            state,
             dock_state,
             gpu,
             last_frame_instant: Instant::now(),
@@ -552,11 +568,22 @@ impl HavexApp {
 
     fn trigger_import_cad_group_dgn(&mut self) {
         if let Some(path) = rfd::FileDialog::new()
-            .set_title("Import CAD Group (.dgn)")
-            .add_filter("MineScape Design (.dgn)", &["dgn"])
+            .set_title("Open / Import CAD Group (.hvxgrp / .dgn)")
+            .add_filter(
+                "Havex Group / MineScape Design (.hvxgrp, .dgn)",
+                &["hvxgrp", "dgn"],
+            )
             .pick_file()
         {
-            if let Err(err) = self
+            if path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("hvxgrp"))
+            {
+                if let Err(err) = self.state.open_hvxgrp_file(path) {
+                    self.state.last_error = Some(err.to_string());
+                }
+            } else if let Err(err) = self
                 .state
                 .open_dgn_import_dialog_for_group(path, false, None)
             {
@@ -567,8 +594,10 @@ impl HavexApp {
 
     fn trigger_import_cad_layer_into_group(&mut self, target_group: String) {
         if let Some(path) = rfd::FileDialog::new()
-            .set_title(format!("Import Layer into '{target_group}' (DGN / DXF)"))
-            .add_filter("CAD Files (DGN / DXF)", &["dgn", "dxf"])
+            .set_title(format!(
+                "Import Layer into '{target_group}' (DXF / DGN / HVXGRP)"
+            ))
+            .add_filter("CAD Files (DXF / DGN / HVXGRP)", &["dxf", "dgn", "hvxgrp"])
             .pick_file()
         {
             if is_dgn_path(&path) {
@@ -578,9 +607,57 @@ impl HavexApp {
                 {
                     self.state.last_error = Some(err.to_string());
                 }
+            } else if path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("hvxgrp"))
+            {
+                if let Err(err) = self.state.open_hvxgrp_file(path) {
+                    self.state.last_error = Some(err.to_string());
+                }
             } else {
                 self.state
-                    .dispatch_import_cad_file_into_group(path, Some(target_group));
+                    .open_dxf_import_group_dialog_for_group(vec![path], Some(target_group));
+            }
+        }
+    }
+
+    fn trigger_open_surface_group_hvxsfc(&mut self) {
+        let mut dlg = rfd::FileDialog::new()
+            .set_title("Open Surface Group (.hvxsfc)")
+            .add_filter("Havex Surface Group (.hvxsfc)", &["hvxsfc"]);
+        if let Some(ref project_dir) = self.state.project_dir {
+            let sfc_dir = project_dir.join(PROJECT_SURFACE_DIR);
+            if sfc_dir.is_dir() {
+                dlg = dlg.set_directory(sfc_dir);
+            }
+        }
+        if let Some(path) = dlg.pick_file() {
+            if let Err(err) = self.state.open_hvxsfc_file(path) {
+                self.state.last_error = Some(err.to_string());
+            }
+        }
+    }
+
+    fn trigger_import_surface_file(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .set_title("Import Surface (.hvxsfc / .dxf / .csv / .dat)")
+            .add_filter(
+                "Surface Files (.hvxsfc, .dxf, .csv, .dat)",
+                &["hvxsfc", "dxf", "csv", "dat", "txt", "xyz"],
+            )
+            .pick_file()
+        {
+            if path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("hvxsfc"))
+            {
+                if let Err(err) = self.state.open_hvxsfc_file(path) {
+                    self.state.last_error = Some(err.to_string());
+                }
+            } else {
+                self.state.open_import_surface_dialog(path);
             }
         }
     }
@@ -614,6 +691,17 @@ impl HavexApp {
                     Some(PendingImportDialog::CadLayerIntoGroup(group_name));
             }
         }
+        if action.open_surface_group_hvxsfc {
+            if self.state.worker.is_busy() {
+                self.state.status_message =
+                    "Wait for active background job to finish before opening.".to_string();
+            } else {
+                self.pending_import_dialog = Some(PendingImportDialog::SurfaceGroupHvxsfc);
+            }
+        }
+        if action.refresh_cad_groups {
+            self.state.refresh_project_groups();
+        }
         if let Some(target) = action.relink_external_target {
             self.pending_import_dialog = Some(PendingImportDialog::RelinkExternal(target));
         }
@@ -640,6 +728,11 @@ impl HavexApp {
         }
         if let Some(path) = action.open_file {
             if let Err(err) = self.state.open_workspace_file(path) {
+                self.state.last_error = Some(err.to_string());
+            }
+        }
+        if let Some(dgn_path) = action.convert_dgn_to_hvxgrp {
+            if let Err(err) = self.state.open_convert_project_dgn_modal(dgn_path) {
                 self.state.last_error = Some(err.to_string());
             }
         }
@@ -774,6 +867,8 @@ impl eframe::App for HavexApp {
                 PendingImportDialog::CadLayerIntoGroup(group_name) => {
                     self.trigger_import_cad_layer_into_group(group_name);
                 }
+                PendingImportDialog::SurfaceGroupHvxsfc => self.trigger_open_surface_group_hvxsfc(),
+                PendingImportDialog::ImportSurfaceFile => self.trigger_import_surface_file(),
                 PendingImportDialog::RelinkExternal(target) => {
                     self.trigger_relink_external(target);
                 }
@@ -811,6 +906,24 @@ impl eframe::App for HavexApp {
                     {
                         ui.close();
                         self.trigger_save_project_as();
+                    }
+                    ui.separator();
+                    if ui
+                        .add_enabled(!busy, egui::Button::new("Open Surface Group (.hvxsfc)..."))
+                        .clicked()
+                    {
+                        ui.close();
+                        self.pending_import_dialog = Some(PendingImportDialog::SurfaceGroupHvxsfc);
+                    }
+                    if ui
+                        .add_enabled(
+                            !busy,
+                            egui::Button::new("Import Surface (DXF / CSV / .dat)..."),
+                        )
+                        .clicked()
+                    {
+                        ui.close();
+                        self.pending_import_dialog = Some(PendingImportDialog::ImportSurfaceFile);
                     }
                     ui.separator();
                     if ui.button("Project Settings...").clicked() {
@@ -1047,6 +1160,7 @@ impl eframe::App for HavexApp {
         self.show_init_project_modal(&ctx);
         self.show_adopt_asset_modal(&ctx);
         self.show_unlock_external_modal(&ctx);
+        self.show_convert_dgn_modal(&ctx);
         self.show_readonly_save_modal(&ctx);
         self.show_dgn_conflict_modal(&ctx);
         show_project_settings_modal(&ctx, &mut self.state);
@@ -1099,7 +1213,7 @@ impl HavexApp {
     }
 
     fn show_dxf_import_group_modal(&mut self, ctx: &egui::Context) {
-        let mut submit: Option<(Vec<std::path::PathBuf>, String)> = None;
+        let mut submit = false;
         let mut close_modal = false;
 
         let existing_groups: Vec<String> = self
@@ -1131,15 +1245,15 @@ impl HavexApp {
             };
 
             let mut open = true;
-            egui::Window::new("Import DXF into CAD Group")
+            egui::Window::new("Import DXF into Group (.hvxgrp)")
                 .id(egui::Id::unique("havex_dxf_import_group_modal"))
                 .order(egui::Order::Foreground)
                 .default_pos(ctx.content_rect().center())
                 .pivot(egui::Align2::CENTER_CENTER)
                 .open(&mut open)
                 .collapsible(false)
-                .resizable(false)
-                .default_width(340.0)
+                .resizable(true)
+                .default_width(440.0)
                 .show(ctx, |ui| {
                     ui.small(format!("File: {file_summary}"));
                     ui.add_space(4.0);
@@ -1147,19 +1261,19 @@ impl HavexApp {
                     let mut enter_pressed = false;
 
                     if existing_groups.is_empty() {
-                        ui.label("New CAD group:");
+                        ui.label("New Group (.hvxgrp):");
                         let grp_edit = ui.add(
                             egui::TextEdit::singleline(&mut dialog.new_group_name)
-                                .hint_text("Type new CAD group name...")
+                                .hint_text("Type new group name (e.g. pit8.hvxgrp)...")
                                 .desired_width(f32::INFINITY),
                         );
                         if grp_edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                             enter_pressed = true;
                         }
                     } else {
-                        ui.label("Target CAD group:");
+                        ui.label("Target Group (.hvxgrp):");
                         let selected_lbl = if dialog.create_new_group {
-                            "+ New Group..."
+                            "+ New Group (.hvxgrp)..."
                         } else {
                             dialog.selected_group.as_str()
                         };
@@ -1181,7 +1295,10 @@ impl HavexApp {
                                 }
                                 ui.separator();
                                 if ui
-                                    .selectable_label(dialog.create_new_group, "+ New Group...")
+                                    .selectable_label(
+                                        dialog.create_new_group,
+                                        "+ New Group (.hvxgrp)...",
+                                    )
                                     .clicked()
                                 {
                                     dialog.create_new_group = true;
@@ -1190,7 +1307,7 @@ impl HavexApp {
                         if dialog.create_new_group {
                             let grp_edit = ui.add(
                                 egui::TextEdit::singleline(&mut dialog.new_group_name)
-                                    .hint_text("Type new CAD group name...")
+                                    .hint_text("Type new group name (e.g. pit8.hvxgrp)...")
                                     .desired_width(f32::INFINITY),
                             );
                             if grp_edit.lost_focus()
@@ -1200,6 +1317,97 @@ impl HavexApp {
                             }
                         }
                     }
+
+                    ui.add_space(6.0);
+                    ui.separator();
+
+                    // Top default option: merge all DXF entities into 1 layer.
+                    if dialog.paths.len() == 1 {
+                        ui.checkbox(
+                            &mut dialog.merge_into_single_layer,
+                            "Gabung jadi 1 layer (default)",
+                        );
+                        if dialog.merge_into_single_layer {
+                            ui.horizontal(|ui| {
+                                ui.label("Nama layer:");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut dialog.single_layer_name)
+                                        .desired_width(f32::INFINITY),
+                                );
+                            });
+                        }
+
+                        if !dialog.dxf_layers.is_empty() {
+                            ui.add_space(4.0);
+                            if !dialog.merge_into_single_layer {
+                                ui.horizontal(|ui| {
+                                    ui.small(format!(
+                                        "Layer internal DXF ({} ditemukan):",
+                                        dialog.dxf_layers.len()
+                                    ));
+                                    if ui.small_button("Select All").clicked() {
+                                        dialog.selected_dxf_layers.fill(true);
+                                    }
+                                    if ui.small_button("Select None").clicked() {
+                                        dialog.selected_dxf_layers.fill(false);
+                                    }
+                                });
+                                egui::ScrollArea::vertical()
+                                    .max_height(200.0)
+                                    .show(ui, |ui| {
+                                        for (idx, layer) in dialog.dxf_layers.iter().enumerate() {
+                                            if let Some(checked) =
+                                                dialog.selected_dxf_layers.get_mut(idx)
+                                            {
+                                                ui.horizontal(|ui| {
+                                                    ui.checkbox(checked, &layer.name);
+                                                    ui.with_layout(
+                                                        egui::Layout::right_to_left(
+                                                            egui::Align::Center,
+                                                        ),
+                                                        |ui| {
+                                                            ui.small(format!(
+                                                                "{} pts | {} lines | {} 3DF | {} txt",
+                                                                layer.point_count,
+                                                                layer.line_count,
+                                                                layer.triangle_count,
+                                                                layer.text_count
+                                                            ));
+                                                        },
+                                                    );
+                                                });
+                                            }
+                                        }
+                                    });
+                            } else {
+                                ui.small(format!(
+                                    "{} layer internal DXF akan digabung ke 1 layer (style & warna tetap utuh).",
+                                    dialog.dxf_layers.len()
+                                ));
+                            }
+                        }
+                    }
+
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.label("Jika nama layer bentrok:");
+                        ui.selectable_value(
+                            &mut dialog.conflict_policy,
+                            LayerConflictPolicy::AutoRename,
+                            "Auto-Rename",
+                        );
+                        ui.selectable_value(
+                            &mut dialog.conflict_policy,
+                            LayerConflictPolicy::Overwrite,
+                            "Timpa",
+                        );
+                        ui.selectable_value(
+                            &mut dialog.conflict_policy,
+                            LayerConflictPolicy::Merge,
+                            "Gabung",
+                        );
+                    });
 
                     if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                         close_modal = true;
@@ -1214,16 +1422,20 @@ impl HavexApp {
                     } else {
                         dialog.selected_group.trim().to_string()
                     };
-                    let can_submit = !target_group.is_empty();
+                    let has_selected_layers = dialog.paths.len() > 1
+                        || dialog.merge_into_single_layer
+                        || dialog.dxf_layers.is_empty()
+                        || dialog.selected_dxf_layers.iter().any(|&s| s);
+                    let can_submit = !target_group.is_empty() && has_selected_layers;
 
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         if ui
-                            .add_enabled(can_submit, egui::Button::new("Import"))
+                            .add_enabled(can_submit, egui::Button::new("Import & Save .hvxgrp"))
                             .clicked()
                             || (enter_pressed && can_submit)
                         {
-                            submit = Some((dialog.paths.clone(), target_group));
+                            submit = true;
                         }
                         if ui.button("Cancel").clicked() {
                             close_modal = true;
@@ -1236,15 +1448,10 @@ impl HavexApp {
             }
         }
 
-        if let Some((paths, group_name)) = submit {
-            match self.state.confirm_dxf_import_group(paths, &group_name) {
-                Ok(_) => {
-                    self.state.dxf_import_group_dialog = None;
-                }
-                Err(err) => {
-                    if let Some(dialog) = self.state.dxf_import_group_dialog.as_mut() {
-                        dialog.error = Some(err.to_string());
-                    }
+        if submit {
+            if let Err(err) = self.state.confirm_dxf_import_into_hvxgrp() {
+                if let Some(dialog) = self.state.dxf_import_group_dialog.as_mut() {
+                    dialog.error = Some(err.to_string());
                 }
             }
         } else if close_modal {
@@ -1265,6 +1472,7 @@ impl HavexApp {
                 .to_string();
             let [ox, oy, oz] = modal.summary.origin;
             let target_group = modal.target_group.clone();
+            let existing_groups = self.state.cad_groups.clone();
 
             let mut open = true;
             let modal_id = egui::Id::unique("havex_dgn_import_modal");
@@ -1285,6 +1493,49 @@ impl HavexApp {
                         ui.small(format!(
                             "Selected layers will be merged into group '{grp}'."
                         ));
+                    } else if let Some(ref existing) = modal.conflicting_group.clone() {
+                        ui.add_space(4.0);
+                        egui::Frame::NONE
+                            .fill(Color32::from_rgba_unmultiplied(245, 158, 11, 24))
+                            .stroke(egui::Stroke::new(
+                                1.0,
+                                Color32::from_rgb(217, 119, 6),
+                            ))
+                            .corner_radius(4.0)
+                            .inner_margin(egui::Margin::same(6))
+                            .show(ui, |ui| {
+                                ui.colored_label(
+                                    Color32::from_rgb(245, 180, 70),
+                                    format!(
+                                        "Group '{existing}' sudah ada. Pilih gabung (Merge) atau pisah dengan nama custom:"
+                                    ),
+                                );
+                                ui.horizontal(|ui| {
+                                    ui.radio_value(
+                                        &mut modal.conflict_mode,
+                                        DgnGroupConflictMode::Merge,
+                                        format!("Merge ke '{existing}'"),
+                                    );
+                                    ui.radio_value(
+                                        &mut modal.conflict_mode,
+                                        DgnGroupConflictMode::SeparateCustom,
+                                        "Pisah (Nama Custom)",
+                                    );
+                                });
+                                if modal.conflict_mode == DgnGroupConflictMode::SeparateCustom {
+                                    ui.horizontal(|ui| {
+                                        ui.label("Nama Group:");
+                                        ui.add(
+                                            egui::TextEdit::singleline(
+                                                &mut modal.custom_group_name,
+                                            )
+                                            .desired_width(220.0)
+                                            .hint_text("e.g. pit8_v2"),
+                                        );
+                                    });
+                                }
+                            });
+                        ui.add_space(4.0);
                     } else {
                         ui.small(format!(
                             "Selected layers will be imported as group '{file_label}' under CAD Layers."
@@ -1341,10 +1592,41 @@ impl HavexApp {
                         ));
                     }
 
+                    let custom_trimmed = modal.custom_group_name.trim();
+                    let custom_conflict = modal.conflicting_group.is_some()
+                        && modal.conflict_mode == DgnGroupConflictMode::SeparateCustom
+                        && (custom_trimmed.is_empty()
+                            || existing_groups
+                                .iter()
+                                .any(|g| g.eq_ignore_ascii_case(custom_trimmed)));
+                    if custom_conflict {
+                        ui.colored_label(
+                            Color32::from_rgb(239, 68, 68),
+                            if custom_trimmed.is_empty() {
+                                "Nama group custom tidak boleh kosong."
+                            } else {
+                                "Nama group custom sudah dipakai; gunakan nama lain."
+                            },
+                        );
+                    }
+
+                    let resolved_target_group = if target_group.is_some() {
+                        target_group.clone()
+                    } else if let Some(ref existing) = modal.conflicting_group {
+                        match modal.conflict_mode {
+                            DgnGroupConflictMode::Merge => Some(existing.clone()),
+                            DgnGroupConflictMode::SeparateCustom => {
+                                Some(custom_trimmed.to_string())
+                            }
+                        }
+                    } else {
+                        None
+                    };
+
                     ui.horizontal(|ui| {
                         if ui
                             .add_enabled(
-                                !selected_names.is_empty(),
+                                !selected_names.is_empty() && !custom_conflict,
                                 egui::Button::new(format!(
                                     "Import Selected ({})",
                                     selected_names.len()
@@ -1353,7 +1635,7 @@ impl HavexApp {
                             .clicked()
                         {
                             do_import =
-                                Some((modal.path.clone(), selected_names, target_group.clone()));
+                                Some((modal.path.clone(), selected_names, resolved_target_group));
                             close_modal = true;
                         }
                         if ui.button("Cancel").clicked() {
@@ -1485,15 +1767,46 @@ impl HavexApp {
     }
 
     fn show_build_tin_dialog_modal(&mut self, ctx: &egui::Context) {
-        let mut submit: Option<(String, String, String)> = None;
-        let mut close_modal = false;
+        if matches!(
+            self.state.interaction_mode,
+            InteractionMode::PickSurfaceCropBoundary { .. }
+        ) {
+            return;
+        }
 
-        let existing_groups: Vec<String> = self
+        let mut submit = false;
+        let mut close_modal = false;
+        let mut begin_pick_3d = false;
+
+        let existing_groups = self.state.available_hvxsfc_groups();
+        let polygon_layers: Vec<_> = self
             .state
-            .ordered_surface_groups()
-            .into_iter()
-            .map(|(g, _)| g)
+            .boundaries
+            .iter()
+            .filter(|b| !b.features.is_empty())
+            .map(|b| {
+                let feats: Vec<(u32, String)> =
+                    b.features.iter().map(|f| (f.id, f.label.clone())).collect();
+                (b.id.clone(), b.name.clone(), feats)
+            })
             .collect();
+        let own_poly_count = self
+            .state
+            .build_tin_dialog
+            .as_ref()
+            .and_then(|d| match &d.source {
+                BuildSurfaceDialogSource::CadLayer { cad_layer_id, .. } => self
+                    .state
+                    .boundaries
+                    .iter()
+                    .find(|b| b.id == *cad_layer_id)
+                    .map(|b| b.features.len()),
+                BuildSurfaceDialogSource::ExternalFile { .. } => None,
+            })
+            .unwrap_or(0);
+        let source_has_own_polygons = own_poly_count > 0;
+        let can_crop = source_has_own_polygons || !polygon_layers.is_empty();
+        let has_project = self.state.project_dir.is_some();
 
         if let Some(dialog) = self.state.build_tin_dialog.as_mut() {
             if existing_groups.is_empty() {
@@ -1504,36 +1817,60 @@ impl HavexApp {
                 dialog.selected_group = existing_groups[0].clone();
             }
 
+            let (window_title, source_summary) = match &dialog.source {
+                BuildSurfaceDialogSource::CadLayer {
+                    source_layer_name, ..
+                } => (
+                    "Convert to TIN / Save Surface (.hvxsfc)",
+                    format!("Source CAD Layer: {source_layer_name}"),
+                ),
+                BuildSurfaceDialogSource::ExternalFile { path } => (
+                    "Import Surface (.hvxsfc)",
+                    format!(
+                        "Source File: {}",
+                        path.file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("surface")
+                    ),
+                ),
+            };
+
             let mut open = true;
-            egui::Window::new("Build TIN Surface")
+            egui::Window::new(window_title)
                 .id(egui::Id::unique("havex_build_tin_dialog_modal"))
                 .order(egui::Order::Foreground)
                 .default_pos(ctx.content_rect().center())
                 .pivot(egui::Align2::CENTER_CENTER)
                 .open(&mut open)
                 .collapsible(false)
-                .resizable(false)
-                .default_width(340.0)
+                .resizable(true)
+                .default_width(420.0)
                 .show(ctx, |ui| {
-                    ui.small(format!("Source CAD Layer: {}", dialog.source_layer_name));
+                    ui.small(&source_summary);
+                    if has_project {
+                        ui.small("Baked mesh will be saved into surface/<group>.hvxsfc.");
+                    } else {
+                        ui.small("Standalone mode: baked mesh stays in memory (open a project to persist to surface/*.hvxsfc).");
+                    }
                     ui.add_space(4.0);
 
                     let mut enter_pressed = false;
 
+                    // Target Surface Group (.hvxsfc)
                     if existing_groups.is_empty() {
-                        ui.label("New surface group:");
+                        ui.label("New Surface Group (.hvxsfc):");
                         let grp_edit = ui.add(
                             egui::TextEdit::singleline(&mut dialog.new_group_name)
-                                .hint_text("Type new surface group name...")
+                                .hint_text("Type new surface group (e.g. topo.hvxsfc)...")
                                 .desired_width(f32::INFINITY),
                         );
                         if grp_edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                             enter_pressed = true;
                         }
                     } else {
-                        ui.label("Surface group:");
+                        ui.label("Target Surface Group (.hvxsfc):");
                         let selected_lbl = if dialog.create_new_group {
-                            "+ New Group..."
+                            "+ New Surface Group (.hvxsfc)..."
                         } else {
                             dialog.selected_group.as_str()
                         };
@@ -1555,7 +1892,10 @@ impl HavexApp {
                                 }
                                 ui.separator();
                                 if ui
-                                    .selectable_label(dialog.create_new_group, "+ New Group...")
+                                    .selectable_label(
+                                        dialog.create_new_group,
+                                        "+ New Surface Group (.hvxsfc)...",
+                                    )
                                     .clicked()
                                 {
                                     dialog.create_new_group = true;
@@ -1564,7 +1904,7 @@ impl HavexApp {
                         if dialog.create_new_group {
                             let grp_edit = ui.add(
                                 egui::TextEdit::singleline(&mut dialog.new_group_name)
-                                    .hint_text("Type new surface group name...")
+                                    .hint_text("Type new surface group (e.g. topo.hvxsfc)...")
                                     .desired_width(f32::INFINITY),
                             );
                             if grp_edit.lost_focus()
@@ -1576,14 +1916,211 @@ impl HavexApp {
                     }
 
                     ui.add_space(4.0);
-                    ui.label("Surface name:");
-                    let surf_edit = ui.add(
-                        egui::TextEdit::singleline(&mut dialog.surface_name)
-                            .hint_text("Type surface name...")
-                            .desired_width(f32::INFINITY),
-                    );
-                    if surf_edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                        enter_pressed = true;
+                    ui.horizontal(|ui| {
+                        ui.label("Surface Name:");
+                        let surf_edit = ui.add(
+                            egui::TextEdit::singleline(&mut dialog.surface_name)
+                                .hint_text("Type surface name...")
+                                .desired_width(ui.available_width() - 56.0),
+                        );
+                        if surf_edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            enter_pressed = true;
+                        }
+                        ui.color_edit_button_rgba_unmultiplied(&mut dialog.solid_color)
+                            .on_hover_text("Default surface solid color");
+                    });
+
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label("On Name Conflict:");
+                        ui.selectable_value(
+                            &mut dialog.conflict_policy,
+                            SurfaceConflictPolicy::AutoRename,
+                            "Auto-Rename",
+                        );
+                        ui.selectable_value(
+                            &mut dialog.conflict_policy,
+                            SurfaceConflictPolicy::Overwrite,
+                            "Overwrite",
+                        );
+                    });
+
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.strong("Baked Geometry Options");
+
+                    // Trim Long Edges
+                    ui.horizontal_wrapped(|ui| {
+                        ui.checkbox(&mut dialog.trim_max_edge_enabled, "Trim Long Edges")
+                            .on_hover_text(
+                                "Remove long bridge triangles before saving to .hvxsfc",
+                            );
+                        if dialog.trim_max_edge_enabled {
+                            ui.label("Max (m):");
+                            ui.add(
+                                egui::DragValue::new(&mut dialog.trim_max_edge_length_m)
+                                    .speed(1.0)
+                                    .range(0.5..=5000.0),
+                            );
+                        }
+                    });
+                    if dialog.trim_max_edge_enabled {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.checkbox(
+                                &mut dialog.trim_preserve_breaklines,
+                                "Preserve breaklines",
+                            );
+                            ui.checkbox(&mut dialog.trim_boundary_only, "Boundary peel only");
+                        });
+                    }
+
+                    // Crop to Boundary
+                    ui.add_space(4.0);
+                    ui.add_enabled_ui(can_crop, |ui| {
+                        ui.checkbox(&mut dialog.crop_enabled, "Crop to Boundary")
+                            .on_hover_text(
+                                "Clip baked TIN mesh to closed polygon(s) from source layer, another CAD layer, or 3D viewport selection",
+                            );
+                    });
+                    if !can_crop {
+                        ui.small("(Load a CAD layer with closed polygons to enable boundary cropping)");
+                    } else if dialog.crop_enabled {
+                        if !source_has_own_polygons
+                            && dialog.crop_mode == BuildSurfaceCropMode::OwnPolygon
+                        {
+                            dialog.crop_mode = BuildSurfaceCropMode::BoundaryLayer;
+                        }
+
+                        ui.horizontal_wrapped(|ui| {
+                            ui.add_enabled_ui(source_has_own_polygons, |ui| {
+                                ui.selectable_value(
+                                    &mut dialog.crop_mode,
+                                    BuildSurfaceCropMode::OwnPolygon,
+                                    format!("Own Polygon ({own_poly_count})"),
+                                );
+                            });
+                            ui.add_enabled_ui(!polygon_layers.is_empty(), |ui| {
+                                ui.selectable_value(
+                                    &mut dialog.crop_mode,
+                                    BuildSurfaceCropMode::BoundaryLayer,
+                                    "CAD Layer",
+                                );
+                                ui.selectable_value(
+                                    &mut dialog.crop_mode,
+                                    BuildSurfaceCropMode::PickedInViewport,
+                                    "Pick in 3D",
+                                );
+                            });
+                        });
+
+                        match dialog.crop_mode {
+                            BuildSurfaceCropMode::OwnPolygon => {
+                                ui.small(format!(
+                                    "Uses {own_poly_count} closed polygon(s) from the source CAD layer."
+                                ));
+                                if !polygon_layers.is_empty()
+                                    && ui.button("Pick in 3D Viewport...").clicked()
+                                {
+                                    begin_pick_3d = true;
+                                }
+                            }
+                            BuildSurfaceCropMode::BoundaryLayer => {
+                                if dialog.crop_boundary_layer_id.is_none()
+                                    && !polygon_layers.is_empty()
+                                {
+                                    dialog.crop_boundary_layer_id = Some(polygon_layers[0].0.clone());
+                                    dialog.crop_feature_id = None;
+                                }
+                                let selected_bnd_label = dialog
+                                    .crop_boundary_layer_id
+                                    .as_deref()
+                                    .and_then(|bid| {
+                                        polygon_layers
+                                            .iter()
+                                            .find(|(id, _, _)| id == bid)
+                                            .map(|(_, n, f)| format!("{n} ({})", f.len()))
+                                    })
+                                    .unwrap_or_else(|| "(Select Boundary Layer)".to_string());
+                                ui.horizontal(|ui| {
+                                    ui.label("Boundary Layer:");
+                                    egui::ComboBox::from_id_salt("build_tin_crop_bnd_combo")
+                                        .selected_text(selected_bnd_label)
+                                        .show_ui(ui, |ui| {
+                                            for (bid, bname, feats) in &polygon_layers {
+                                                if ui
+                                                    .selectable_value(
+                                                        &mut dialog.crop_boundary_layer_id,
+                                                        Some(bid.clone()),
+                                                        format!("{bname} ({})", feats.len()),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    dialog.crop_feature_id = None;
+                                                }
+                                            }
+                                        });
+                                });
+
+                                if let Some(ref bid) = dialog.crop_boundary_layer_id {
+                                    if let Some((_, _, feats)) =
+                                        polygon_layers.iter().find(|(id, _, _)| id == bid)
+                                    {
+                                        let poly_label = match dialog.crop_feature_id {
+                                            None => format!("All polygons in layer ({})", feats.len()),
+                                            Some(fid) => feats
+                                                .iter()
+                                                .find(|(id, _)| *id == fid)
+                                                .map(|(id, lbl)| format!("#{id} {lbl}"))
+                                                .unwrap_or_else(|| format!("Polygon #{fid}")),
+                                        };
+                                        ui.horizontal(|ui| {
+                                            ui.label("Polygon:");
+                                            egui::ComboBox::from_id_salt(
+                                                "build_tin_crop_poly_combo",
+                                            )
+                                            .selected_text(poly_label)
+                                            .show_ui(ui, |ui| {
+                                                ui.selectable_value(
+                                                    &mut dialog.crop_feature_id,
+                                                    None,
+                                                    format!(
+                                                        "All polygons in layer ({})",
+                                                        feats.len()
+                                                    ),
+                                                );
+                                                ui.separator();
+                                                for (fid, lbl) in feats {
+                                                    ui.selectable_value(
+                                                        &mut dialog.crop_feature_id,
+                                                        Some(*fid),
+                                                        format!("#{fid} {lbl}"),
+                                                    );
+                                                }
+                                            });
+                                        });
+                                    }
+                                }
+                                if ui.button("Pick in 3D Viewport...").clicked() {
+                                    begin_pick_3d = true;
+                                }
+                            }
+                            BuildSurfaceCropMode::PickedInViewport => {
+                                let picked_count = dialog.crop_picked_polygons.len();
+                                ui.small(if picked_count == 0 {
+                                    "No polygons picked yet. Click 'Pick in 3D Viewport...' to select.".to_string()
+                                } else {
+                                    format!("{picked_count} polygon(s) picked in 3D viewport.")
+                                });
+                                ui.horizontal(|ui| {
+                                    if ui.button("Pick in 3D Viewport...").clicked() {
+                                        begin_pick_3d = true;
+                                    }
+                                    if picked_count > 0 && ui.button("Clear").clicked() {
+                                        dialog.crop_picked_polygons.clear();
+                                    }
+                                });
+                            }
+                        }
                     }
 
                     if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -1591,6 +2128,7 @@ impl HavexApp {
                     }
 
                     if let Some(ref err) = dialog.error {
+                        ui.add_space(4.0);
                         ui.label(RichText::new(err).color(Color32::from_rgb(245, 110, 110)));
                     }
 
@@ -1601,16 +2139,20 @@ impl HavexApp {
                     };
                     let target_surface = dialog.surface_name.trim().to_string();
                     let can_submit = !target_group.is_empty() && !target_surface.is_empty();
+                    let submit_label = if has_project {
+                        "Build & Save .hvxsfc"
+                    } else {
+                        "Build TIN"
+                    };
 
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         if ui
-                            .add_enabled(can_submit, egui::Button::new("Build TIN"))
+                            .add_enabled(can_submit, egui::Button::new(submit_label))
                             .clicked()
                             || (enter_pressed && can_submit)
                         {
-                            submit =
-                                Some((dialog.cad_layer_id.clone(), target_surface, target_group));
+                            submit = true;
                         }
                         if ui.button("Cancel").clicked() {
                             close_modal = true;
@@ -1623,19 +2165,16 @@ impl HavexApp {
             }
         }
 
-        if let Some((cad_id, surf_name, group_name)) = submit {
-            match self.state.build_surface_from_cad_layer_with_options(
-                &cad_id,
-                &surf_name,
-                &group_name,
-            ) {
-                Ok(_) => {
-                    self.state.build_tin_dialog = None;
+        if begin_pick_3d {
+            if let Err(err) = self.state.begin_pick_surface_crop_boundary() {
+                if let Some(dialog) = self.state.build_tin_dialog.as_mut() {
+                    dialog.error = Some(err.to_string());
                 }
-                Err(err) => {
-                    if let Some(dialog) = self.state.build_tin_dialog.as_mut() {
-                        dialog.error = Some(err.to_string());
-                    }
+            }
+        } else if submit {
+            if let Err(err) = self.state.confirm_build_tin_dialog() {
+                if let Some(dialog) = self.state.build_tin_dialog.as_mut() {
+                    dialog.error = Some(err.to_string());
                 }
             }
         } else if close_modal {
@@ -1723,8 +2262,13 @@ impl HavexApp {
                         ui.label("Target folder:");
                         ui.selectable_value(
                             &mut modal.target_folder,
-                            AdoptTargetFolder::Designs,
-                            format!("{PROJECT_DESIGNS_DIR}/"),
+                            AdoptTargetFolder::Group,
+                            format!("{PROJECT_GROUP_DIR}/"),
+                        );
+                        ui.selectable_value(
+                            &mut modal.target_folder,
+                            AdoptTargetFolder::Surface,
+                            format!("{PROJECT_SURFACE_DIR}/"),
                         );
                         ui.selectable_value(
                             &mut modal.target_folder,
@@ -1749,7 +2293,8 @@ impl HavexApp {
                     );
 
                     let base = match modal.target_folder {
-                        AdoptTargetFolder::Designs => PROJECT_DESIGNS_DIR,
+                        AdoptTargetFolder::Group => PROJECT_GROUP_DIR,
+                        AdoptTargetFolder::Surface => PROJECT_SURFACE_DIR,
                         AdoptTargetFolder::Imports => PROJECT_IMPORTS_DIR,
                     };
                     let sub_clean = modal.subfolder.trim().trim_matches(['/', '\\']);
@@ -1867,6 +2412,75 @@ impl HavexApp {
             self.state.confirm_unlock_external_asset();
         } else if cancel {
             self.state.unlock_external_modal = None;
+        }
+    }
+
+    fn show_convert_dgn_modal(&mut self, ctx: &egui::Context) {
+        let Some(modal) = self.state.convert_dgn_modal.clone() else {
+            return;
+        };
+
+        let mut confirm = false;
+        let mut cancel = false;
+        let mut open = true;
+        egui::Window::new("Convert .dgn to Havex (.hvxgrp)")
+            .id(egui::Id::unique("havex_convert_dgn_modal"))
+            .order(egui::Order::Foreground)
+            .default_pos(ctx.content_rect().center())
+            .pivot(egui::Align2::CENTER_CENTER)
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(460.0)
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(
+                        "Convert this project .dgn file into a compressed .hvxgrp container and delete the old .dgn file?",
+                    )
+                    .color(Color32::from_rgb(245, 190, 95)),
+                );
+                ui.add_space(6.0);
+                ui.label(
+                    crate::theme::text_mono(
+                        format!("Source (will be deleted): {}", modal.dgn_path.display()),
+                        crate::theme::SIZE_MICRO,
+                    )
+                    .color(crate::theme::TEXT_SECONDARY),
+                );
+                ui.label(
+                    crate::theme::text_mono(
+                        format!("Output (.hvxgrp):        {}", modal.hvxgrp_path.display()),
+                        crate::theme::SIZE_MICRO,
+                    )
+                    .color(Color32::from_rgb(110, 210, 175)),
+                );
+                ui.add_space(4.0);
+                ui.small(
+                    "The old .dgn is removed only after the new .hvxgrp is written atomically and verified.",
+                );
+                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    cancel = true;
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Convert & Delete .dgn").clicked() {
+                        confirm = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+
+        if !open {
+            cancel = true;
+        }
+        if confirm {
+            if let Err(err) = self.state.confirm_convert_project_dgn_to_hvxgrp() {
+                self.state.last_error = Some(err.to_string());
+            }
+        } else if cancel {
+            self.state.convert_dgn_modal = None;
         }
     }
 
@@ -2155,6 +2769,14 @@ fn paint_cad_icon(
 
 /// Launch the native Havex desktop window using `eframe` with `wgpu` (DX12 / Vulkan).
 pub fn run_desktop_app() -> Result<(), eframe::Error> {
+    run_desktop_app_with_startup_path(None)
+}
+
+/// Launch the native Havex desktop window and optionally open a project folder,
+/// `<project>.havex` launcher file, or `.hvxgrp` file immediately on startup.
+pub fn run_desktop_app_with_startup_path(
+    startup_path: Option<std::path::PathBuf>,
+) -> Result<(), eframe::Error> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Havex — 3D Mining Spatial Engine (v0.1)")
@@ -2169,6 +2791,6 @@ pub fn run_desktop_app() -> Result<(), eframe::Error> {
     eframe::run_native(
         "Havex",
         options,
-        Box::new(|cc| Ok(Box::new(HavexApp::new(cc)))),
+        Box::new(move |cc| Ok(Box::new(HavexApp::new_with_startup_path(cc, startup_path)))),
     )
 }

@@ -49,7 +49,8 @@ pub fn show_viewport3d(
     let is_navigate = state.interaction_mode == InteractionMode::Navigate;
     let is_pick_mode = matches!(
         state.interaction_mode,
-        InteractionMode::PickBoundary { .. } | InteractionMode::PickVolumeBoundary { .. }
+        InteractionMode::PickVolumeBoundary { .. }
+            | InteractionMode::PickSurfaceCropBoundary { .. }
     );
     let (mod_shift, mod_ctrl) =
         ui.input(|i| (i.modifiers.shift, i.modifiers.ctrl || i.modifiers.command));
@@ -222,16 +223,21 @@ pub fn show_viewport3d(
                 Ok(hit) => {
                     state.hover_pick = hit.clone();
                     if response.clicked_by(egui::PointerButton::Primary) {
-                        if matches!(state.interaction_mode, InteractionMode::PickBoundary { .. }) {
-                            if let Err(err) = state.toggle_pick_boundary_at_screen(sx, sy, vw, vh) {
-                                state.last_error = Some(err.to_string());
-                            }
-                        } else if matches!(
+                        if matches!(
                             state.interaction_mode,
                             InteractionMode::PickVolumeBoundary { .. }
                         ) {
                             if let Err(err) =
                                 state.toggle_pick_volume_boundary_at_screen(sx, sy, vw, vh)
+                            {
+                                state.last_error = Some(err.to_string());
+                            }
+                        } else if matches!(
+                            state.interaction_mode,
+                            InteractionMode::PickSurfaceCropBoundary { .. }
+                        ) {
+                            if let Err(err) =
+                                state.toggle_pick_surface_crop_boundary_at_screen(sx, sy, vw, vh)
                             {
                                 state.last_error = Some(err.to_string());
                             }
@@ -243,8 +249,8 @@ pub fn show_viewport3d(
                                 InteractionMode::Measure3D => {
                                     state.record_measure_point(pick.point);
                                 }
-                                InteractionMode::PickBoundary { .. }
-                                | InteractionMode::PickVolumeBoundary { .. } => {}
+                                InteractionMode::PickVolumeBoundary { .. }
+                                | InteractionMode::PickSurfaceCropBoundary { .. } => {}
                                 InteractionMode::DrawSectionLine
                                 | InteractionMode::DrawSectionPolyline => {
                                     state.record_section_point(pick.point, true);
@@ -273,13 +279,13 @@ pub fn show_viewport3d(
 
     if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
         match state.interaction_mode {
-            InteractionMode::PickBoundary { .. } => {
-                if let Err(err) = state.commit_pick_boundary() {
+            InteractionMode::PickVolumeBoundary { .. } => {
+                if let Err(err) = state.commit_pick_volume_boundary() {
                     state.last_error = Some(err.to_string());
                 }
             }
-            InteractionMode::PickVolumeBoundary { .. } => {
-                if let Err(err) = state.commit_pick_volume_boundary() {
+            InteractionMode::PickSurfaceCropBoundary { .. } => {
+                if let Err(err) = state.commit_pick_surface_crop_boundary() {
                     state.last_error = Some(err.to_string());
                 }
             }
@@ -298,11 +304,11 @@ pub fn show_viewport3d(
                 state.interaction_mode = InteractionMode::Navigate;
                 state.status_message = "Cancelled Zoom Window.".to_string();
             }
-            InteractionMode::PickBoundary { .. } => {
-                state.cancel_pick_boundary();
-            }
             InteractionMode::PickVolumeBoundary { .. } => {
                 state.cancel_pick_volume_boundary();
+            }
+            InteractionMode::PickSurfaceCropBoundary { .. } => {
+                state.cancel_pick_surface_crop_boundary();
             }
             _ => {}
         }
@@ -329,29 +335,16 @@ pub fn show_viewport3d(
 
 fn draw_boundary_pick_overlay(ui: &egui::Ui, state: &AppState, rect: Rect) {
     let (selected_pairs, banner): (Vec<(String, u32)>, String) = match &state.interaction_mode {
-        InteractionMode::PickBoundary {
-            boundary_layer_id,
-            selected_feature_ids,
-            ..
-        } => {
-            let pairs = boundary_layer_id
-                .as_ref()
-                .map(|bid| {
-                    selected_feature_ids
-                        .iter()
-                        .map(|&fid| (bid.clone(), fid))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let banner = format!(
-                "PICK POLYGONS: {} selected  |  Click: toggle  |  Shift+Drag: box select  |  Ctrl+Drag: deselect  |  Enter: apply crop  |  Esc: cancel",
-                selected_feature_ids.len()
-            );
-            (pairs, banner)
-        }
         InteractionMode::PickVolumeBoundary { selected, .. } => {
             let banner = format!(
                 "PICK VOLUME BOUNDARIES: {} selected  |  Click: toggle  |  Shift+Drag: box select  |  Ctrl+Drag: deselect  |  Enter: confirm  |  Esc: cancel",
+                selected.len()
+            );
+            (selected.clone(), banner)
+        }
+        InteractionMode::PickSurfaceCropBoundary { selected } => {
+            let banner = format!(
+                "PICK SURFACE CROP BOUNDARIES: {} selected  |  Click: toggle  |  Shift+Drag: box select  |  Ctrl+Drag: deselect  |  Enter: confirm  |  Esc: cancel",
                 selected.len()
             );
             (selected.clone(), banner)
@@ -556,8 +549,8 @@ fn draw_stats_hud(ui: &egui::Ui, state: &AppState, rect: Rect) {
     let mode_label = match &state.interaction_mode {
         InteractionMode::Navigate => "Navigate",
         InteractionMode::Measure3D => "Measure 3D",
-        InteractionMode::PickBoundary { .. } => "Pick Boundary",
         InteractionMode::PickVolumeBoundary { .. } => "Pick Volume Boundary",
+        InteractionMode::PickSurfaceCropBoundary { .. } => "Pick Surface Crop",
         InteractionMode::DrawSectionLine => "Section Line",
         InteractionMode::DrawSectionPolyline => "Section Polyline",
         InteractionMode::ZoomWindow => "Zoom Window (W)",
@@ -641,25 +634,6 @@ fn draw_text_annotations(ui: &egui::Ui, state: &AppState, rect: Rect) {
         drawn < MAX_VISIBLE_LABELS
     };
 
-    for surf in &state.surfaces {
-        if !surf.is_displayed() {
-            continue;
-        }
-        let show_txt = surf.show_texts;
-        let show_ann = state.show_annotations && surf.show_annotations;
-        if !show_txt && !show_ann {
-            continue;
-        }
-        for ann in &surf.texts {
-            let is_ann = ann.is_annotation();
-            if (is_ann && !show_ann) || (!is_ann && !show_txt) {
-                continue;
-            }
-            if !draw_one(ann.position, &ann.text, is_ann) {
-                return;
-            }
-        }
-    }
     for bnd in &state.boundaries {
         if !bnd.is_displayed() {
             continue;
@@ -865,10 +839,9 @@ mod tests {
     }
 
     fn pick_boundary_mode() -> InteractionMode {
-        InteractionMode::PickBoundary {
-            target_surface_id: "surf_1".to_string(),
-            boundary_layer_id: None,
-            selected_feature_ids: Vec::new(),
+        InteractionMode::PickVolumeBoundary {
+            tab: crate::state::VolumeCalcTab::CutFill,
+            selected: Vec::new(),
         }
     }
 

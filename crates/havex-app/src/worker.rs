@@ -6,29 +6,33 @@
 //! 3D viewport stays responsive at 60 FPS and jobs can be cancelled cleanly without panic or deadlock.
 
 use havex_domain::{
-    AssetOrigin, ExportConventions, ExternalLinkStatus, MultiSeamSrReport, OverdigReport,
-    ProjectMode, SanitizeConfig, UnitSettings, VolumeReport,
+    AssetOrigin, ExportConventions, ExternalLinkStatus, LayerAuditRecipe, MultiSeamSrReport,
+    OverdigReport, ProjectMode, SanitizeConfig, SanitizeRecipe, UnitSettings, VolumeReport,
 };
 use havex_geom::{
-    boundary_polygons_overlap_2d, build_cdt, compute_multi_seam_sr, compute_overdig_underdig,
-    compute_tin_volume, extract_contours, generate_batch_section_lines, slice_multi_seam_section,
-    slice_surface_with_bvh, BatchSectionConfig, BatchSectionItem, BoundaryFeature, BoundaryPolygon,
-    ContourOptions, FlatBvh, MultiSeamGeomResult, MultiSeamSectionResult, OverdigGeomResult,
-    SeamGeomResult, SeamInput, SeamSectionProfile, SeamSectionSpec, SectionPolyline,
-    SurfaceSectionProfile, TextAnnotation, TinMesh, TinVolumeResult, SR_MIN_COAL_TON,
+    boundary_polygons_overlap_2d, build_cdt, clip_tin_to_boundaries, compute_multi_seam_sr,
+    compute_overdig_underdig, compute_tin_volume, extract_contours, filter_max_edge_length_scoped,
+    generate_batch_section_lines, slice_multi_seam_section, slice_surface_with_bvh,
+    BatchSectionConfig, BatchSectionItem, BoundaryFeature, BoundaryPolygon, ContourOptions,
+    EdgeLengthMode, EdgeTrimScope, FlatBvh, MultiSeamGeomResult, MultiSeamSectionResult,
+    OverdigGeomResult, SeamGeomResult, SeamInput, SeamSectionProfile, SeamSectionSpec,
+    SectionPolyline, SurfaceSectionProfile, TextAnnotation, TinMesh, TinVolumeResult,
+    SR_MIN_COAL_TON,
 };
 use havex_io::{
-    adopt_external_asset, compute_file_fingerprint, compute_file_sha256, detect_project_folder,
-    extract_boundary_features_with_mode, list_project_workspace_entries, load_project,
+    adopt_dgn_as_hvxgrp, adopt_external_asset, compute_file_fingerprint, compute_file_sha256,
+    convert_dgn_file_to_hvxgrp, detect_project_folder, extract_boundary_features_with_mode,
+    index_dgn_file, inspect_hvxgrp_file, list_project_workspace_entries, load_project,
     read_ascii_file, read_dgn_file, read_dxf_file, resolve_asset_path,
-    safe_write_bytes_with_backup, sanitize_raw_data, save_project,
+    safe_write_bytes_with_backup, sanitize_raw_data, save_project, upsert_surfaces_into_hvxsfc,
     write_batch_sections_csv_with_options, write_batch_sections_dxf, write_contours_dxf_with_mode,
     write_multi_seam_sr_csv_with_options, write_overdig_report_csv_with_options,
     write_section_csv_with_options, write_section_dxf, write_tin_dxf_3dface_with_breaklines,
     write_volume_report_csv_with_options, AdoptTargetFolder, AsciiFormatConfig, BoundaryHoleMode,
-    ContourDxfMode, DgnReadOptions, DiagnosticReport, DxfReadOptions, FileFingerprint, IoError,
-    ProjectBundle, ProjectFsEntry, ProjectOpenKind, RawImportData, SafeWriteOptions,
-    SectionDxfOptions,
+    ContourDxfMode, DgnReadOptions, DiagnosticReport, DxfReadOptions, FileFingerprint, HvxGrpIndex,
+    HvxSfcIndex, HvxSfcSurfaceEntry, HvxSfcSurfaceInput, IoError, ProjectBundle, ProjectFsEntry,
+    ProjectOpenKind, RawImportData, SafeWriteOptions, SectionDxfOptions, SurfaceConflictPolicy,
+    DEFAULT_MAX_BACKUPS,
 };
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -571,6 +575,13 @@ pub enum JobRequest {
         subfolder: Option<String>,
         file_name_override: Option<String>,
     },
+    ConvertProjectDgnToHvxgrp {
+        project_root: PathBuf,
+        mode: ProjectMode,
+        dgn_path: PathBuf,
+        hvxgrp_path: PathBuf,
+        backup_dir: Option<PathBuf>,
+    },
     SaveDesignBytes {
         layer_id: Option<String>,
         target_path: PathBuf,
@@ -587,9 +598,50 @@ pub enum JobRequest {
         description: String,
         kind: Box<ExportJobKind>,
     },
+    /// Build a TIN surface from a CAD layer or external file, bake optional edge trimming
+    /// and boundary cropping, and persist into a `.hvxsfc` surface group container.
+    BuildAndSaveSurface {
+        source: Box<BuildSurfaceSourcePayload>,
+        options: BakeSurfaceOptions,
+        target_hvxsfc_path: Option<PathBuf>,
+        target_group_name: String,
+        project_dir: Option<PathBuf>,
+        project_mode: ProjectMode,
+        backup_dir: Option<PathBuf>,
+    },
+}
+
+/// Source input payload for [`JobRequest::BuildAndSaveSurface`].
+#[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
+pub enum BuildSurfaceSourcePayload {
+    CadLayer {
+        cad_layer_id: String,
+        source_layer_name: String,
+        raw: RawImportData,
+        source_path: Option<PathBuf>,
+        source_sha256: Option<String>,
+    },
+    ExternalFile {
+        path: PathBuf,
+    },
+}
+
+/// Baked geometry & persistence options for [`JobRequest::BuildAndSaveSurface`].
+#[derive(Debug, Clone)]
+pub struct BakeSurfaceOptions {
+    pub surface_name: String,
+    pub solid_color: [f32; 4],
+    pub conflict_policy: SurfaceConflictPolicy,
+    pub trim_max_edge_enabled: bool,
+    pub trim_max_edge_length_m: f64,
+    pub trim_preserve_breaklines: bool,
+    pub trim_boundary_only: bool,
+    pub crop_polygons: Vec<BoundaryPolygon>,
 }
 
 /// Successful payload returned by a background job.
+#[allow(clippy::large_enum_variant)]
 pub enum JobResult {
     CadFileImported {
         file_name: String,
@@ -682,6 +734,15 @@ pub enum JobResult {
         workspace_entries: Vec<ProjectFsEntry>,
         elapsed_ms: f64,
     },
+    ProjectDgnConvertedToHvxgrp {
+        old_dgn_path: PathBuf,
+        new_hvxgrp_path: PathBuf,
+        new_origin: AssetOrigin,
+        new_index: HvxGrpIndex,
+        new_fingerprint: FileFingerprint,
+        workspace_entries: Vec<ProjectFsEntry>,
+        elapsed_ms: f64,
+    },
     DesignBytesSaved {
         layer_id: Option<String>,
         path: PathBuf,
@@ -705,6 +766,24 @@ pub enum JobResult {
     FileExported {
         path: PathBuf,
         description: String,
+        elapsed_ms: f64,
+    },
+    SurfaceBuiltAndSaved {
+        surface_name: String,
+        target_group_name: String,
+        cad_layer_id: Option<String>,
+        source_layer_name: Option<String>,
+        solid_color: [f32; 4],
+        tin: TinMesh,
+        bvh: FlatBvh,
+        hvxsfc_path: Option<PathBuf>,
+        hvxsfc_index: Option<HvxSfcIndex>,
+        hvxsfc_entry: Option<HvxSfcSurfaceEntry>,
+        audit_recipe: Option<LayerAuditRecipe>,
+        report: DiagnosticReport,
+        warnings: usize,
+        hard_warnings: usize,
+        workspace_entries: Option<Vec<ProjectFsEntry>>,
         elapsed_ms: f64,
     },
 }
@@ -1961,13 +2040,34 @@ fn execute_job(
                 "Importing asset",
                 format!("Copying {} into project...", source_path.display()),
             );
-            let new_origin = match adopt_external_asset(
-                &project_root,
-                &source_path,
-                target_folder,
-                subfolder.as_deref(),
-                file_name_override.as_deref(),
-            ) {
+            // When adopting a valid Mincom `.dgn` into `group/`, automatically convert it
+            // into a native compressed `.hvxgrp` container inside the project.
+            let is_valid_dgn_for_group = target_folder == AdoptTargetFolder::Group
+                && source_path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("dgn"))
+                && index_dgn_file(&source_path).is_ok();
+
+            let adopt_res = if is_valid_dgn_for_group {
+                adopt_dgn_as_hvxgrp(
+                    &project_root,
+                    &source_path,
+                    subfolder.as_deref(),
+                    file_name_override.as_deref(),
+                )
+                .map(|(origin, _idx)| origin)
+            } else {
+                adopt_external_asset(
+                    &project_root,
+                    &source_path,
+                    target_folder,
+                    subfolder.as_deref(),
+                    file_name_override.as_deref(),
+                )
+            };
+
+            let new_origin = match adopt_res {
                 Ok(origin) => origin,
                 Err(e) => {
                     return JobOutcome::Failed {
@@ -1991,6 +2091,104 @@ fn execute_job(
                     old_source_path: source_path,
                     new_origin,
                     new_abs_path,
+                    new_fingerprint,
+                    workspace_entries,
+                    elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+                }),
+            }
+        }
+
+        JobRequest::ConvertProjectDgnToHvxgrp {
+            project_root,
+            mode,
+            dgn_path,
+            hvxgrp_path,
+            backup_dir,
+        } => {
+            if is_cancelled(cancel) {
+                return JobOutcome::Cancelled {
+                    job_id,
+                    stage: "Convert .dgn".to_string(),
+                };
+            }
+            send_progress(
+                progress_tx,
+                job_id,
+                0.25,
+                "Converting .dgn",
+                format!("Converting {} to .hvxgrp...", dgn_path.display()),
+            );
+            let safe_opts = SafeWriteOptions {
+                backup_dir,
+                max_backups: DEFAULT_MAX_BACKUPS,
+                expected_fingerprint: None,
+            };
+            let (new_index, new_fingerprint) =
+                match convert_dgn_file_to_hvxgrp(&dgn_path, &hvxgrp_path, &safe_opts) {
+                    Ok(res) => res,
+                    Err(e) => {
+                        return JobOutcome::Failed {
+                            job_id,
+                            error: e.to_string(),
+                        };
+                    }
+                };
+            if is_cancelled(cancel) {
+                return JobOutcome::Cancelled {
+                    job_id,
+                    stage: "Convert .dgn".to_string(),
+                };
+            }
+            send_progress(
+                progress_tx,
+                job_id,
+                0.75,
+                "Verifying .hvxgrp",
+                "Verifying generated .hvxgrp before removing old .dgn...",
+            );
+            if let Err(e) = inspect_hvxgrp_file(&hvxgrp_path) {
+                return JobOutcome::Failed {
+                    job_id,
+                    error: format!("generated .hvxgrp verification failed (old .dgn kept): {e}"),
+                };
+            }
+            if let Err(e) = std::fs::remove_file(&dgn_path) {
+                return JobOutcome::Failed {
+                    job_id,
+                    error: format!(
+                        "created '{}' but failed to delete old .dgn '{}': {e}",
+                        hvxgrp_path.display(),
+                        dgn_path.display()
+                    ),
+                };
+            }
+            let rel_path = hvxgrp_path
+                .strip_prefix(&project_root)
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_else(|_| {
+                    hvxgrp_path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("group.hvxgrp")
+                        .to_string()
+                });
+            let new_origin = AssetOrigin::Internal { rel_path };
+            let workspace_entries =
+                list_project_workspace_entries(&project_root, mode).unwrap_or_default();
+            send_progress(
+                progress_tx,
+                job_id,
+                1.0,
+                "Complete",
+                "Converted .dgn to .hvxgrp and removed old .dgn.",
+            );
+            JobOutcome::Completed {
+                job_id,
+                result: Box::new(JobResult::ProjectDgnConvertedToHvxgrp {
+                    old_dgn_path: dgn_path,
+                    new_hvxgrp_path: hvxgrp_path,
+                    new_origin,
+                    new_index,
                     new_fingerprint,
                     workspace_entries,
                     elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
@@ -2229,7 +2427,298 @@ fn execute_job(
                 }),
             }
         }
+        JobRequest::BuildAndSaveSurface {
+            source,
+            options,
+            target_hvxsfc_path,
+            target_group_name,
+            project_dir,
+            project_mode,
+            backup_dir,
+        } => {
+            if is_cancelled(cancel) {
+                return JobOutcome::Cancelled {
+                    job_id,
+                    stage: "Build Surface".to_string(),
+                };
+            }
+            send_progress(
+                progress_tx,
+                job_id,
+                0.15,
+                "Building TIN",
+                format!("Sanitizing and triangulating '{}'...", options.surface_name),
+            );
+            let baked = match bake_surface_payload(
+                *source,
+                &options,
+                target_hvxsfc_path.as_deref(),
+                backup_dir.as_deref(),
+                Some((cancel, progress_tx, job_id)),
+            ) {
+                Ok(v) => v,
+                Err(BakeSurfaceError::Cancelled(stage)) => {
+                    return JobOutcome::Cancelled { job_id, stage };
+                }
+                Err(BakeSurfaceError::Failed(error)) => {
+                    return JobOutcome::Failed { job_id, error };
+                }
+            };
+            let workspace_entries = project_dir
+                .as_deref()
+                .and_then(|dir| list_project_workspace_entries(dir, project_mode).ok());
+            send_progress(
+                progress_tx,
+                job_id,
+                1.0,
+                "Complete",
+                "Surface built & saved.",
+            );
+            JobOutcome::Completed {
+                job_id,
+                result: Box::new(JobResult::SurfaceBuiltAndSaved {
+                    surface_name: baked.surface_name,
+                    target_group_name,
+                    cad_layer_id: baked.cad_layer_id,
+                    source_layer_name: baked.source_layer_name,
+                    solid_color: options.solid_color,
+                    tin: baked.tin,
+                    bvh: baked.bvh,
+                    hvxsfc_path: target_hvxsfc_path,
+                    hvxsfc_index: baked.hvxsfc_index,
+                    hvxsfc_entry: baked.hvxsfc_entry,
+                    audit_recipe: baked.audit_recipe,
+                    report: baked.report,
+                    warnings: baked.warnings,
+                    hard_warnings: baked.hard_warnings,
+                    workspace_entries,
+                    elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+                }),
+            }
+        }
     }
+}
+
+pub(crate) enum BakeSurfaceError {
+    Cancelled(String),
+    Failed(String),
+}
+
+pub(crate) struct BakedSurfaceOutput {
+    pub surface_name: String,
+    pub cad_layer_id: Option<String>,
+    pub source_layer_name: Option<String>,
+    pub tin: TinMesh,
+    pub bvh: FlatBvh,
+    pub hvxsfc_index: Option<HvxSfcIndex>,
+    pub hvxsfc_entry: Option<HvxSfcSurfaceEntry>,
+    pub audit_recipe: Option<LayerAuditRecipe>,
+    pub report: DiagnosticReport,
+    pub warnings: usize,
+    pub hard_warnings: usize,
+}
+
+/// Shared surface baking pipeline:
+/// 1. Load/sanitize source geometry (CAD layer or external file)
+/// 2. Build TIN (direct 3DFACE mesh or 2.5D CDT)
+/// 3. Apply optional Trim Long Edges
+/// 4. Apply optional Crop to Boundary polygons
+/// 5. Optionally upsert baked mesh into target `.hvxsfc` container
+pub(crate) fn bake_surface_payload(
+    source: BuildSurfaceSourcePayload,
+    options: &BakeSurfaceOptions,
+    target_hvxsfc_path: Option<&Path>,
+    backup_dir: Option<&Path>,
+    progress_ctx: Option<(&AtomicBool, &mpsc::Sender<JobProgress>, u64)>,
+) -> Result<BakedSurfaceOutput, BakeSurfaceError> {
+    let check_cancel = |stage: &str| -> Result<(), BakeSurfaceError> {
+        if let Some((cancel, _, _)) = progress_ctx {
+            if is_cancelled(cancel) {
+                return Err(BakeSurfaceError::Cancelled(stage.to_string()));
+            }
+        }
+        Ok(())
+    };
+    let report_prog = |frac: f32, stage: &str, msg: &str| {
+        if let Some((_, tx, job_id)) = progress_ctx {
+            send_progress(tx, job_id, frac, stage, msg);
+        }
+    };
+
+    let (raw, mut report, cad_layer_id, source_layer_name, source_path, source_sha256) =
+        match source {
+            BuildSurfaceSourcePayload::CadLayer {
+                cad_layer_id,
+                source_layer_name,
+                raw,
+                source_path,
+                source_sha256,
+            } => (
+                raw,
+                DiagnosticReport::new("CAD"),
+                Some(cad_layer_id),
+                Some(source_layer_name),
+                source_path,
+                source_sha256,
+            ),
+            BuildSurfaceSourcePayload::ExternalFile { path } => {
+                let (raw, report) =
+                    load_raw_file(&path).map_err(|e| BakeSurfaceError::Failed(e.to_string()))?;
+                let sha = compute_file_sha256(&path).ok();
+                (raw, report, None, None, Some(path), sha)
+            }
+        };
+
+    check_cancel("Sanitize")?;
+    let sanitize_cfg = SanitizeConfig::default();
+    let sanitized = sanitize_raw_data(&raw, &sanitize_cfg, &mut report)
+        .map_err(|e| BakeSurfaceError::Failed(e.to_string()))?;
+
+    check_cancel("Triangulate")?;
+    report_prog(0.35, "Triangulating", "Constructing TIN mesh...");
+    let mut tin = if !sanitized.mesh.triangles.is_empty() {
+        TinMesh::from_raw_mesh(
+            &sanitized.mesh,
+            sanitize_cfg.snap_tolerance,
+            sanitize_cfg.min_triangle_area,
+        )
+        .map_err(|e| BakeSurfaceError::Failed(e.to_string()))?
+    } else if sanitized.vertices.len() >= 3 {
+        build_cdt(
+            &sanitized.vertices,
+            &sanitized.breaklines,
+            sanitize_cfg.min_triangle_area,
+        )
+        .map_err(|e| BakeSurfaceError::Failed(e.to_string()))?
+    } else {
+        return Err(BakeSurfaceError::Failed(format!(
+            "no triangulatable geometry found in '{}'",
+            options.surface_name
+        )));
+    };
+
+    if options.trim_max_edge_enabled
+        && options.trim_max_edge_length_m.is_finite()
+        && options.trim_max_edge_length_m > 0.0
+    {
+        check_cancel("Trim Long Edges")?;
+        report_prog(0.55, "Trimming Edges", "Filtering long bridge triangles...");
+        let scope = if options.trim_boundary_only {
+            EdgeTrimScope::BoundaryPeel
+        } else {
+            EdgeTrimScope::AllTriangles
+        };
+        tin = filter_max_edge_length_scoped(
+            &tin,
+            options.trim_max_edge_length_m,
+            EdgeLengthMode::Plan2D,
+            options.trim_preserve_breaklines,
+            scope,
+        )
+        .map_err(|e| BakeSurfaceError::Failed(e.to_string()))?;
+    }
+
+    if !options.crop_polygons.is_empty() {
+        check_cancel("Crop Boundary")?;
+        report_prog(0.70, "Cropping TIN", "Clipping TIN to boundary polygons...");
+        let pre_bvh = FlatBvh::build(&tin);
+        tin = clip_tin_to_boundaries(&tin, &pre_bvh, &options.crop_polygons, 1e-10)
+            .map_err(|e| BakeSurfaceError::Failed(e.to_string()))?;
+    }
+
+    if tin.triangles.is_empty() {
+        return Err(BakeSurfaceError::Failed(
+            "resulting baked surface has 0 triangles after trim/crop".to_string(),
+        ));
+    }
+
+    check_cancel("Build BVH")?;
+    report_prog(0.82, "Indexing", "Building spatial BVH...");
+    let bvh = FlatBvh::build(&tin);
+
+    let warnings = report.warning_count();
+    let hard_warnings = report.hard_warning_count();
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let audit_recipe = Some(LayerAuditRecipe {
+        source_path: source_path.as_ref().map(|p| p.display().to_string()),
+        source_sha256: source_sha256.clone(),
+        imported_at_unix: Some(now_unix),
+        sanitize: source_path.as_ref().map(|p| SanitizeRecipe {
+            source_path: p.display().to_string(),
+            source_sha256: source_sha256.clone(),
+            imported_at_unix: now_unix,
+            config: sanitize_cfg,
+        }),
+        ..LayerAuditRecipe::default()
+    });
+
+    let mut resolved_name = options.surface_name.trim().to_string();
+    if resolved_name.is_empty() {
+        resolved_name = "SURFACE".to_string();
+    }
+
+    let (hvxsfc_index, hvxsfc_entry) = if let Some(sfc_path) = target_hvxsfc_path {
+        check_cancel("Save .hvxsfc")?;
+        report_prog(
+            0.90,
+            "Saving .hvxsfc",
+            &format!("Writing {}...", sfc_path.display()),
+        );
+        if let Some(parent) = sfc_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| BakeSurfaceError::Failed(format!("mkdir failed: {e}")))?;
+            }
+        }
+        let input = HvxSfcSurfaceInput {
+            name: resolved_name.clone(),
+            tin: tin.clone(),
+            solid_color: options.solid_color,
+            audit_recipe: audit_recipe.clone(),
+            source_file: source_path
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .and_then(|s| s.to_str())
+                .map(ToOwned::to_owned),
+            source_sha256: source_sha256.clone(),
+        };
+        let safe_opts = SafeWriteOptions {
+            backup_dir: backup_dir.map(Path::to_path_buf),
+            max_backups: DEFAULT_MAX_BACKUPS,
+            expected_fingerprint: None,
+        };
+        let (index, final_names, _fp) =
+            upsert_surfaces_into_hvxsfc(sfc_path, &[input], options.conflict_policy, &safe_opts)
+                .map_err(|e| BakeSurfaceError::Failed(e.to_string()))?;
+        if let Some(first_name) = final_names.into_iter().next() {
+            resolved_name = first_name;
+        }
+        let entry = index
+            .surfaces
+            .iter()
+            .find(|e| e.name == resolved_name)
+            .cloned();
+        (Some(index), entry)
+    } else {
+        (None, None)
+    };
+
+    Ok(BakedSurfaceOutput {
+        surface_name: resolved_name,
+        cad_layer_id,
+        source_layer_name,
+        tin,
+        bvh,
+        hvxsfc_index,
+        hvxsfc_entry,
+        audit_recipe,
+        report,
+        warnings,
+        hard_warnings,
+    })
 }
 
 /// Shared file loader for DXF / CSV / `.dat` used by both synchronous helpers and background jobs.

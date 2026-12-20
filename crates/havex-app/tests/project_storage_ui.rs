@@ -10,7 +10,7 @@ use havex_geom::{RawTriangleMesh, TinMesh, Vec3};
 use havex_io::{
     compute_file_fingerprint, detect_project_folder, AdoptTargetFolder, ExportCategory, IoError,
     ProjectOpenKind, HAVEX_INTERNAL_DIR, MINESCAPE_PROJECT_FILE, PROJECT_BACKUPS_DIR,
-    PROJECT_DESIGNS_DIR, PROJECT_EXPORTS_DIR, PROJECT_IMPORTS_DIR, PROJECT_MANIFEST_FILE,
+    PROJECT_EXPORTS_DIR, PROJECT_GROUP_DIR, PROJECT_IMPORTS_DIR, PROJECT_MANIFEST_FILE,
     PROJECT_REPORTS_DIR,
 };
 use std::fs;
@@ -231,14 +231,14 @@ fn t8_external_readonly_default_unlock_import_and_export_routing() {
     assert_eq!(
         surf2.source_origin,
         Some(AssetOrigin::Internal {
-            rel_path: "designs/pit8_import_me.dgn".to_string()
+            rel_path: "group/pit8_import_me.dgn".to_string()
         })
     );
     assert_eq!(fs::read(&ext_file_2).unwrap(), b"ext2-original");
 
     // Now saving internal copy succeeds cleanly.
     let adopted_path = project_dir
-        .join(PROJECT_DESIGNS_DIR)
+        .join(PROJECT_GROUP_DIR)
         .join("pit8_import_me.dgn");
     state
         .dispatch_save_design_bytes(
@@ -484,7 +484,7 @@ fn ui_dgn_external_modification_conflict_all_three_choices() {
         Some(AssetOrigin::Internal { rel_path }) => rel_path.clone(),
         other => panic!("expected AssetOrigin::Internal, got {other:?}"),
     };
-    assert!(rel_copy.starts_with("designs/bench_design_copy_"));
+    assert!(rel_copy.starts_with("group/bench_design_copy_"));
     assert_eq!(
         fs::read(project_dir.join(&rel_copy)).unwrap(),
         b"v6-havex-copy"
@@ -620,6 +620,588 @@ fn ui_adopt_relink_missing_and_external_links_invariant() {
     assert_eq!(fs::read(&ext_b).unwrap(), b"0\nEOF\n");
     assert_eq!(reloaded.external_links.len(), 1);
     assert_external_links_invariant(&reloaded);
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn hvxgrp_dxf_import_single_vs_separate_layers_and_reopen_in_group_dir() {
+    let tmp = unique_temp_dir("hvxgrp_ui");
+    let project_dir = tmp.join("PitHvxGrp");
+    fs::create_dir_all(&project_dir).unwrap();
+
+    let dxf_path = tmp.join("pit8_topo.dxf");
+    let dxf_content = "\
+0\nSECTION\n2\nENTITIES\n\
+0\nLINE\n8\nCREST\n10\n500000.0\n20\n9800000.0\n30\n100.0\n11\n500020.0\n21\n9800000.0\n31\n100.0\n\
+0\nLINE\n8\nTOE\n10\n500000.0\n20\n9800015.0\n30\n90.0\n11\n500020.0\n21\n9800015.0\n31\n90.0\n\
+0\nENDSEC\n0\nEOF\n";
+    fs::write(&dxf_path, dxf_content).unwrap();
+
+    let mut state = AppState::new();
+    assert_eq!(
+        state.open_project_folder(project_dir.clone()),
+        ProjectOpenKind::UninitializedFolder
+    );
+    assert!(state.confirm_initialize_project_folder());
+    poll_until_idle(&mut state);
+
+    // 1. Default top option: merge into 1 layer -> writes `<project>/group/pit8_topo.hvxgrp` immediately.
+    state.open_dxf_import_group_dialog(vec![dxf_path.clone()]);
+    let dlg = state.dxf_import_group_dialog.as_ref().unwrap();
+    assert!(dlg.merge_into_single_layer);
+    assert_eq!(dlg.dxf_layers.len(), 2);
+
+    let (grp_path, names) = state.confirm_dxf_import_into_hvxgrp().unwrap();
+    assert_eq!(
+        grp_path,
+        project_dir.join(PROJECT_GROUP_DIR).join("pit8_topo.hvxgrp")
+    );
+    assert!(grp_path.is_file());
+    assert_eq!(names, vec!["pit8_topo".to_string()]);
+    assert_eq!(state.boundaries.len(), 1);
+    assert_eq!(state.boundaries[0].name, "pit8_topo");
+
+    // 2. Import separate layers into the same `.hvxgrp` group with AutoRename.
+    state.open_dxf_import_group_dialog_for_group(
+        vec![dxf_path.clone()],
+        Some("pit8_topo.hvxgrp".to_string()),
+    );
+    if let Some(dlg) = state.dxf_import_group_dialog.as_mut() {
+        dlg.merge_into_single_layer = false;
+        dlg.selected_dxf_layers = vec![true, true];
+        dlg.conflict_policy = havex_io::LayerConflictPolicy::AutoRename;
+    }
+    let (grp_path_2, names_2) = state.confirm_dxf_import_into_hvxgrp().unwrap();
+    assert_eq!(grp_path_2, grp_path);
+    assert_eq!(names_2.len(), 2);
+    assert_eq!(state.boundaries.len(), 3);
+
+    // 3. Reopening the `.hvxgrp` in a fresh AppState restores all 3 compressed layers cleanly.
+    let mut fresh = AppState::new();
+    fresh.open_workspace_file(grp_path).unwrap();
+    assert_eq!(fresh.boundaries.len(), 3);
+    assert!(fresh.boundaries.iter().any(|b| b.name == "pit8_topo"));
+    assert!(fresh.boundaries.iter().any(|b| b.name == "CREST"));
+    assert!(fresh.boundaries.iter().any(|b| b.name == "TOE"));
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+fn build_synthetic_mincom_dgn(origin: [f64; 3]) -> Vec<u8> {
+    let page_size: usize = 2048;
+    let idx_block_off: usize = page_size * 2;
+    let mut buf = vec![0u8; page_size * 3];
+
+    buf[0x00..0x04].copy_from_slice(&0x0004_53f9_u32.to_le_bytes());
+    buf[0x14..0x18].copy_from_slice(&(page_size as u32).to_le_bytes());
+    buf[0x3c..0x3c + havex_io::MINCOM_DGN_SIGNATURE.len()]
+        .copy_from_slice(havex_io::MINCOM_DGN_SIGNATURE);
+    buf[page_size..page_size + 4].copy_from_slice(&(idx_block_off as u32).to_le_bytes());
+
+    let mut records: Vec<(usize, usize)> = Vec::new();
+    let mut push_rec = |data: &[u8], buf: &mut Vec<u8>| {
+        let off = buf.len();
+        buf.extend_from_slice(data);
+        records.push((off, data.len()));
+    };
+
+    let mut origin_rec = vec![0u8; 0x5f + 24];
+    origin_rec[0] = 0x81;
+    origin_rec[0x5f..0x67].copy_from_slice(&origin[0].to_le_bytes());
+    origin_rec[0x67..0x6f].copy_from_slice(&origin[1].to_le_bytes());
+    origin_rec[0x6f..0x77].copy_from_slice(&origin[2].to_le_bytes());
+    push_rec(&origin_rec, &mut buf);
+
+    let mut lrec = vec![b' '; 75];
+    lrec[0] = 0x86;
+    lrec[1..3].copy_from_slice(&0u16.to_le_bytes());
+    lrec[3..8].copy_from_slice(b"PIT_A");
+    push_rec(&lrec, &mut buf);
+
+    let pts = [
+        (0.0f32, 0.0f32, 10.0f32),
+        (50.0, 0.0, 10.0),
+        (50.0, 50.0, 10.0),
+    ];
+    let mut r = vec![0u8; 30 + 24 + pts.len() * 12];
+    r[0..2].copy_from_slice(&2u16.to_le_bytes());
+    r[2..4].copy_from_slice(&0u16.to_le_bytes());
+    r[20..24].copy_from_slice(&(pts.len() as u32).to_le_bytes());
+    let xyz = 30 + 24;
+    for (i, &(x, y, z)) in pts.iter().enumerate() {
+        r[xyz + i * 4..xyz + (i + 1) * 4].copy_from_slice(&x.to_le_bytes());
+        r[xyz + (pts.len() + i) * 4..xyz + (pts.len() + i + 1) * 4]
+            .copy_from_slice(&y.to_le_bytes());
+        r[xyz + (pts.len() * 2 + i) * 4..xyz + (pts.len() * 2 + i + 1) * 4]
+            .copy_from_slice(&z.to_le_bytes());
+    }
+    push_rec(&r, &mut buf);
+
+    buf[idx_block_off..idx_block_off + 4].copy_from_slice(&(records.len() as u32).to_le_bytes());
+    for (i, &(off, len)) in records.iter().enumerate() {
+        let e = idx_block_off + 8 + i * 16;
+        buf[e..e + 4].copy_from_slice(&(off as u32).to_le_bytes());
+        buf[e + 4..e + 8].copy_from_slice(&(len as u32).to_le_bytes());
+    }
+    buf
+}
+
+#[test]
+fn adopted_dgn_auto_converted_to_hvxgrp_hydrates_cold_layer_without_eof() {
+    let tmp = unique_temp_dir("adopt_dgn_hvxgrp_cold");
+    let project_dir = tmp.join("PitProject");
+    let ext_dir = tmp.join("ExternalMns");
+    fs::create_dir_all(&project_dir).unwrap();
+    fs::create_dir_all(&ext_dir).unwrap();
+
+    let dgn_path = ext_dir.join("pit8_real.dgn");
+    fs::write(
+        &dgn_path,
+        build_synthetic_mincom_dgn([500_000.0, 9_800_000.0, 0.0]),
+    )
+    .unwrap();
+
+    let mut state = AppState::new();
+    assert_eq!(
+        state.open_project_folder(project_dir.clone()),
+        ProjectOpenKind::UninitializedFolder
+    );
+    assert!(state.confirm_initialize_project_folder());
+    poll_until_idle(&mut state);
+
+    // Import the external `.dgn` and force the layer into Cold state (as happens for large DGNs).
+    state
+        .import_dgn_cad_layers_into_group(&dgn_path, &["PIT_A".to_string()], Some("pit8_real.dgn"))
+        .unwrap();
+    assert_eq!(state.boundaries.len(), 1);
+    let bnd_id = state.boundaries[0].id.clone();
+    state.boundaries[0].raw_data = None;
+    state.boundaries[0].visible = false;
+    assert!(state.boundaries[0].is_cold());
+    assert!(state.boundaries[0].cold_source.is_some());
+
+    // Adopt into `group/` -> auto-converts `.dgn` to `.hvxgrp` and must migrate cold source.
+    state
+        .open_adopt_asset_modal(ExternalTargetRef::Boundary(bnd_id.clone()))
+        .unwrap();
+    state.confirm_adopt_external_asset().unwrap();
+    poll_until_idle(&mut state);
+
+    let bnd = state.boundaries.iter().find(|b| b.id == bnd_id).unwrap();
+    assert_eq!(
+        bnd.source_path.as_deref(),
+        Some(
+            project_dir
+                .join(PROJECT_GROUP_DIR)
+                .join("pit8_real.hvxgrp")
+                .as_path()
+        )
+    );
+    assert!(
+        bnd.cold_source.is_none(),
+        "stale DGN cold_source must be cleared"
+    );
+    assert!(
+        bnd.hvxgrp_cold_source.is_some(),
+        "cold source must migrate to HvxGrpColdSource"
+    );
+
+    // Turning the layer visible in the viewport must hydrate cleanly from `.hvxgrp` (no UnexpectedEof).
+    state.boundaries[0].visible = true;
+    state.sync_boundary_layer(&bnd_id).unwrap();
+    let hydrated = state.boundaries.iter().find(|b| b.id == bnd_id).unwrap();
+    let raw = hydrated.raw_data.as_ref().expect("layer must be hydrated");
+    assert_eq!(raw.strings.polylines.len(), 1);
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn convert_project_dgn_to_hvxgrp_deletes_old_dgn_rebinds_layers_and_guards_external_or_sidecar() {
+    let tmp = unique_temp_dir("convert_proj_dgn");
+    let project_dir = tmp.join("NativePit");
+    let ext_dir = tmp.join("Outside");
+    let mns_dir = tmp.join("MineScapeProj");
+    fs::create_dir_all(project_dir.join(PROJECT_GROUP_DIR)).unwrap();
+    fs::create_dir_all(&ext_dir).unwrap();
+    fs::create_dir_all(mns_dir.join("designs")).unwrap();
+
+    let dgn_bytes = build_synthetic_mincom_dgn([500_000.0, 9_800_000.0, 0.0]);
+    let internal_dgn = project_dir.join(PROJECT_GROUP_DIR).join("bench_old.dgn");
+    let expected_hvxgrp = project_dir.join(PROJECT_GROUP_DIR).join("bench_old.hvxgrp");
+    let external_dgn = ext_dir.join("outside.dgn");
+    let sidecar_dgn = mns_dir.join("designs").join("mns_pit.dgn");
+    fs::write(&internal_dgn, &dgn_bytes).unwrap();
+    fs::write(&external_dgn, &dgn_bytes).unwrap();
+    fs::write(&sidecar_dgn, &dgn_bytes).unwrap();
+    fs::write(
+        mns_dir.join(MINESCAPE_PROJECT_FILE),
+        "MNS_DESCRIPTION = \"Guard Test\"\nMNS_ORIGINX = 500000\nMNS_ORIGINY = 9800000\nMNS_ORIGINZ = 0\nMNS_DGNUNIT = \"Metres\"\n",
+    )
+    .unwrap();
+
+    let mut state = AppState::new();
+    assert_eq!(
+        state.open_project_folder(project_dir.clone()),
+        ProjectOpenKind::UninitializedFolder
+    );
+    assert!(state.confirm_initialize_project_folder());
+    poll_until_idle(&mut state);
+
+    // 1. External `.dgn` must be rejected and remain untouched.
+    assert!(state
+        .open_convert_project_dgn_modal(external_dgn.clone())
+        .is_err());
+    assert!(external_dgn.is_file());
+
+    // 2. Project-internal `.dgn` (loaded Cold) converts to `.hvxgrp`, deletes `.dgn`, and hydrates cleanly.
+    state
+        .import_dgn_cad_layers_into_group(
+            &internal_dgn,
+            &["PIT_A".to_string()],
+            Some("bench_old.dgn"),
+        )
+        .unwrap();
+    let bnd_id = state.boundaries[0].id.clone();
+    state.boundaries[0].raw_data = None;
+    state.boundaries[0].visible = false;
+
+    state
+        .open_convert_project_dgn_modal(internal_dgn.clone())
+        .unwrap();
+    assert!(state.convert_dgn_modal.is_some());
+    state.confirm_convert_project_dgn_to_hvxgrp().unwrap();
+    poll_until_idle(&mut state);
+
+    assert!(expected_hvxgrp.is_file(), ".hvxgrp must be created");
+    assert!(!internal_dgn.exists(), "old project .dgn must be deleted");
+
+    let bnd = state.boundaries.iter().find(|b| b.id == bnd_id).unwrap();
+    assert_eq!(bnd.source_path.as_deref(), Some(expected_hvxgrp.as_path()));
+    assert_eq!(bnd.file_group_name.as_deref(), Some("bench_old"));
+    assert!(bnd.cold_source.is_none());
+    assert!(bnd.hvxgrp_cold_source.is_some());
+
+    state.boundaries[0].visible = true;
+    state.sync_boundary_layer(&bnd_id).unwrap();
+    assert_eq!(
+        state.boundaries[0]
+            .raw_data
+            .as_ref()
+            .unwrap()
+            .strings
+            .polylines
+            .len(),
+        1
+    );
+
+    // 3. MineScape Sidecar mode must refuse converting/deleting `.dgn`.
+    let mut sidecar = AppState::new();
+    assert_eq!(
+        sidecar.open_project_folder(mns_dir.clone()),
+        ProjectOpenKind::MinescapeSidecarNew
+    );
+    poll_until_idle(&mut sidecar);
+    assert!(sidecar
+        .open_convert_project_dgn_modal(sidecar_dgn.clone())
+        .is_err());
+    assert!(sidecar_dgn.is_file());
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+/// Verify:
+/// 1. `save_project` creates `<project_name>.havex` launcher and `open_startup_path` opens the project.
+/// 2. Opening a project auto-loads `group/*.hvxgrp` into Layer Tree as cold/hidden layers.
+/// 3. External `.hvxgrp` groups are persisted via `external_links`, auto-restored when available,
+///    shown with `[External · Missing]` placeholder when missing, and hydrated on `relink_external_asset`.
+#[test]
+fn project_open_autoloads_groups_external_relink_and_havex_launcher() {
+    use havex_app::state::MISSING_EXTERNAL_GROUP_PLACEHOLDER;
+    use havex_geom::Polyline3D;
+    use havex_io::{
+        project_launcher_filename, upsert_layers_into_hvxgrp, HvxGrpLayerInput,
+        LayerConflictPolicy, RawImportData, SafeWriteOptions,
+    };
+
+    let tmp = unique_temp_dir("autoload_groups_launcher");
+    let project_dir = tmp.join("Pit8_AutoGroup");
+    let group_dir = project_dir.join(PROJECT_GROUP_DIR);
+    let ext_dir = tmp.join("ExternalGroups");
+    fs::create_dir_all(&group_dir).unwrap();
+    fs::create_dir_all(&ext_dir).unwrap();
+
+    let make_raw_layer = |layer_name: &str, dx: f64| {
+        let mut raw = RawImportData::default();
+        raw.strings.polylines.push(Polyline3D {
+            vertices: vec![
+                Vec3::new(UTM_E + dx, UTM_N, 100.0),
+                Vec3::new(UTM_E + dx + 25.0, UTM_N, 100.0),
+            ],
+            closed: false,
+            layer: layer_name.to_string(),
+            string_id: None,
+        });
+        raw
+    };
+
+    // Create internal group container in `group/` and external group container outside project.
+    let internal_grp = group_dir.join("pit8_internal.hvxgrp");
+    upsert_layers_into_hvxgrp(
+        &internal_grp,
+        &[HvxGrpLayerInput {
+            name: "BENCH_100".to_string(),
+            data: make_raw_layer("BENCH_100", 0.0),
+            source_file: None,
+            source_sha256: None,
+        }],
+        LayerConflictPolicy::Overwrite,
+        &SafeWriteOptions::default(),
+    )
+    .unwrap();
+
+    let external_grp = ext_dir.join("shared_ext.hvxgrp");
+    upsert_layers_into_hvxgrp(
+        &external_grp,
+        &[HvxGrpLayerInput {
+            name: "EXT_CREST".to_string(),
+            data: make_raw_layer("EXT_CREST", 50.0),
+            source_file: None,
+            source_sha256: None,
+        }],
+        LayerConflictPolicy::Overwrite,
+        &SafeWriteOptions::default(),
+    )
+    .unwrap();
+
+    // Initialize project, open external `.hvxgrp`, and Save Project.
+    let mut state = AppState::new();
+    assert_eq!(
+        state.open_project_folder(project_dir.clone()),
+        ProjectOpenKind::UninitializedFolder
+    );
+    assert!(state.confirm_initialize_project_folder());
+    poll_until_idle(&mut state);
+
+    state.open_hvxgrp_file(external_grp.clone()).unwrap();
+    assert_external_links_invariant(&state);
+
+    state.dispatch_save_project(project_dir.clone());
+    poll_until_idle(&mut state);
+
+    // Launcher `<project_name>.havex` must exist in project root.
+    let launcher_path = project_dir.join(project_launcher_filename(&state.project_name));
+    assert!(
+        launcher_path.is_file(),
+        "expected launcher file at {}",
+        launcher_path.display()
+    );
+
+    // Reopen via launcher file (`open_startup_path`): both internal `group/` and external `.hvxgrp`
+    // must auto-load into Layer Tree as cold & hidden layers.
+    let mut reopened = AppState::new();
+    reopened.open_startup_path(launcher_path.clone());
+    poll_until_idle(&mut reopened);
+
+    assert!(reopened.is_project_mode());
+    assert!(reopened.cad_groups.iter().any(|g| g == "pit8_internal"));
+    assert!(reopened.cad_groups.iter().any(|g| g == "shared_ext"));
+
+    let int_bnd = reopened
+        .boundaries
+        .iter()
+        .find(|b| b.name == "BENCH_100")
+        .expect("internal group layer must auto-load");
+    assert!(!int_bnd.visible);
+    assert!(
+        int_bnd.raw_data.is_none(),
+        "auto-loaded group must start cold"
+    );
+    assert!(int_bnd.hvxgrp_cold_source.is_some());
+
+    let ext_bnd = reopened
+        .boundaries
+        .iter()
+        .find(|b| b.name == "EXT_CREST")
+        .expect("external group layer must auto-load");
+    assert!(!ext_bnd.visible);
+    assert!(ext_bnd.raw_data.is_none());
+    assert_eq!(ext_bnd.source_status, ExternalLinkStatus::Available);
+
+    // Move external file away -> reopen project -> missing placeholder must appear in Layer Tree.
+    let moved_ext = ext_dir.join("shared_ext_moved.hvxgrp");
+    fs::rename(&external_grp, &moved_ext).unwrap();
+
+    let mut missing_state = AppState::new();
+    missing_state.open_startup_path(launcher_path);
+    poll_until_idle(&mut missing_state);
+
+    assert!(missing_state.cad_groups.iter().any(|g| g == "shared_ext"));
+    let placeholder = missing_state
+        .boundaries
+        .iter()
+        .find(|b| b.resolved_file_group() == "shared_ext")
+        .expect("missing external group placeholder must appear in Layer Tree");
+    assert_eq!(placeholder.name, MISSING_EXTERNAL_GROUP_PLACEHOLDER);
+    assert_eq!(placeholder.source_status, ExternalLinkStatus::Missing);
+
+    // Relink missing external group to moved file -> placeholder replaced by real cold layer!
+    missing_state
+        .relink_external_asset(
+            ExternalTargetRef::CadGroup("shared_ext".to_string()),
+            moved_ext.clone(),
+        )
+        .unwrap();
+
+    assert!(
+        !missing_state
+            .boundaries
+            .iter()
+            .any(|b| b.name == MISSING_EXTERNAL_GROUP_PLACEHOLDER),
+        "placeholder must be removed after relink"
+    );
+    let relinked = missing_state
+        .boundaries
+        .iter()
+        .find(|b| b.name == "EXT_CREST")
+        .expect("relinked external group layer must be loaded");
+    assert_eq!(relinked.source_status, ExternalLinkStatus::Available);
+    assert_eq!(relinked.source_path.as_deref(), Some(moved_ext.as_path()));
+    assert!(relinked.hvxgrp_cold_source.is_some());
+
+    // Paste a new `.hvxgrp` manually into `group/` and call `refresh_project_groups()`.
+    let pasted_grp = group_dir.join("pasted_manual.hvxgrp");
+    upsert_layers_into_hvxgrp(
+        &pasted_grp,
+        &[HvxGrpLayerInput {
+            name: "MANUAL_LAYER".to_string(),
+            data: make_raw_layer("MANUAL_LAYER", 100.0),
+            source_file: None,
+            source_sha256: None,
+        }],
+        LayerConflictPolicy::Overwrite,
+        &SafeWriteOptions::default(),
+    )
+    .unwrap();
+    let refreshed = missing_state.refresh_project_groups();
+    poll_until_idle(&mut missing_state);
+    assert_eq!(refreshed, 1);
+    assert!(missing_state
+        .cad_groups
+        .iter()
+        .any(|g| g == "pasted_manual"));
+    assert!(missing_state
+        .boundaries
+        .iter()
+        .any(|b| b.name == "MANUAL_LAYER"));
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+/// Regression test:
+/// - External `.dgn` with closed polygons + multiple layers adopted into project (`group/*.hvxgrp`),
+///   hydrated, saved, and reopened must NOT explode into `LAYER::LAYER#1` fragments or lose layers,
+///   and must drop the `.hvxgrp` extension and `[External]` badge.
+/// - Re-importing a `.dgn` with the same name detects `conflicting_group` and suggests a custom name.
+#[test]
+fn adopted_dgn_save_reopen_preserves_all_hvxgrp_layers_and_detects_dgn_conflict() {
+    use havex_app::state::DgnGroupConflictMode;
+    use havex_geom::{Aabb2, BoundaryFeature, BoundaryPolygon, Vec2};
+
+    let tmp = unique_temp_dir("adopt_dgn_reopen_no_explode");
+    let project_dir = tmp.join("Pit8_Reopen");
+    let ext_dir = tmp.join("ExternalDgn");
+    fs::create_dir_all(&project_dir).unwrap();
+    fs::create_dir_all(&ext_dir).unwrap();
+
+    let dgn_bytes = build_synthetic_mincom_dgn([UTM_E, UTM_N, 0.0]);
+    let ext_dgn = ext_dir.join("comb_p08.dgn");
+    fs::write(&ext_dgn, &dgn_bytes).unwrap();
+
+    let mut state = AppState::new();
+    assert_eq!(
+        state.open_project_folder(project_dir.clone()),
+        ProjectOpenKind::UninitializedFolder
+    );
+    assert!(state.confirm_initialize_project_folder());
+    poll_until_idle(&mut state);
+
+    state
+        .import_dgn_cad_layers_into_group(&ext_dgn, &["PIT_A".to_string()], None)
+        .unwrap();
+
+    // Simulate a hydrated CAD layer containing multiple extracted closed polygon features
+    // (the exact condition that previously caused `build_project_bundle` to explode it into
+    // `PIT_A::PIT_A#1..#N` fragments and drop remaining container layers on reopen).
+    let make_feat = |id: u32, dx: f64| {
+        let ring = vec![
+            Vec2::new(UTM_E + dx, UTM_N),
+            Vec2::new(UTM_E + dx + 10.0, UTM_N),
+            Vec2::new(UTM_E + dx + 10.0, UTM_N + 10.0),
+            Vec2::new(UTM_E + dx, UTM_N + 10.0),
+        ];
+        let poly = BoundaryPolygon {
+            exterior: ring,
+            holes: Vec::new(),
+        };
+        let aabb = poly
+            .aabb()
+            .unwrap_or_else(|| Aabb2::new(Vec2::new(UTM_E, UTM_N), Vec2::new(UTM_E, UTM_N)));
+        let area_2d = poly.area_2d();
+        BoundaryFeature {
+            id,
+            label: format!("PIT_A#{id}"),
+            source_layer: "PIT_A".to_string(),
+            polygon: poly,
+            aabb,
+            area_2d,
+            exterior_z: vec![10.0; 4],
+            holes_z: Vec::new(),
+        }
+    };
+    state.boundaries[0].features = vec![make_feat(1, 0.0), make_feat(2, 20.0)];
+
+    state
+        .open_adopt_asset_modal(ExternalTargetRef::CadGroup("comb_p08.dgn".to_string()))
+        .unwrap();
+    state.confirm_adopt_external_asset().unwrap();
+    poll_until_idle(&mut state);
+
+    assert!(state.cad_groups.iter().any(|g| g == "comb_p08"));
+    assert!(!state.cad_groups.iter().any(|g| g == "comb_p08.dgn"));
+    assert!(state.external_links.is_empty());
+
+    state.dispatch_save_project(project_dir.clone());
+    poll_until_idle(&mut state);
+
+    let mut reopened = AppState::new();
+    reopened.open_project_folder(project_dir.clone());
+    poll_until_idle(&mut reopened);
+
+    assert!(reopened.cad_groups.iter().any(|g| g == "comb_p08"));
+    assert!(!reopened.cad_groups.iter().any(|g| g.ends_with(".hvxgrp")));
+    assert!(!reopened.cad_groups.iter().any(|g| g.ends_with(".dgn")));
+    assert!(
+        !reopened.boundaries.iter().any(|b| b.name.contains("::")),
+        "container-backed layers must never explode into LAYER::LAYER#N fragments"
+    );
+    assert!(reopened.boundaries.iter().any(|b| b.name == "PIT_A"));
+    assert!(reopened
+        .boundaries
+        .iter()
+        .all(|b| matches!(b.source_origin, Some(AssetOrigin::Internal { .. }))));
+
+    reopened
+        .open_dgn_import_dialog(ext_dgn.clone(), false)
+        .unwrap();
+    let modal = reopened
+        .dgn_import_modal
+        .as_ref()
+        .expect("DGN import modal must be open");
+    assert_eq!(modal.conflicting_group.as_deref(), Some("comb_p08"));
+    assert_eq!(modal.conflict_mode, DgnGroupConflictMode::Merge);
+    assert_eq!(modal.custom_group_name, "comb_p08_2");
 
     let _ = fs::remove_dir_all(&tmp);
 }

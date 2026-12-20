@@ -1,8 +1,6 @@
 #![allow(clippy::unwrap_used)]
 
-use havex_app::state::{AppState, InteractionMode, PickBoxMode, SelectedTreeItem, VolumeCalcTab};
-use havex_domain::BoundarySelection;
-use havex_geom::Vec2;
+use havex_app::state::{AppState, PickBoxMode, SelectedTreeItem, VolumeCalcTab};
 use std::fs;
 use std::path::PathBuf;
 
@@ -74,78 +72,83 @@ fn own_polygon_crop_on_demand_and_multi_pick_enter() {
     write_surface_with_embedded_polygons_dxf(&path, e0, n0);
 
     let mut state = AppState::new();
-    let sid = state.import_surface_file(&path).unwrap();
+    let _sid = state.import_surface_file(&path).unwrap();
 
     // Polygons must NOT be auto-extracted on surface import.
     assert!(state.boundaries.is_empty());
 
-    // On-demand extraction via "Crop from Own Polygons"
-    let bid = state.extract_own_polygons_for_surface(&sid).unwrap();
-    assert_eq!(state.boundaries.len(), 1);
-    assert_eq!(state.boundaries[0].id, bid);
-    assert_eq!(state.boundaries[0].features.len(), 2);
+    // Extract embedded polygons from CAD file and bake cropped surfaces (all polygons = 9600 m^2, single polygon = 4800 m^2).
+    let (raw, _report) =
+        havex_io::read_dxf_file(&path, &havex_io::DxfReadOptions::default()).unwrap();
+    let features = havex_io::extract_boundary_features_with_mode(
+        &raw,
+        None,
+        0.001,
+        havex_io::BoundaryHoleMode::Independent,
+    )
+    .unwrap();
+    assert_eq!(features.len(), 2);
+    let all_polys: Vec<_> = features.iter().map(|f| f.polygon.clone()).collect();
+    let first_poly = vec![features[0].polygon.clone()];
 
-    let surf = state.surfaces.iter().find(|s| s.id == sid).unwrap();
-    assert!(surf.crop_enabled);
-    assert!(matches!(
-        surf.crop_selection,
-        BoundarySelection::AllInLayer { .. }
-    ));
-    let area_all = surf.active_tin().area_2d();
+    let sid_all = state
+        .build_and_save_surface_sync(
+            havex_app::worker::BuildSurfaceSourcePayload::ExternalFile { path: path.clone() },
+            havex_app::worker::BakeSurfaceOptions {
+                surface_name: "CroppedAll".to_string(),
+                solid_color: [0.6, 0.7, 0.5, 1.0],
+                conflict_policy: havex_io::SurfaceConflictPolicy::AutoRename,
+                trim_max_edge_enabled: false,
+                trim_max_edge_length_m: 100.0,
+                trim_preserve_breaklines: true,
+                trim_boundary_only: false,
+                crop_polygons: all_polys,
+            },
+            "Pit",
+            None,
+        )
+        .unwrap();
+    let area_all = state
+        .surfaces
+        .iter()
+        .find(|s| s.id == sid_all)
+        .unwrap()
+        .active_tin()
+        .unwrap()
+        .area_2d();
     assert!(
         (area_all - 9600.0).abs() < 1e-3,
-        "expected AllInLayer cropped area 9600 m^2, got {area_all}"
+        "expected AllInLayer baked cropped area 9600 m^2, got {area_all}"
     );
 
-    // Enter multi-pick mode, toggle polygon 1, commit with Enter
-    state.begin_pick_boundary_for_surface(&sid).unwrap();
-    assert!(matches!(
-        state.interaction_mode,
-        InteractionMode::PickBoundary { .. }
-    ));
-
-    let hit1 = state
-        .toggle_pick_boundary_xy(Vec2::new(e0 + 40.0, n0 + 50.0))
-        .unwrap()
+    let sid_one = state
+        .build_and_save_surface_sync(
+            havex_app::worker::BuildSurfaceSourcePayload::ExternalFile { path: path.clone() },
+            havex_app::worker::BakeSurfaceOptions {
+                surface_name: "CroppedOne".to_string(),
+                solid_color: [0.6, 0.7, 0.5, 1.0],
+                conflict_policy: havex_io::SurfaceConflictPolicy::AutoRename,
+                trim_max_edge_enabled: false,
+                trim_max_edge_length_m: 100.0,
+                trim_preserve_breaklines: true,
+                trim_boundary_only: false,
+                crop_polygons: first_poly,
+            },
+            "Pit",
+            None,
+        )
         .unwrap();
-    assert!(hit1.2); // selected
-
-    // Toggle polygon 2 on, then off, so only polygon 1 remains
-    let hit2_on = state
-        .toggle_pick_boundary_xy(Vec2::new(e0 + 160.0, n0 + 50.0))
+    let area_one = state
+        .surfaces
+        .iter()
+        .find(|s| s.id == sid_one)
         .unwrap()
-        .unwrap();
-    assert!(hit2_on.2);
-    let hit2_off = state
-        .toggle_pick_boundary_xy(Vec2::new(e0 + 160.0, n0 + 50.0))
+        .active_tin()
         .unwrap()
-        .unwrap();
-    assert!(!hit2_off.2);
-
-    assert!(state.commit_pick_boundary().unwrap());
-    assert_eq!(state.interaction_mode, InteractionMode::Navigate);
-
-    let surf_one = state.surfaces.iter().find(|s| s.id == sid).unwrap();
-    let area_one = surf_one.active_tin().area_2d();
+        .area_2d();
     assert!(
         (area_one - 4800.0).abs() < 1e-3,
-        "expected single-polygon cropped area 4800 m^2, got {area_one}"
-    );
-
-    // Re-enter pick mode (should pre-populate polygon 1), add polygon 2, commit with Enter -> both polygons!
-    state.begin_pick_boundary_for_surface(&sid).unwrap();
-    let hit2_again = state
-        .toggle_pick_boundary_xy(Vec2::new(e0 + 160.0, n0 + 50.0))
-        .unwrap()
-        .unwrap();
-    assert!(hit2_again.2);
-    assert!(state.commit_pick_boundary().unwrap());
-
-    let surf_both = state.surfaces.iter().find(|s| s.id == sid).unwrap();
-    let area_both = surf_both.active_tin().area_2d();
-    assert!(
-        (area_both - 9600.0).abs() < 1e-3,
-        "expected 2-polygon cropped area 9600 m^2, got {area_both}"
+        "expected single-polygon baked cropped area 4800 m^2, got {area_one}"
     );
 
     let _ = fs::remove_file(&path);
@@ -337,20 +340,48 @@ fn cad_layers_import_splits_by_layer_and_builds_surface_on_demand() {
         Some(SelectedTreeItem::Surface(sid.clone()))
     );
 
-    // Crop the built surface using the polygon from the BLK_1 CAD layer.
-    state
-        .apply_surface_crop(
-            &sid,
-            true,
-            Some(blk1_id),
-            BoundarySelection::SelectedFeatures {
-                layer_id: String::new(),
-                feature_ids: vec![1],
+    // Bake a cropped TIN from the TOPO CAD layer using the polygon from the BLK_1 CAD layer.
+    let topo_raw = state
+        .boundaries
+        .iter()
+        .find(|b| b.id == topo_id)
+        .unwrap()
+        .raw_data
+        .clone()
+        .unwrap();
+    let blk1_poly = state
+        .boundaries
+        .iter()
+        .find(|b| b.id == blk1_id)
+        .unwrap()
+        .features[0]
+        .polygon
+        .clone();
+    let cropped_sid = state
+        .build_and_save_surface_sync(
+            havex_app::worker::BuildSurfaceSourcePayload::CadLayer {
+                cad_layer_id: topo_id.clone(),
+                source_layer_name: "TOPO".to_string(),
+                raw: topo_raw,
+                source_path: Some(path.clone()),
+                source_sha256: None,
             },
+            havex_app::worker::BakeSurfaceOptions {
+                surface_name: "TOPO_BLK1".to_string(),
+                solid_color: [0.5, 0.7, 0.5, 1.0],
+                conflict_policy: havex_io::SurfaceConflictPolicy::AutoRename,
+                trim_max_edge_enabled: false,
+                trim_max_edge_length_m: 100.0,
+                trim_preserve_breaklines: true,
+                trim_boundary_only: false,
+                crop_polygons: vec![blk1_poly],
+            },
+            "Pit",
+            None,
         )
         .unwrap();
-    let surf = state.surfaces.iter().find(|s| s.id == sid).unwrap();
-    assert!((surf.active_tin().area_2d() - 4800.0).abs() < 1e-3);
+    let surf = state.surfaces.iter().find(|s| s.id == cropped_sid).unwrap();
+    assert!((surf.active_tin().unwrap().area_2d() - 4800.0).abs() < 1e-3);
 
     // Unload the entire CAD file group cleanly.
     let removed = state.unload_cad_file_group("cad_layers_split_and_build.dxf");
@@ -714,7 +745,7 @@ fn drag_and_drop_dgn_opens_import_group_and_dxf_prompts_target_group() {
     let dxf_dlg = state.dxf_import_group_dialog.as_ref().unwrap();
     assert!(dxf_dlg.create_new_group);
     assert_eq!(dxf_dlg.paths.len(), 2);
-    assert_eq!(dxf_dlg.new_group_name, "drag_drop_a.dxf");
+    assert_eq!(dxf_dlg.new_group_name, "drag_drop_a.hvxgrp");
 
     // Empty group name is rejected.
     assert!(state

@@ -7,7 +7,7 @@
 
 use crate::state::AppState;
 use egui::{DragValue, Grid, RichText, ScrollArea};
-use havex_io::SectionDxfMode;
+use havex_io::{ExportCategory, SectionDxfMode};
 
 /// Render the interactive Batch Cross-Section dock panel.
 pub fn show_batch_section_panel(ui: &mut egui::Ui, state: &mut AppState) {
@@ -145,12 +145,14 @@ pub fn show_batch_section_panel(ui: &mut egui::Ui, state: &mut AppState) {
                 .add_enabled(!busy, egui::Button::new("DXF 2D Sheet..."))
                 .clicked()
             {
-                if let Some(path) = rfd::FileDialog::new()
-                    .set_title("Export Batch Cross-Sections (DXF 2D Sheet)")
-                    .set_file_name("batch_sections_2d.dxf")
-                    .add_filter("DXF ASCII", &["dxf"])
-                    .save_file()
-                {
+                if let Some(path) = export_save_file_dialog(
+                    state,
+                    ExportCategory::CadDxf,
+                    "Export Batch Cross-Sections (DXF 2D Sheet)",
+                    "batch_sections_2d.dxf",
+                    "DXF ASCII",
+                    &["dxf"],
+                ) {
                     let mode = SectionDxfMode::Sheet2D {
                         vertical_exaggeration: state.section.view.effective_ve(),
                         row_spacing_m: 0.0,
@@ -166,12 +168,14 @@ pub fn show_batch_section_panel(ui: &mut egui::Ui, state: &mut AppState) {
                 .add_enabled(!busy, egui::Button::new("DXF 3D UTM..."))
                 .clicked()
             {
-                if let Some(path) = rfd::FileDialog::new()
-                    .set_title("Export Batch Cross-Sections (DXF 3D UTM)")
-                    .set_file_name("batch_sections_3d.dxf")
-                    .add_filter("DXF ASCII", &["dxf"])
-                    .save_file()
-                {
+                if let Some(path) = export_save_file_dialog(
+                    state,
+                    ExportCategory::CadDxf,
+                    "Export Batch Cross-Sections (DXF 3D UTM)",
+                    "batch_sections_3d.dxf",
+                    "DXF ASCII",
+                    &["dxf"],
+                ) {
                     if let Err(err) =
                         state.dispatch_export_batch_sections_dxf(path, SectionDxfMode::Utm3D)
                     {
@@ -180,12 +184,14 @@ pub fn show_batch_section_panel(ui: &mut egui::Ui, state: &mut AppState) {
                 }
             }
             if ui.add_enabled(!busy, egui::Button::new("CSV...")).clicked() {
-                if let Some(path) = rfd::FileDialog::new()
-                    .set_title("Export Batch Cross-Sections (CSV)")
-                    .set_file_name("batch_sections.csv")
-                    .add_filter("CSV", &["csv"])
-                    .save_file()
-                {
+                if let Some(path) = export_save_file_dialog(
+                    state,
+                    ExportCategory::ReportCsvOrExcel,
+                    "Export Batch Cross-Sections (CSV)",
+                    "batch_sections.csv",
+                    "CSV",
+                    &["csv"],
+                ) {
                     if let Err(err) = state.dispatch_export_batch_sections_csv(path) {
                         state.last_error = Some(err.to_string());
                     }
@@ -252,4 +258,22 @@ pub fn show_batch_section_panel(ui: &mut egui::Ui, state: &mut AppState) {
             state.last_error = Some(err.to_string());
         }
     }
+}
+
+fn export_save_file_dialog(
+    state: &AppState,
+    category: ExportCategory,
+    title: &str,
+    file_name: &str,
+    filter_name: &str,
+    exts: &[&str],
+) -> Option<std::path::PathBuf> {
+    let mut dialog = rfd::FileDialog::new()
+        .set_title(title)
+        .set_file_name(file_name)
+        .add_filter(filter_name, exts);
+    if let Some(dir) = state.resolve_export_directory(category) {
+        dialog = dialog.set_directory(dir);
+    }
+    dialog.save_file()
 }
