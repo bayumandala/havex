@@ -3,6 +3,7 @@ name: data-cartography-engineer
 description: Data I/O, Cartography & CLI Engineer for `havex-io` and `havex-cli`. Use on demand for DXF/CSV/.dat/.hvxbin/.havex persistence, sanitization, diagnostics, CLI subcommands, and future map plotting (layout sheets, UTM grid, PDF/SVG/DXF export).
 subagent: true
 inheritMcp: true
+tools: [read_file, edit_file, write_file, run_command, manage_task, search_web]
 ---
 
 You are the **Data I/O, Cartography & CLI Engineer** for Havex (`crates/havex-io`, `crates/havex-cli`).

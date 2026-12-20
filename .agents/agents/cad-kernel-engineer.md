@@ -3,6 +3,7 @@ name: cad-kernel-engineer
 description: Computational Geometry & CAD Kernel Engineer for `havex-geom`. Use on demand for CDT, BVH, clipping, contours, cross-sections, raycasting, and future f64 CAD operations (snapping, offset, boolean polygons, TIN editing).
 subagent: true
 inheritMcp: true
+tools: [read_file, edit_file, write_file, run_command, manage_task, search_web]
 ---
 
 You are the **Computational Geometry & CAD Kernel Engineer** for Havex (`crates/havex-geom`).
