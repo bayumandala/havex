@@ -7,7 +7,7 @@
 
 use crate::state::{AppState, InteractionMode, VolumeCalcTab};
 use egui::{Color32, Grid, RichText, ScrollArea};
-use havex_domain::format_sr;
+use havex_domain::UnitSettings;
 use havex_geom::{MultiSeamGeomResult, OverdigGeomResult, SeamWarningSeverity, TinVolumeResult};
 
 /// Render the Volume / Multi-Seam SR / Overdig dock panel.
@@ -272,7 +272,12 @@ fn show_cut_fill_tab(ui: &mut egui::Ui, state: &mut AppState, surf_options: &[(S
                         None => row.name.clone(),
                     };
                     ui.strong(header);
-                    show_cut_fill_metrics(ui, &format!("vol_cf_row_{idx}"), &row.result);
+                    show_cut_fill_metrics(
+                        ui,
+                        &format!("vol_cf_row_{idx}"),
+                        &row.result,
+                        &state.project_settings.units,
+                    );
                 });
             }
             if disp.rows.len() > 1 {
@@ -287,39 +292,54 @@ fn show_cut_fill_tab(ui: &mut egui::Ui, state: &mut AppState, surf_options: &[(S
                         )
                     };
                     ui.strong(note);
-                    show_cut_fill_metrics(ui, "vol_cf_total", &disp.result);
+                    show_cut_fill_metrics(
+                        ui,
+                        "vol_cf_total",
+                        &disp.result,
+                        &state.project_settings.units,
+                    );
                 });
             }
         } else {
-            show_cut_fill_metrics(ui, "vol_cut_fill_result", &disp.result);
+            show_cut_fill_metrics(
+                ui,
+                "vol_cut_fill_result",
+                &disp.result,
+                &state.project_settings.units,
+            );
         }
     }
 }
 
-fn show_cut_fill_metrics(ui: &mut egui::Ui, grid_id: &str, r: &TinVolumeResult) {
+fn show_cut_fill_metrics(
+    ui: &mut egui::Ui,
+    grid_id: &str,
+    r: &TinVolumeResult,
+    units: &UnitSettings,
+) {
     Grid::new(grid_id)
         .num_columns(2)
         .striped(true)
         .spacing([12.0, 4.0])
         .show(ui, |ui| {
-            metric_row(ui, "Cut Volume", &format!("{:.3} BCM", r.cut_volume_bcm));
-            metric_row(ui, "Fill Volume", &format!("{:.3} BCM", r.fill_volume_bcm));
-            metric_row(ui, "Net Volume", &format!("{:+.3} BCM", r.net_volume_bcm));
-            metric_row(ui, "Cut Area", &format!("{:.2} m²", r.cut_area_m2));
-            metric_row(ui, "Fill Area", &format!("{:.2} m²", r.fill_area_m2));
+            metric_row(ui, "Cut Volume", &units.format_volume(r.cut_volume_bcm));
+            metric_row(ui, "Fill Volume", &units.format_volume(r.fill_volume_bcm));
             metric_row(
                 ui,
-                "Coplanar Area",
-                &format!("{:.2} m²", r.coplanar_area_m2),
+                "Net Volume",
+                &units.format_volume_signed(r.net_volume_bcm),
             );
-            metric_row(ui, "Covered Area", &format!("{:.2} m²", r.covered_area_m2));
+            metric_row(ui, "Cut Area", &units.format_area(r.cut_area_m2));
+            metric_row(ui, "Fill Area", &units.format_area(r.fill_area_m2));
+            metric_row(ui, "Coplanar Area", &units.format_area(r.coplanar_area_m2));
+            metric_row(ui, "Covered Area", &units.format_area(r.covered_area_m2));
             if let Some(ba) = r.boundary_area_m2 {
-                metric_row(ui, "Boundary Area", &format!("{ba:.2} m²"));
+                metric_row(ui, "Boundary Area", &units.format_area(ba));
             }
             metric_row(
                 ui,
                 "Uncovered Area",
-                &format!("{:.2} m²", r.uncovered_area_m2),
+                &units.format_area(r.uncovered_area_m2),
             );
         });
     if let Some(ba) = r.boundary_area_m2 {
@@ -328,8 +348,9 @@ fn show_cut_fill_metrics(ui: &mut egui::Ui, grid_id: &str, r: &TinVolumeResult) 
             ui.colored_label(
                 Color32::from_rgb(240, 170, 60),
                 format!(
-                    "Warning: Covered Area ({:.2} m²) > Boundary Area ({ba:.2} m²) — overlapping 2D triangles detected in input surface TIN.",
-                    r.covered_area_m2
+                    "Warning: Covered Area ({}) > Boundary Area ({}) — overlapping 2D triangles detected in input surface TIN.",
+                    units.format_area(r.covered_area_m2),
+                    units.format_area(ba),
                 ),
             );
         }
@@ -433,12 +454,19 @@ fn show_multi_seam_tab(ui: &mut egui::Ui, state: &mut AppState, surf_options: &[
                         .range(0.01..=1.0),
                 );
                 ui.label("CoT:");
-                ui.add(
-                    egui::DragValue::new(&mut row.cot_m)
-                        .speed(0.05)
-                        .range(0.0..=50.0)
-                        .suffix(" m"),
-                );
+                let mut cot_disp = state.project_settings.units.length_from_m(row.cot_m);
+                let lu = state.project_settings.units.length.symbol();
+                if ui
+                    .add(
+                        egui::DragValue::new(&mut cot_disp)
+                            .speed(0.05)
+                            .range(0.0..=500.0)
+                            .suffix(format!(" {lu}")),
+                    )
+                    .changed()
+                {
+                    row.cot_m = state.project_settings.units.length_to_m(cot_disp).max(0.0);
+                }
             });
         });
     }
@@ -486,7 +514,12 @@ fn show_multi_seam_tab(ui: &mut egui::Ui, state: &mut AppState, surf_options: &[
                         None => row.name.clone(),
                     };
                     ui.strong(header);
-                    show_multi_seam_metrics(ui, &format!("sr_row_{idx}"), &row.result);
+                    show_multi_seam_metrics(
+                        ui,
+                        &format!("sr_row_{idx}"),
+                        &row.result,
+                        &state.project_settings.units,
+                    );
                 });
             }
             if disp.rows.len() > 1 {
@@ -501,61 +534,67 @@ fn show_multi_seam_tab(ui: &mut egui::Ui, state: &mut AppState, surf_options: &[
                         )
                     };
                     ui.strong(note);
-                    show_multi_seam_metrics(ui, "sr_total", &disp.result);
+                    show_multi_seam_metrics(
+                        ui,
+                        "sr_total",
+                        &disp.result,
+                        &state.project_settings.units,
+                    );
                 });
             }
         } else {
-            show_multi_seam_metrics(ui, "vol_sr_summary", &disp.result);
+            show_multi_seam_metrics(
+                ui,
+                "vol_sr_summary",
+                &disp.result,
+                &state.project_settings.units,
+            );
         }
     }
 }
 
-fn show_multi_seam_metrics(ui: &mut egui::Ui, id_prefix: &str, r: &MultiSeamGeomResult) {
-    let sr_text = format_sr(r.stripping_ratio);
+fn show_multi_seam_metrics(
+    ui: &mut egui::Ui,
+    id_prefix: &str,
+    r: &MultiSeamGeomResult,
+    units: &UnitSettings,
+) {
     Grid::new(format!("{id_prefix}_summary"))
         .num_columns(2)
         .striped(true)
         .spacing([12.0, 4.0])
         .show(ui, |ui| {
-            metric_row(
-                ui,
-                "Stripping Ratio",
-                &if r.stripping_ratio.is_some() {
-                    format!("{sr_text} BCM/ton")
-                } else {
-                    sr_text.clone()
-                },
-            );
+            metric_row(ui, "Stripping Ratio", &units.format_sr(r.stripping_ratio));
             metric_row(
                 ui,
                 "Total Excavation (Cut)",
-                &format!("{:.3} BCM", r.total_excavation_bcm),
+                &units.format_volume(r.total_excavation_bcm),
             );
-            metric_row(ui, "Waste (OB + IB)", &format!("{:.3} BCM", r.waste_bcm));
+            metric_row(ui, "Waste (OB + IB)", &units.format_volume(r.waste_bcm));
             metric_row(
                 ui,
                 "Total Coal Volume",
-                &format!("{:.3} BCM", r.total_coal_bcm),
+                &units.format_volume(r.total_coal_bcm),
             );
             metric_row(
                 ui,
                 "Total Coal Tonnage",
-                &format!("{:.3} MT", r.total_coal_ton),
+                &units.format_mass(r.total_coal_ton),
             );
             metric_row(
                 ui,
                 "Cut Footprint Area",
-                &format!("{:.2} m²", r.cut_footprint_area_m2),
+                &units.format_area(r.cut_footprint_area_m2),
             );
             metric_row(
                 ui,
                 "Global Covered Area",
-                &format!("{:.2} m²", r.global_covered_area_m2),
+                &units.format_area(r.global_covered_area_m2),
             );
             metric_row(
                 ui,
                 "Global Uncovered Area",
-                &format!("{:.2} m²", r.global_uncovered_area_m2),
+                &units.format_area(r.global_uncovered_area_m2),
             );
         });
 
@@ -565,42 +604,41 @@ fn show_multi_seam_metrics(ui: &mut egui::Ui, id_prefix: &str, r: &MultiSeamGeom
         for (idx, s) in r.seams.iter().enumerate() {
             egui::Frame::group(ui.style()).show(ui, |ui| {
                 ui.strong(format!(
-                    "{} (SG {:.2}, Rec {:.2}, CoT {:.2} m)",
-                    s.name, s.sg, s.recovery, s.cot
+                    "{} (SG {:.2}, Rec {:.2}, CoT {})",
+                    s.name,
+                    s.sg,
+                    s.recovery,
+                    units.format_length(s.cot)
                 ));
                 Grid::new(format!("{id_prefix}_seam_{idx}_{}", s.name))
                     .num_columns(2)
                     .spacing([10.0, 2.0])
                     .show(ui, |ui| {
-                        metric_row(ui, "Coal Volume", &format!("{:.3} BCM", s.coal_volume_bcm));
-                        metric_row(ui, "Coal Tonnage", &format!("{:.3} MT", s.coal_tonnage_mt));
+                        metric_row(ui, "Coal Volume", &units.format_volume(s.coal_volume_bcm));
+                        metric_row(ui, "Coal Tonnage", &units.format_mass(s.coal_tonnage_mt));
                         metric_row(
                             ui,
                             "Below-CoT (→ Waste)",
-                            &format!("{:.3} BCM", s.below_cot_volume_bcm),
+                            &units.format_volume(s.below_cot_volume_bcm),
                         );
                         metric_row(
                             ui,
                             "Seam Covered Area",
-                            &format!("{:.2} m²", s.seam_covered_area_m2),
+                            &units.format_area(s.seam_covered_area_m2),
                         );
                         metric_row(
                             ui,
                             "Seam Uncovered Area",
-                            &format!("{:.2} m²", s.seam_uncovered_area_m2),
+                            &units.format_area(s.seam_uncovered_area_m2),
                         );
                         if s.inverted_area_m2 > 0.0 {
-                            metric_row(
-                                ui,
-                                "Inverted Area",
-                                &format!("{:.2} m²", s.inverted_area_m2),
-                            );
+                            metric_row(ui, "Inverted Area", &units.format_area(s.inverted_area_m2));
                         }
                         if s.overlap_clamped_area_m2 > 0.0 {
                             metric_row(
                                 ui,
                                 "Overlap Clamped",
-                                &format!("{:.2} m²", s.overlap_clamped_area_m2),
+                                &units.format_area(s.overlap_clamped_area_m2),
                             );
                         }
                     });
@@ -620,8 +658,11 @@ fn show_multi_seam_metrics(ui: &mut egui::Ui, id_prefix: &str, r: &MultiSeamGeom
             };
             ui.label(
                 RichText::new(format!(
-                    "{tag} {} ({}): {} (area {:.2} m²)",
-                    w.code, w.seam_name, w.message, w.affected_area_m2
+                    "{tag} {} ({}): {} (area {})",
+                    w.code,
+                    w.seam_name,
+                    w.message,
+                    units.format_area(w.affected_area_m2)
                 ))
                 .color(color),
             );
@@ -655,12 +696,23 @@ fn show_overdig_tab(ui: &mut egui::Ui, state: &mut AppState, surf_options: &[(St
             ui.end_row();
 
             ui.label("Tolerance (±τ):");
-            ui.add(
-                egui::DragValue::new(&mut state.volume.overdig_tolerance_m)
-                    .speed(0.01)
-                    .range(0.0..=20.0)
-                    .suffix(" m"),
-            );
+            let mut tol_disp = state
+                .project_settings
+                .units
+                .length_from_m(state.volume.overdig_tolerance_m);
+            let lu = state.project_settings.units.length.symbol();
+            if ui
+                .add(
+                    egui::DragValue::new(&mut tol_disp)
+                        .speed(0.01)
+                        .range(0.0..=200.0)
+                        .suffix(format!(" {lu}")),
+                )
+                .changed()
+            {
+                state.volume.overdig_tolerance_m =
+                    state.project_settings.units.length_to_m(tol_disp).max(0.0);
+            }
             ui.end_row();
         });
 
@@ -678,10 +730,14 @@ fn show_overdig_tab(ui: &mut egui::Ui, state: &mut AppState, surf_options: &[(St
     }
 
     if let Some(ref disp) = state.volume.last_overdig {
+        let units = &state.project_settings.units;
         ui.separator();
         ui.strong(format!(
-            "Overdig/Underdig: {} vs {} (±{:.3} m, {:.1} ms)",
-            disp.actual_name, disp.design_name, disp.result.tolerance_m, disp.elapsed_ms
+            "Overdig/Underdig: {} vs {} (±{}, {:.1} ms)",
+            disp.actual_name,
+            disp.design_name,
+            units.format_length(disp.result.tolerance_m),
+            disp.elapsed_ms
         ));
         ui.small("Convention: dZ = Z_actual - Z_design (negative = Overdig, positive = Underdig)");
         show_overlap_warnings(ui, &disp.overlap_warnings);
@@ -698,7 +754,7 @@ fn show_overdig_tab(ui: &mut egui::Ui, state: &mut AppState, surf_options: &[(St
                         None => row.name.clone(),
                     };
                     ui.strong(header);
-                    show_overdig_metrics(ui, &format!("vol_od_row_{idx}"), &row.result);
+                    show_overdig_metrics(ui, &format!("vol_od_row_{idx}"), &row.result, units);
                 });
             }
             if disp.rows.len() > 1 {
@@ -713,16 +769,21 @@ fn show_overdig_tab(ui: &mut egui::Ui, state: &mut AppState, surf_options: &[(St
                         )
                     };
                     ui.strong(note);
-                    show_overdig_metrics(ui, "vol_od_total", &disp.result);
+                    show_overdig_metrics(ui, "vol_od_total", &disp.result, units);
                 });
             }
         } else {
-            show_overdig_metrics(ui, "vol_overdig_result", &disp.result);
+            show_overdig_metrics(ui, "vol_overdig_result", &disp.result, units);
         }
     }
 }
 
-fn show_overdig_metrics(ui: &mut egui::Ui, grid_id: &str, r: &OverdigGeomResult) {
+fn show_overdig_metrics(
+    ui: &mut egui::Ui,
+    grid_id: &str,
+    r: &OverdigGeomResult,
+    units: &UnitSettings,
+) {
     Grid::new(grid_id)
         .num_columns(2)
         .striped(true)
@@ -731,50 +792,51 @@ fn show_overdig_metrics(ui: &mut egui::Ui, grid_id: &str, r: &OverdigGeomResult)
             metric_row(
                 ui,
                 "Overdig Vol (dZ < -τ)",
-                &format!("{:.3} BCM", r.overdig_volume_bcm),
+                &units.format_volume(r.overdig_volume_bcm),
             );
             metric_row(
                 ui,
                 "Overdig Excess (> τ)",
-                &format!("{:.3} BCM", r.overdig_excess_beyond_tol_bcm),
+                &units.format_volume(r.overdig_excess_beyond_tol_bcm),
             );
-            metric_row(ui, "Overdig Area", &format!("{:.2} m²", r.overdig_area_m2));
+            metric_row(ui, "Overdig Area", &units.format_area(r.overdig_area_m2));
             metric_row(
                 ui,
                 "On-Grade Area (|dZ| ≤ τ)",
-                &format!("{:.2} m²", r.on_grade_area_m2),
+                &units.format_area(r.on_grade_area_m2),
             );
             metric_row(
                 ui,
                 "On-Grade Net Vol",
-                &format!("{:+.3} BCM", r.on_grade_net_volume_bcm),
+                &units.format_volume_signed(r.on_grade_net_volume_bcm),
             );
             metric_row(
                 ui,
                 "Underdig Vol (dZ > +τ)",
-                &format!("{:.3} BCM", r.underdig_volume_bcm),
+                &units.format_volume(r.underdig_volume_bcm),
             );
             metric_row(
                 ui,
                 "Underdig Excess (> τ)",
-                &format!("{:.3} BCM", r.underdig_excess_beyond_tol_bcm),
+                &units.format_volume(r.underdig_excess_beyond_tol_bcm),
             );
-            metric_row(
-                ui,
-                "Underdig Area",
-                &format!("{:.2} m²", r.underdig_area_m2),
-            );
-            metric_row(ui, "Covered Area", &format!("{:.2} m²", r.covered_area_m2));
+            metric_row(ui, "Underdig Area", &units.format_area(r.underdig_area_m2));
+            metric_row(ui, "Covered Area", &units.format_area(r.covered_area_m2));
             metric_row(
                 ui,
                 "Uncovered Area",
-                &format!("{:.2} m²", r.uncovered_area_m2),
+                &units.format_area(r.uncovered_area_m2),
             );
             if let (Some(lo), Some(hi), Some(mean)) = (r.min_dz_m, r.max_dz_m, r.mean_dz_m) {
                 metric_row(
                     ui,
                     "dZ Min / Mean / Max",
-                    &format!("{lo:+.3} / {mean:+.3} / {hi:+.3} m"),
+                    &format!(
+                        "{} / {} / {}",
+                        units.format_length_signed(lo),
+                        units.format_length_signed(mean),
+                        units.format_length_signed(hi),
+                    ),
                 );
             }
         });

@@ -390,9 +390,9 @@ fn save_load_havex_project_and_exports_via_worker_with_cancel() {
         "save error: {:?}",
         state.last_error
     );
-    assert!(project_dir.join("project.json").exists());
+    assert!(project_dir.join(".havex/project.json").exists());
     assert!(project_dir
-        .join("diagnostics/last_import_report.json")
+        .join(".havex/diagnostics/last_import_report.json")
         .exists());
 
     // 2. Load .havex/ project into a clean AppState via background worker
@@ -511,6 +511,263 @@ fn save_load_havex_project_and_exports_via_worker_with_cancel() {
     state.cancel_active_job();
     poll_until_idle(&mut state);
     assert!(state.status_message.contains("cancelled"));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn project_settings_roundtrip_and_mining_defaults() {
+    use havex_domain::{
+        CrsInfo, CsvDelimiter, DefaultContourDxfMode, DefaultSectionDxfMode, ProjectSettings,
+        SlopeFormat, UnitSettings,
+    };
+
+    let tmp = unique_temp_dir("project_settings");
+    let proj_dir = tmp.join("settings_pit.havex");
+
+    let mut state = AppState::new();
+    let mut settings = ProjectSettings::default();
+    settings.info.site_name = "Pit Utara".to_string();
+    settings.info.description = "Imperial QA test".to_string();
+    settings.info.lock_project_origin = true;
+    settings.units = UnitSettings::imperial_us();
+    settings.units.slope = SlopeFormat::Percent;
+    settings.mining_defaults.coal_sg = 1.35;
+    settings.mining_defaults.coal_recovery = 0.92;
+    settings.mining_defaults.coal_cot_m = 0.45;
+    settings.mining_defaults.overdig_tolerance_m = 0.25;
+    settings.export.csv_delimiter = CsvDelimiter::Semicolon;
+    settings.export.csv_decimals = 2;
+    settings.export.dxf_contour_mode = DefaultContourDxfMode::Polyline3D;
+    settings.export.dxf_section_mode = DefaultSectionDxfMode::Utm3D;
+    settings.export.dxf_decimals = 7;
+
+    let crs = CrsInfo {
+        epsg: Some(32750),
+        name: "WGS 84 / UTM zone 50S".to_string(),
+    };
+    let origin = [500_000.0, 9_800_000.0, 100.0];
+
+    state
+        .apply_project_settings(
+            "Settings Pit".to_string(),
+            crs.clone(),
+            Some(origin),
+            settings.clone(),
+            true,
+        )
+        .unwrap();
+
+    // New seam row picks up mining_defaults
+    state.add_sr_seam_row();
+    assert_eq!(state.volume.sr_seams.len(), 1);
+    assert!((state.volume.sr_seams[0].sg - 1.35).abs() < 1e-12);
+    assert!((state.volume.sr_seams[0].recovery - 0.92).abs() < 1e-12);
+    assert!((state.volume.sr_seams[0].cot_m - 0.45).abs() < 1e-12);
+    assert!((state.volume.overdig_tolerance_m - 0.25).abs() < 1e-12);
+
+    // Save & reload .havex project
+    state.dispatch_save_project(proj_dir.clone());
+    poll_until_idle(&mut state);
+    assert!(state.last_error.is_none());
+
+    let mut reloaded = AppState::new();
+    reloaded.dispatch_load_project(proj_dir.clone());
+    poll_until_idle(&mut reloaded);
+    assert!(reloaded.last_error.is_none());
+
+    assert_eq!(reloaded.project_crs, crs);
+    assert_eq!(reloaded.project_origin, Some(origin));
+    assert_eq!(reloaded.project_settings, settings.sanitized());
+    assert!((reloaded.volume.overdig_tolerance_m - 0.25).abs() < 1e-12);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn project_storage_ui_t8_t9_readonly_export_routing_conflict_and_init() {
+    use havex_app::state::AppError;
+    use havex_app::worker::ExternalTargetRef;
+    use havex_domain::{AssetOrigin, ExternalLinkStatus, ProjectMode};
+    use havex_io::{AdoptTargetFolder, ExportCategory, IoError, ProjectOpenKind};
+
+    let tmp = unique_temp_dir("ps_v2_ui");
+    let plain_dir = tmp.join("plain_folder");
+    let mns_dir = tmp.join("minescape_sidecar");
+    let ext_dir = tmp.join("external_files");
+    std::fs::create_dir_all(&plain_dir).unwrap();
+    std::fs::create_dir_all(&mns_dir).unwrap();
+    std::fs::create_dir_all(&ext_dir).unwrap();
+
+    // --- T9: UninitializedFolder -> Cancel keeps Standalone & creates zero .havex/ ---
+    let mut state = AppState::new();
+    assert_eq!(state.resolve_export_directory(ExportCategory::CadDxf), None);
+    let kind = state.open_project_folder(plain_dir.clone());
+    assert_eq!(kind, ProjectOpenKind::UninitializedFolder);
+    assert!(state.init_project_modal.is_some());
+    assert!(!state.is_project_mode());
+
+    state.cancel_initialize_project_folder();
+    assert!(state.init_project_modal.is_none());
+    assert!(!state.is_project_mode());
+    assert!(!plain_dir.join(".havex").exists());
+
+    // --- T3/T9: MinescapeSidecarNew opens non-destructively without creating .havex/ ---
+    std::fs::write(
+        mns_dir.join(".mnsproject"),
+        "MNS_DESCRIPTION = \"Pit 8 Test\"\nMNS_ORIGINX = 422857\nMNS_ORIGINY = 9693835\nMNS_ORIGINZ = 0\nMNS_DGNUNIT = \"Metres\"\n",
+    )
+    .unwrap();
+    let mns_kind = state.open_project_folder(mns_dir.clone());
+    assert_eq!(mns_kind, ProjectOpenKind::MinescapeSidecarNew);
+    poll_until_idle(&mut state);
+    assert!(state.last_error.is_none());
+    assert_eq!(state.project_mode, ProjectMode::MinescapeSidecar);
+    assert_eq!(state.project_origin, Some([422_857.0, 9_693_835.0, 0.0]));
+    assert!(!mns_dir.join(".havex").exists());
+
+    // --- T8: Export routing creates exports/ and reports/ on-demand in Project Mode ---
+    let dxf_dir = state
+        .resolve_export_directory(ExportCategory::CadDxf)
+        .expect("exports dir in project mode");
+    let rpt_dir = state
+        .resolve_export_directory(ExportCategory::ReportCsvOrExcel)
+        .expect("reports dir in project mode");
+    assert_eq!(dxf_dir, mns_dir.join("exports"));
+    assert_eq!(rpt_dir, mns_dir.join("reports"));
+    assert!(dxf_dir.is_dir());
+    assert!(rpt_dir.is_dir());
+
+    // --- T8: External asset is Read-Only by default; save blocked until Unlock or Import ---
+    let ext_file = ext_dir.join("pit_external.dgn");
+    std::fs::write(&ext_file, b"original-dgn-bytes").unwrap();
+    let surf_id = state
+        .add_surface_tin(
+            "ExtTopo",
+            make_flat_tin(UTM_E, UTM_N, 50.0, 50.0, 100.0),
+            Some(ext_file.clone()),
+        )
+        .unwrap();
+    assert!(state.surfaces[0].is_external());
+    assert!(!state.surfaces[0].is_writable());
+    assert_eq!(state.external_links.len(), 1);
+    assert!(matches!(
+        state.external_links[0].origin,
+        AssetOrigin::External {
+            writable_unlocked: false,
+            ..
+        }
+    ));
+
+    // Attempt save while Read-Only -> must fail with ReadOnlyExternalAsset and open modal
+    let blocked = state.dispatch_save_design_bytes(
+        Some(surf_id.clone()),
+        ext_file.clone(),
+        b"attempt-overwrite".to_vec(),
+    );
+    assert!(matches!(
+        blocked,
+        Err(AppError::Io(IoError::ReadOnlyExternalAsset { .. }))
+    ));
+    assert!(state.readonly_save_modal.is_some());
+    assert_eq!(std::fs::read(&ext_file).unwrap(), b"original-dgn-bytes");
+
+    // Unlock via explicit confirmation -> now writable
+    state.resolve_readonly_save_unlock().unwrap();
+    assert!(state.unlock_external_modal.is_some());
+    assert!(state.confirm_unlock_external_asset());
+    assert!(state.surfaces[0].is_writable());
+
+    // External modification triggers ExternalModificationConflict modal (3 choices)
+    std::fs::write(&ext_file, b"modified-by-minescape").unwrap();
+    state
+        .dispatch_save_design_bytes(
+            Some(surf_id.clone()),
+            ext_file.clone(),
+            b"havex-new-design".to_vec(),
+        )
+        .unwrap();
+    poll_until_idle(&mut state);
+    assert!(state.dgn_conflict_modal.is_some());
+    assert_eq!(std::fs::read(&ext_file).unwrap(), b"modified-by-minescape");
+
+    // Resolve conflict via Overwrite (Create Backup First)
+    state.resolve_dgn_conflict_overwrite_with_backup().unwrap();
+    poll_until_idle(&mut state);
+    assert!(state.last_error.is_none());
+    assert_eq!(std::fs::read(&ext_file).unwrap(), b"havex-new-design");
+    let backup_dir = mns_dir.join(".havex").join("backups");
+    assert!(backup_dir.is_dir());
+    let backup_count = std::fs::read_dir(&backup_dir).unwrap().count();
+    assert_eq!(backup_count, 1);
+
+    // Trigger conflict again -> resolve via Save As Copy to designs/
+    std::fs::write(&ext_file, b"modified-again-outside").unwrap();
+    state
+        .dispatch_save_design_bytes(
+            Some(surf_id.clone()),
+            ext_file.clone(),
+            b"havex-copy-payload".to_vec(),
+        )
+        .unwrap();
+    poll_until_idle(&mut state);
+    assert!(state.dgn_conflict_modal.is_some());
+    state.resolve_dgn_conflict_save_copy_to_designs().unwrap();
+    poll_until_idle(&mut state);
+    assert!(state.last_error.is_none());
+    assert!(!state.surfaces[0].is_external());
+    assert!(matches!(
+        state.surfaces[0].source_origin,
+        Some(AssetOrigin::Internal { .. })
+    ));
+
+    // Adopt another external file into project -> converts to Internal & keeps external_links External-only
+    let ext_file2 = ext_dir.join("survey_raw.dxf");
+    std::fs::write(&ext_file2, b"0\nEOF\n").unwrap();
+    let surf2_id = state
+        .add_surface_tin(
+            "ExtSurvey",
+            make_flat_tin(UTM_E, UTM_N, 40.0, 40.0, 95.0),
+            Some(ext_file2.clone()),
+        )
+        .unwrap();
+    state
+        .open_adopt_asset_modal(ExternalTargetRef::Surface(surf2_id.clone()))
+        .unwrap();
+    if let Some(modal) = state.adopt_asset_modal.as_mut() {
+        modal.target_folder = AdoptTargetFolder::Imports;
+        modal.subfolder = "2026-12".to_string();
+    }
+    state.confirm_adopt_external_asset().unwrap();
+    poll_until_idle(&mut state);
+    assert!(state.last_error.is_none());
+    assert_eq!(
+        state.surfaces[1].source_origin,
+        Some(AssetOrigin::Internal {
+            rel_path: "imports/2026-12/survey_raw.dxf".to_string()
+        })
+    );
+    assert!(mns_dir.join("imports/2026-12/survey_raw.dxf").is_file());
+
+    // Review 1 invariant: project.external_links contains ONLY AssetOrigin::External
+    let bundle = state.build_project_bundle(None);
+    assert!(bundle
+        .project
+        .external_links
+        .iter()
+        .all(|l| matches!(l.origin, AssetOrigin::External { .. })));
+
+    // Missing link & Relink test
+    let relink_src = ext_dir.join("moved_topo.dgn");
+    std::fs::write(&relink_src, b"relinked").unwrap();
+    let link_id = state.external_links[0].id.clone();
+    state
+        .relink_external_asset(ExternalTargetRef::ExternalLink(link_id.clone()), relink_src)
+        .unwrap();
+    assert_eq!(
+        state.external_link_status(&link_id),
+        ExternalLinkStatus::Available
+    );
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

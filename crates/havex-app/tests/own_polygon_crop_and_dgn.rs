@@ -754,3 +754,67 @@ fn drag_and_drop_dgn_opens_import_group_and_dxf_prompts_target_group() {
     let _ = fs::remove_file(&dxf_path_1);
     let _ = fs::remove_file(&dxf_path_2);
 }
+
+#[test]
+fn layer_tree_groups_and_items_are_always_sorted_ascending() {
+    let dxf_path = temp_test_path("sort_asc_cad.dxf");
+    write_surface_with_embedded_polygons_dxf(&dxf_path, 500_000.0, 9_800_000.0);
+
+    let mut state = AppState::new();
+    // Create CAD groups out of order (mixed case)
+    state.create_cad_group("Zeta_Group").unwrap();
+    state.create_cad_group("alpha_group").unwrap();
+    state.create_cad_group("Mid_Group").unwrap();
+    state
+        .import_cad_file_into_group(&dxf_path, Some("Mid_Group"))
+        .unwrap();
+
+    let cad_groups = state.ordered_cad_groups();
+    let cad_group_names: Vec<&str> = cad_groups.iter().map(|(g, _)| g.as_str()).collect();
+    assert_eq!(
+        cad_group_names,
+        vec!["alpha_group", "Mid_Group", "Zeta_Group"]
+    );
+
+    let mid_indices = &cad_groups[1].1;
+    let mid_layer_names: Vec<&str> = mid_indices
+        .iter()
+        .map(|&i| state.boundaries[i].name.as_str())
+        .collect();
+    let mut expected_layers = mid_layer_names.clone();
+    expected_layers.sort_by_key(|s| s.to_ascii_lowercase());
+    assert_eq!(mid_layer_names, expected_layers);
+
+    // Create Surface groups and surfaces out of order
+    let cad_id = state
+        .boundaries
+        .iter()
+        .find(|b| b.name == "TOPO")
+        .unwrap()
+        .id
+        .clone();
+    state.create_surface_group("Surf_Z").unwrap();
+    state.create_surface_group("surf_a").unwrap();
+    state
+        .build_surface_from_cad_layer_with_options(&cad_id, "TOPO_Z", "Surf_M")
+        .unwrap();
+    state
+        .build_surface_from_cad_layer_with_options(&cad_id, "topo_a", "Surf_M")
+        .unwrap();
+    state
+        .build_surface_from_cad_layer_with_options(&cad_id, "TOPO_M", "Surf_M")
+        .unwrap();
+
+    let surf_groups = state.ordered_surface_groups();
+    let surf_group_names: Vec<&str> = surf_groups.iter().map(|(g, _)| g.as_str()).collect();
+    assert_eq!(surf_group_names, vec!["surf_a", "Surf_M", "Surf_Z"]);
+
+    let surf_m_names: Vec<&str> = surf_groups[1]
+        .1
+        .iter()
+        .map(|&i| state.surfaces[i].name.as_str())
+        .collect();
+    assert_eq!(surf_m_names, vec!["topo_a", "TOPO_M", "TOPO_Z"]);
+
+    let _ = fs::remove_file(&dxf_path);
+}

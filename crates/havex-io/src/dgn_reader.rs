@@ -22,8 +22,10 @@ pub const MINCOM_DGN_SIGNATURE: &[u8] = b"MINCOM DESIGN FILE";
 
 const HEADER_SIGNATURE_OFFSET: usize = 0x3c;
 const HEADER_DIR_SECTORS_OFFSET: usize = 0x10;
-const HEADER_PAGE_SIZE_OFFSET: usize = 0x14;
+const HEADER_DIR_OFFSET: usize = 0x14;
 const DIR_SECTOR_BYTES: usize = 512;
+const MIN_DIR_OFFSET: usize = 512;
+const DEFAULT_INDEX_BLOCK_SIZE: usize = 2048;
 const ORIGIN_RECORD_TAG: u8 = 0x81;
 const ORIGIN_OFFSET_IN_RECORD: usize = 0x5f;
 const LAYER_RECORD_TAG: u8 = 0x86;
@@ -130,31 +132,40 @@ fn parse_directory(data: &[u8]) -> Result<Vec<RecordSlice>, IoError> {
         ));
     }
 
-    let page_size = read_u32_le(data, HEADER_PAGE_SIZE_OFFSET)
-        .ok_or_else(|| IoError::InvalidDgn("missing page size in header".to_string()))?
+    let dir_offset = read_u32_le(data, HEADER_DIR_OFFSET)
+        .ok_or_else(|| IoError::InvalidDgn("missing directory offset in header".to_string()))?
         as usize;
-    if !(512..=65536).contains(&page_size) || data.len() < page_size * 2 {
+    if dir_offset < MIN_DIR_OFFSET || dir_offset.saturating_add(4) > data.len() {
         return Err(IoError::InvalidDgn(format!(
-            "invalid page size {page_size} for file length {}",
+            "invalid directory offset {dir_offset} for file length {}",
             data.len()
         )));
     }
 
-    // Directory pointer table starts at `page_size` and lists u32 index-block offsets
+    // Small/fresh files place the directory pointer table at page 1 (offset == page size,
+    // typically 2048 bytes). Larger/edited files relocate the table to a higher byte offset
+    // while keeping 2048-byte index blocks.
+    let index_block_size = if (512..=65536).contains(&dir_offset) && dir_offset.is_power_of_two() {
+        dir_offset
+    } else {
+        DEFAULT_INDEX_BLOCK_SIZE
+    };
+
+    // Directory pointer table starts at `dir_offset` and lists u32 index-block offsets
     // terminated by 0. Header offset 0x10 stores the table size in 512-byte sectors
     // (small files fit in 1 sector; large files span multiple pages). Fall back to one
-    // page when the field is 0.
+    // index block when the field is 0.
     let dir_sectors = read_u32_le(data, HEADER_DIR_SECTORS_OFFSET).unwrap_or(0) as usize;
     let dir_bytes = if dir_sectors > 0 {
         dir_sectors.saturating_mul(DIR_SECTOR_BYTES)
     } else {
-        page_size
+        index_block_size
     };
-    let mut dir_end = page_size.saturating_add(dir_bytes).min(data.len());
+    let mut dir_end = dir_offset.saturating_add(dir_bytes).min(data.len());
 
     let mut index_blocks = Vec::new();
     let mut seen_blocks = HashSet::new();
-    let mut off = page_size;
+    let mut off = dir_offset;
     while off + 4 <= dir_end {
         let blk = read_u32_le(data, off).unwrap_or(0) as usize;
         if blk == 0 {
@@ -166,7 +177,7 @@ fn parse_directory(data: &[u8]) -> Result<Vec<RecordSlice>, IoError> {
                 data.len()
             )));
         }
-        if blk > page_size && blk < dir_end {
+        if blk > dir_offset && blk < dir_end {
             dir_end = blk;
         }
         if seen_blocks.insert(blk) {
@@ -175,16 +186,23 @@ fn parse_directory(data: &[u8]) -> Result<Vec<RecordSlice>, IoError> {
         off += 4;
     }
 
-    let max_entries = (page_size.saturating_sub(8)) / 16;
+    let mut sorted_blocks = index_blocks.clone();
+    sorted_blocks.sort_unstable();
+
     let mut records = Vec::new();
     let mut seen_offsets = HashSet::new();
 
     for blk in index_blocks {
+        let next_idx = sorted_blocks.partition_point(|&b| b <= blk);
+        let next_blk = sorted_blocks.get(next_idx).copied().unwrap_or(data.len());
+        let blk_end = blk
+            .saturating_add(index_block_size)
+            .min(next_blk)
+            .min(data.len());
+        let max_entries = blk_end.saturating_sub(blk + 8) / 16;
+
         for slot in 0..max_entries {
             let entry_off = blk + 8 + slot * 16;
-            if entry_off + 16 > data.len() {
-                break;
-            }
             let rec_off = read_u32_le(data, entry_off).unwrap_or(0) as usize;
             let rec_len = read_u32_le(data, entry_off + 4).unwrap_or(0) as usize;
             if rec_off == 0 || rec_len == 0 {

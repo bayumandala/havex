@@ -1,8 +1,9 @@
 use crate::state::{
     AppState, GroupDomain, InteractionMode, LowerPaneTab, SelectedTreeItem, SurfaceColorChoice,
 };
+use crate::worker::ExternalTargetRef;
 use egui::{Color32, RichText, Sense, Vec2 as EguiVec2};
-use havex_domain::BoundarySelection;
+use havex_domain::{AssetOrigin, BoundarySelection, ExternalLinkStatus};
 use havex_io::LineTypePattern;
 use havex_render::ShadingMode;
 
@@ -15,6 +16,110 @@ pub struct LayerTreeAction {
     pub import_cad_group_dgn: bool,
     /// Right-click a CAD group -> `Import Layer` (opens `.dgn` / `.dxf` file picker into this group).
     pub import_cad_layer_into_group: Option<String>,
+    /// Right-click an `[External]` item -> `Relink File...` (opens OS file picker deferred by 1 frame).
+    pub relink_external_target: Option<ExternalTargetRef>,
+}
+
+/// Draw a tiny vector padlock icon (closed = Read-Only, open = Unlocked) with zero emoji dependency.
+fn paint_lock_icon(ui: &mut egui::Ui, locked: bool, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(EguiVec2::new(11.0, 12.0), Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let p = ui.painter();
+    let stroke = egui::Stroke::new(1.1, color);
+    // Padlock body (lower half)
+    let body = egui::Rect::from_min_max(
+        egui::pos2(rect.left() + 1.5, rect.center().y),
+        egui::pos2(rect.right() - 1.5, rect.bottom() - 1.0),
+    );
+    p.rect_stroke(body, 1.2, stroke, egui::StrokeKind::Inside);
+    // Shackle (upper arch)
+    let cx = rect.center().x;
+    let top_y = rect.top() + 1.5;
+    let mid_y = body.top();
+    let half_w = 2.4;
+    p.line_segment(
+        [
+            egui::pos2(cx - half_w, mid_y),
+            egui::pos2(cx - half_w, top_y + 1.5),
+        ],
+        stroke,
+    );
+    p.line_segment(
+        [
+            egui::pos2(cx - half_w, top_y + 1.5),
+            egui::pos2(cx + half_w, top_y + 1.5),
+        ],
+        stroke,
+    );
+    if locked {
+        p.line_segment(
+            [
+                egui::pos2(cx + half_w, top_y + 1.5),
+                egui::pos2(cx + half_w, mid_y),
+            ],
+            stroke,
+        );
+    } else {
+        p.line_segment(
+            [
+                egui::pos2(cx + half_w, top_y + 1.5),
+                egui::pos2(cx + half_w, top_y + 3.2),
+            ],
+            stroke,
+        );
+    }
+}
+
+/// Render the `[External]` / `[External · Missing]` badge beside a Layer Tree item.
+fn paint_external_badge(
+    ui: &mut egui::Ui,
+    source_origin: Option<&AssetOrigin>,
+    source_status: ExternalLinkStatus,
+) {
+    let Some(AssetOrigin::External {
+        abs_path,
+        writable_unlocked,
+        ..
+    }) = source_origin
+    else {
+        return;
+    };
+
+    if source_status == ExternalLinkStatus::Missing {
+        let warn_color = Color32::from_rgb(245, 145, 65);
+        ui.label(
+            RichText::new("[External · Missing]")
+                .font(crate::theme::font_mono(crate::theme::SIZE_MICRO))
+                .color(warn_color),
+        )
+        .on_hover_text(format!(
+            "External file not found on disk:\n{abs_path}\nRight-click -> Relink File..."
+        ));
+    } else if *writable_unlocked {
+        let unlocked_color = Color32::from_rgb(240, 175, 75);
+        paint_lock_icon(ui, false, unlocked_color);
+        ui.label(
+            RichText::new("[External · Unlocked]")
+                .font(crate::theme::font_mono(crate::theme::SIZE_MICRO))
+                .color(unlocked_color),
+        )
+        .on_hover_text(format!(
+            "External file unlocked for in-place editing:\n{abs_path}\nSave will write directly to this external path."
+        ));
+    } else {
+        let ro_color = Color32::from_rgb(215, 180, 110);
+        paint_lock_icon(ui, true, ro_color);
+        ui.label(
+            RichText::new("[External]")
+                .font(crate::theme::font_mono(crate::theme::SIZE_MICRO))
+                .color(ro_color),
+        )
+        .on_hover_text(format!(
+            "External file (Read-Only by default):\n{abs_path}\nRight-click to Import into Project or Unlock Edit In-Place."
+        ));
+    }
 }
 
 fn color32_from_rgba_f32(rgba: [f32; 4]) -> Color32 {
@@ -105,44 +210,40 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
         || !state.cad_groups.is_empty()
         || !state.surface_groups.is_empty();
     let total_vram_mb = state.total_resident_vram_bytes() as f64 / (1024.0 * 1024.0);
-    let layer_tree_font_size = ui
-        .style()
-        .text_styles
-        .get(&egui::TextStyle::Button)
-        .or_else(|| ui.style().text_styles.get(&egui::TextStyle::Body))
-        .map_or(12.5, |f| f.size);
+    let layer_tree_font_size = crate::theme::SIZE_DATA;
 
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.label(
-            RichText::new(format!(
-                "CAD: {} ({}) | Surf: {} ({}) | VRAM: {:.1} MB",
-                file_groups.len(),
-                state.boundaries.len(),
-                surface_groups.len(),
-                state.surfaces.len(),
-                total_vram_mb
-            ))
-            .size(layer_tree_font_size),
+            crate::theme::text_mono(
+                format!(
+                    "CAD: {} ({}) | Surf: {} ({}) | VRAM: {:.1} MB",
+                    file_groups.len(),
+                    state.boundaries.len(),
+                    surface_groups.len(),
+                    state.surfaces.len(),
+                    total_vram_mb
+                ),
+                layer_tree_font_size,
+            )
+            .color(crate::theme::TEXT_SECONDARY),
         );
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui
-                .add_enabled(has_data, egui::Button::new("Unload").small())
-                .on_hover_text("Unload all CAD layers and surfaces")
-                .clicked()
-            {
-                state.unload_all();
-            }
-            if ui
-                .add_enabled(
-                    !state.surfaces.is_empty(),
-                    egui::Button::new("Free VRAM").small(),
-                )
-                .on_hover_text("Evict hidden surface meshes from GPU VRAM")
-                .clicked()
-            {
-                action.evict_hidden = true;
-            }
-        });
+        if ui
+            .add_enabled(
+                !state.surfaces.is_empty(),
+                egui::Button::new("Free VRAM").small(),
+            )
+            .on_hover_text("Evict hidden surface meshes from GPU VRAM")
+            .clicked()
+        {
+            action.evict_hidden = true;
+        }
+        if ui
+            .add_enabled(has_data, egui::Button::new("Unload").small())
+            .on_hover_text("Unload all CAD layers and surfaces")
+            .clicked()
+        {
+            state.unload_all();
+        }
     });
     ui.separator();
 
@@ -161,8 +262,13 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
     let mut build_surface_cad_id: Option<String> = None;
     let mut pick_boundary_target: Option<String> = None;
     let mut extract_own_polygons_target: Option<String> = None;
+    let mut adopt_external_target: Option<ExternalTargetRef> = None;
+    let mut toggle_unlock_external_target: Option<ExternalTargetRef> = None;
+    let mut save_dgn_boundary_id: Option<String> = None;
     let mut commit_pick = false;
     let mut cancel_pick = false;
+    let in_project_mode = state.is_project_mode();
+    let worker_busy = state.worker.is_busy();
 
     let available_h = ui.available_height().max(120.0);
     let splitter_h = 8.0_f32;
@@ -178,7 +284,7 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
     // -------------------------------------------------------------------------
     // Upper Pane: Compact 2-Group Layer Tree
     // -------------------------------------------------------------------------
-    egui::ScrollArea::vertical()
+    egui::ScrollArea::both()
         .id_salt("layer_tree_scroll")
         .min_scrolled_height(tree_h)
         .max_height(tree_h)
@@ -191,14 +297,14 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
             spacing.button_padding = EguiVec2::new(2.0, 0.0);
             spacing.indent = 12.0;
             spacing.icon_width = 12.0;
-            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+            // Extend text instead of truncating so ScrollArea::both can scroll full layer names.
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
 
             // Group 1: CAD Layers (Group -> Sub-layers)
-            let cad_header = egui::CollapsingHeader::new(
-                RichText::new(format!("CAD Layers ({})", state.boundaries.len()))
-                    .strong()
-                    .size(tree_font_size),
-            )
+            let cad_header = egui::CollapsingHeader::new(crate::theme::text_ui_medium(
+                format!("CAD Layers ({})", state.boundaries.len()),
+                crate::theme::SIZE_UI,
+            ))
             .id_salt("group_cad_layers")
             .default_open(true)
             .show(ui, |ui| {
@@ -227,7 +333,8 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
                                 true,
                             );
 
-                        let header_resp = ui.horizontal(|ui| {
+                        let mut group_label_text_x = ui.cursor().min.x;
+                        let _header_resp = ui.horizontal(|ui| {
                             let toggle_lbl = if cstate.is_open() { "▾" } else { "▸" };
                             if ui.small_button(toggle_lbl).clicked() {
                                 cstate.toggle(ui);
@@ -248,14 +355,49 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
                                     }
                                 }
                             }
-                            let lbl_resp = ui.selectable_label(
-                                group_selected,
-                                RichText::new(group_name).strong().size(tree_font_size),
-                            );
+                            let lbl_resp = ui
+                                .selectable_label(
+                                    group_selected,
+                                    crate::theme::text_ui_medium(
+                                        group_name.as_str(),
+                                        crate::theme::SIZE_UI,
+                                    ),
+                                )
+                                .on_hover_text(group_name.as_str());
+                            group_label_text_x =
+                                lbl_resp.rect.min.x + ui.spacing().button_padding.x;
                             if lbl_resp.clicked() {
                                 state.selected_tree_item =
                                     Some(SelectedTreeItem::CadFile(group_name.clone()));
                             }
+                            let group_ext_info: Option<(AssetOrigin, ExternalLinkStatus)> = {
+                                let mut found: Option<(AssetOrigin, ExternalLinkStatus)> = None;
+                                for &i in member_indices {
+                                    if let Some(b) = state.boundaries.get(i) {
+                                        if let Some(ref orig) = b.source_origin {
+                                            if matches!(orig, AssetOrigin::External { .. }) {
+                                                match &found {
+                                                    None => {
+                                                        found =
+                                                            Some((orig.clone(), b.source_status));
+                                                    }
+                                                    Some((_, st))
+                                                        if *st != ExternalLinkStatus::Missing
+                                                            && b.source_status
+                                                                == ExternalLinkStatus::Missing =>
+                                                    {
+                                                        found =
+                                                            Some((orig.clone(), b.source_status));
+                                                    }
+                                                    _ => {}
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                found
+                            };
+
                             lbl_resp.context_menu(|ui| {
                                 if ui.button("Import Layer...").clicked() {
                                     action.import_cad_layer_into_group = Some(group_name.clone());
@@ -266,78 +408,196 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
                                         Some((GroupDomain::Cad, group_name.clone()));
                                     ui.close();
                                 }
+                                if let Some((ref ext_orig, ext_status)) = group_ext_info {
+                                    ui.separator();
+                                    let is_missing = ext_status == ExternalLinkStatus::Missing;
+                                    let is_unlocked = matches!(
+                                        ext_orig,
+                                        AssetOrigin::External {
+                                            writable_unlocked: true,
+                                            ..
+                                        }
+                                    );
+                                    if ui
+                                        .add_enabled(
+                                            !worker_busy && in_project_mode && !is_missing,
+                                            egui::Button::new("Import / Save As into Project..."),
+                                        )
+                                        .clicked()
+                                    {
+                                        adopt_external_target =
+                                            Some(ExternalTargetRef::CadGroup(group_name.clone()));
+                                        ui.close();
+                                    }
+                                    let unlock_lbl = if is_unlocked {
+                                        "Lock Read-Only"
+                                    } else {
+                                        "Unlock Edit In-Place..."
+                                    };
+                                    if ui.button(unlock_lbl).clicked() {
+                                        toggle_unlock_external_target =
+                                            Some(ExternalTargetRef::CadGroup(group_name.clone()));
+                                        ui.close();
+                                    }
+                                    if ui.button("Relink File...").clicked() {
+                                        action.relink_external_target =
+                                            Some(ExternalTargetRef::CadGroup(group_name.clone()));
+                                        ui.close();
+                                    }
+                                }
                                 ui.separator();
                                 if ui.button("Remove Group").clicked() {
                                     unload_file_groups.push(group_name.clone());
                                     ui.close();
                                 }
                             });
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    ui.label(
-                                        RichText::new(format!("{}L", member_indices.len()))
-                                            .size(tree_font_size)
-                                            .weak(),
-                                    );
-                                },
+                            if let Some((ref ext_orig, ext_status)) = group_ext_info {
+                                paint_external_badge(ui, Some(ext_orig), ext_status);
+                            }
+                            ui.label(
+                                crate::theme::text_mono(
+                                    format!("{}L", member_indices.len()),
+                                    crate::theme::SIZE_MICRO,
+                                )
+                                .color(crate::theme::TEXT_MUTED),
                             );
                         });
 
-                        cstate.show_body_indented(&header_resp.response, ui, |ui| {
-                            if member_indices.is_empty() {
-                                ui.weak("Empty group. Right-click group to Import Layer.");
-                            }
-                            for &idx in member_indices {
-                                let Some(bnd) = state.boundaries.get_mut(idx) else {
-                                    continue;
-                                };
-                                let bnd_id = bnd.id.clone();
-                                let is_sel = matches!(
-                                    &state.selected_tree_item,
-                                    Some(SelectedTreeItem::CadLayer(id)) if id == &bnd_id
-                                );
-                                let can_build = bnd.can_build_surface();
-                                let has_surface = bnd.built_surface_id.is_some();
+                        cstate.show_body_unindented(ui, |ui| {
+                            let mut body_rect = ui.available_rect_before_wrap();
+                            body_rect.min.x = group_label_text_x.clamp(
+                                body_rect.min.x,
+                                (body_rect.max.x - 24.0).max(body_rect.min.x),
+                            );
+                            ui.scope_builder(egui::UiBuilder::new().max_rect(body_rect), |ui| {
+                                if member_indices.is_empty() {
+                                    ui.weak("Empty group. Right-click group to Import Layer.");
+                                }
+                                for &idx in member_indices {
+                                    let Some(bnd) = state.boundaries.get_mut(idx) else {
+                                        continue;
+                                    };
+                                    let bnd_id = bnd.id.clone();
+                                    let is_sel = matches!(
+                                        &state.selected_tree_item,
+                                        Some(SelectedTreeItem::CadLayer(id)) if id == &bnd_id
+                                    );
+                                    let can_build = bnd.can_build_surface();
+                                    let has_surface = bnd.built_surface_id.is_some();
+                                    let is_external = bnd.is_external();
+                                    let is_writable = bnd.is_writable();
+                                    let is_missing = bnd.is_missing();
+                                    let is_dgn_backed = bnd
+                                        .source_path
+                                        .as_deref()
+                                        .and_then(|p| p.extension())
+                                        .and_then(|e| e.to_str())
+                                        .is_some_and(|e| e.eq_ignore_ascii_case("dgn"));
+                                    let origin_clone = bnd.source_origin.clone();
+                                    let status_copy = bnd.source_status;
 
-                                ui.push_id(&bnd_id, |ui| {
-                                    ui.horizontal(|ui| {
-                                        if ui
-                                            .add(egui::Checkbox::without_text(&mut bnd.visible))
-                                            .changed()
-                                        {
-                                            dirty_boundary_vis_ids.push(bnd_id.clone());
-                                        }
-                                        paint_color_swatch(ui, bnd.color);
-                                        let lbl_resp = ui.selectable_label(
-                                            is_sel,
-                                            RichText::new(&bnd.name).size(tree_font_size),
-                                        );
-                                        if lbl_resp.clicked() {
-                                            state.selected_tree_item =
-                                                Some(SelectedTreeItem::CadLayer(bnd_id.clone()));
-                                        }
-                                        lbl_resp.context_menu(|ui| {
-                                            if can_build {
-                                                let tin_lbl = if has_surface {
-                                                    "Rebuild TIN Surface..."
-                                                } else {
-                                                    "Build TIN Surface..."
-                                                };
-                                                if ui.button(tin_lbl).clicked() {
-                                                    build_surface_cad_id = Some(bnd_id.clone());
+                                    ui.push_id(&bnd_id, |ui| {
+                                        ui.horizontal(|ui| {
+                                            if ui
+                                                .add(egui::Checkbox::without_text(&mut bnd.visible))
+                                                .changed()
+                                            {
+                                                dirty_boundary_vis_ids.push(bnd_id.clone());
+                                            }
+                                            paint_color_swatch(ui, bnd.color);
+                                            let lbl_resp = ui
+                                                .selectable_label(
+                                                    is_sel,
+                                                    crate::theme::text_mono(
+                                                        &bnd.name,
+                                                        tree_font_size,
+                                                    ),
+                                                )
+                                                .on_hover_text(&bnd.name);
+                                            if lbl_resp.clicked() {
+                                                state.selected_tree_item = Some(
+                                                    SelectedTreeItem::CadLayer(bnd_id.clone()),
+                                                );
+                                            }
+                                            lbl_resp.context_menu(|ui| {
+                                                if can_build {
+                                                    let tin_lbl = if has_surface {
+                                                        "Rebuild TIN Surface..."
+                                                    } else {
+                                                        "Build TIN Surface..."
+                                                    };
+                                                    if ui.button(tin_lbl).clicked() {
+                                                        build_surface_cad_id = Some(bnd_id.clone());
+                                                        ui.close();
+                                                    }
+                                                    ui.separator();
+                                                }
+                                                if is_dgn_backed {
+                                                    if ui
+                                                        .add_enabled(
+                                                            !worker_busy && !is_missing,
+                                                            egui::Button::new("Save Design (.dgn)"),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        save_dgn_boundary_id = Some(bnd_id.clone());
+                                                        ui.close();
+                                                    }
+                                                    ui.separator();
+                                                }
+                                                if is_external {
+                                                    if ui
+                                                        .add_enabled(
+                                                            !worker_busy
+                                                                && in_project_mode
+                                                                && !is_missing,
+                                                            egui::Button::new(
+                                                                "Import / Save As into Project...",
+                                                            ),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        adopt_external_target =
+                                                            Some(ExternalTargetRef::Boundary(
+                                                                bnd_id.clone(),
+                                                            ));
+                                                        ui.close();
+                                                    }
+                                                    let unlock_lbl = if is_writable {
+                                                        "Lock Read-Only"
+                                                    } else {
+                                                        "Unlock Edit In-Place..."
+                                                    };
+                                                    if ui.button(unlock_lbl).clicked() {
+                                                        toggle_unlock_external_target =
+                                                            Some(ExternalTargetRef::Boundary(
+                                                                bnd_id.clone(),
+                                                            ));
+                                                        ui.close();
+                                                    }
+                                                    if ui.button("Relink File...").clicked() {
+                                                        action.relink_external_target =
+                                                            Some(ExternalTargetRef::Boundary(
+                                                                bnd_id.clone(),
+                                                            ));
+                                                        ui.close();
+                                                    }
+                                                    ui.separator();
+                                                }
+                                                if ui.button("Remove Layer").clicked() {
+                                                    unload_boundary_ids.push(bnd_id.clone());
                                                     ui.close();
                                                 }
-                                                ui.separator();
-                                            }
-                                            if ui.button("Remove Layer").clicked() {
-                                                unload_boundary_ids.push(bnd_id.clone());
-                                                ui.close();
-                                            }
+                                            });
+                                            paint_external_badge(
+                                                ui,
+                                                origin_clone.as_ref(),
+                                                status_copy,
+                                            );
                                         });
                                     });
-                                });
-                            }
+                                }
+                            });
                         });
                     });
                 }
@@ -356,91 +616,102 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
             ui.add_space(2.0);
 
             // Group 2: Surfaces (Group -> TIN Surfaces)
-            let surf_header = egui::CollapsingHeader::new(
-                RichText::new(format!("Surfaces ({})", state.surfaces.len()))
-                    .strong()
-                    .size(tree_font_size),
-            )
-            .id_salt("group_surfaces")
-            .default_open(true)
-            .show(ui, |ui| {
-                if surface_groups.is_empty() {
-                    ui.weak("No surfaces yet. Right-click a CAD layer to Build TIN Surface.");
-                }
+            let surf_header =
+                egui::CollapsingHeader::new(crate::theme::text_ui_medium(
+                    format!("Surfaces ({})", state.surfaces.len()),
+                    crate::theme::SIZE_UI,
+                ))
+                .id_salt("group_surfaces")
+                .default_open(true)
+                .show(ui, |ui| {
+                    if surface_groups.is_empty() {
+                        ui.weak("No surfaces yet. Right-click a CAD layer to Build TIN Surface.");
+                    }
 
-                for (group_name, member_indices) in &surface_groups {
-                    let any_visible = member_indices
-                        .iter()
-                        .any(|&i| state.surfaces.get(i).is_some_and(|s| s.visible));
-                    let mut group_vis = any_visible;
-                    let group_selected = matches!(
-                        &state.selected_tree_item,
-                        Some(SelectedTreeItem::SurfaceGroup(g)) if g == group_name
-                    );
+                    for (group_name, member_indices) in &surface_groups {
+                        let any_visible = member_indices
+                            .iter()
+                            .any(|&i| state.surfaces.get(i).is_some_and(|s| s.visible));
+                        let mut group_vis = any_visible;
+                        let group_selected = matches!(
+                            &state.selected_tree_item,
+                            Some(SelectedTreeItem::SurfaceGroup(g)) if g == group_name
+                        );
 
-                    ui.push_id(("surf_group", group_name), |ui| {
-                        let header_id = ui.make_persistent_id(("surf_group_node", group_name));
-                        let mut cstate =
-                            egui::collapsing_header::CollapsingState::load_with_default_open(
-                                ui.ctx(),
-                                header_id,
-                                true,
-                            );
+                        ui.push_id(("surf_group", group_name), |ui| {
+                            let header_id = ui.make_persistent_id(("surf_group_node", group_name));
+                            let mut cstate =
+                                egui::collapsing_header::CollapsingState::load_with_default_open(
+                                    ui.ctx(),
+                                    header_id,
+                                    true,
+                                );
 
-                        let header_resp = ui.horizontal(|ui| {
-                            let toggle_lbl = if cstate.is_open() { "▾" } else { "▸" };
-                            if ui.small_button(toggle_lbl).clicked() {
-                                cstate.toggle(ui);
-                            }
-                            if ui
-                                .add_enabled(
-                                    !member_indices.is_empty(),
-                                    egui::Checkbox::without_text(&mut group_vis),
-                                )
-                                .changed()
-                            {
-                                for &i in member_indices {
-                                    if let Some(surf) = state.surfaces.get_mut(i) {
-                                        if surf.visible != group_vis {
-                                            surf.visible = group_vis;
-                                            dirty_surface_ids.push(surf.id.clone());
+                            let mut group_label_text_x = ui.cursor().min.x;
+                            let _header_resp = ui.horizontal(|ui| {
+                                let toggle_lbl = if cstate.is_open() { "▾" } else { "▸" };
+                                if ui.small_button(toggle_lbl).clicked() {
+                                    cstate.toggle(ui);
+                                }
+                                if ui
+                                    .add_enabled(
+                                        !member_indices.is_empty(),
+                                        egui::Checkbox::without_text(&mut group_vis),
+                                    )
+                                    .changed()
+                                {
+                                    for &i in member_indices {
+                                        if let Some(surf) = state.surfaces.get_mut(i) {
+                                            if surf.visible != group_vis {
+                                                surf.visible = group_vis;
+                                                dirty_surface_ids.push(surf.id.clone());
+                                            }
                                         }
                                     }
                                 }
-                            }
-                            let lbl_resp = ui.selectable_label(
-                                group_selected,
-                                RichText::new(group_name).strong().size(tree_font_size),
-                            );
-                            if lbl_resp.clicked() {
-                                state.selected_tree_item =
-                                    Some(SelectedTreeItem::SurfaceGroup(group_name.clone()));
-                            }
-                            lbl_resp.context_menu(|ui| {
-                                if ui.button("Rename Group...").clicked() {
-                                    open_rename_group =
-                                        Some((GroupDomain::Surface, group_name.clone()));
-                                    ui.close();
+                                let lbl_resp = ui
+                                    .selectable_label(
+                                        group_selected,
+                                        crate::theme::text_ui_medium(
+                                            group_name.as_str(),
+                                            crate::theme::SIZE_UI,
+                                        ),
+                                    )
+                                    .on_hover_text(group_name.as_str());
+                                group_label_text_x =
+                                    lbl_resp.rect.min.x + ui.spacing().button_padding.x;
+                                if lbl_resp.clicked() {
+                                    state.selected_tree_item =
+                                        Some(SelectedTreeItem::SurfaceGroup(group_name.clone()));
                                 }
-                                ui.separator();
-                                if ui.button("Remove Group").clicked() {
-                                    unload_surface_groups.push(group_name.clone());
-                                    ui.close();
-                                }
+                                lbl_resp.context_menu(|ui| {
+                                    if ui.button("Rename Group...").clicked() {
+                                        open_rename_group =
+                                            Some((GroupDomain::Surface, group_name.clone()));
+                                        ui.close();
+                                    }
+                                    ui.separator();
+                                    if ui.button("Remove Group").clicked() {
+                                        unload_surface_groups.push(group_name.clone());
+                                        ui.close();
+                                    }
+                                });
+                                ui.label(
+                                    crate::theme::text_mono(
+                                        format!("{}S", member_indices.len()),
+                                        crate::theme::SIZE_MICRO,
+                                    )
+                                    .color(crate::theme::TEXT_MUTED),
+                                );
                             });
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    ui.label(
-                                        RichText::new(format!("{}S", member_indices.len()))
-                                            .size(tree_font_size)
-                                            .weak(),
-                                    );
-                                },
-                            );
-                        });
 
-                        cstate.show_body_indented(&header_resp.response, ui, |ui| {
+                            cstate.show_body_unindented(ui, |ui| {
+                                let mut body_rect = ui.available_rect_before_wrap();
+                                body_rect.min.x = group_label_text_x.clamp(
+                                    body_rect.min.x,
+                                    (body_rect.max.x - 24.0).max(body_rect.min.x),
+                                );
+                                ui.scope_builder(egui::UiBuilder::new().max_rect(body_rect), |ui| {
                             if member_indices.is_empty() {
                                 ui.weak("Empty surface group.");
                             }
@@ -458,6 +729,11 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
                                     SurfaceColorChoice::Hypsometric => [0.35, 0.72, 0.65, 1.0],
                                     SurfaceColorChoice::OverdigDeviation => [0.85, 0.42, 0.35, 1.0],
                                 };
+                                let is_external = surf.is_external();
+                                let is_writable = surf.is_writable();
+                                let is_missing = surf.is_missing();
+                                let origin_clone = surf.source_origin.clone();
+                                let status_copy = surf.source_status;
 
                                 ui.push_id(&surf_id, |ui| {
                                     ui.horizontal(|ui| {
@@ -468,27 +744,71 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
                                             dirty_surface_ids.push(surf_id.clone());
                                         }
                                         paint_color_swatch(ui, swatch_color);
-                                        let lbl_resp = ui.selectable_label(
-                                            is_sel,
-                                            RichText::new(&surf.name).size(tree_font_size),
-                                        );
+                                        let lbl_resp = ui
+                                            .selectable_label(
+                                                is_sel,
+                                                crate::theme::text_mono(&surf.name, tree_font_size),
+                                            )
+                                            .on_hover_text(&surf.name);
                                         if lbl_resp.clicked() {
                                             state.selected_tree_item =
                                                 Some(SelectedTreeItem::Surface(surf_id.clone()));
                                         }
                                         lbl_resp.context_menu(|ui| {
+                                            if is_external {
+                                                if ui
+                                                    .add_enabled(
+                                                        !worker_busy
+                                                            && in_project_mode
+                                                            && !is_missing,
+                                                        egui::Button::new(
+                                                            "Import / Save As into Project...",
+                                                        ),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    adopt_external_target = Some(
+                                                        ExternalTargetRef::Surface(surf_id.clone()),
+                                                    );
+                                                    ui.close();
+                                                }
+                                                let unlock_lbl = if is_writable {
+                                                    "Lock Read-Only"
+                                                } else {
+                                                    "Unlock Edit In-Place..."
+                                                };
+                                                if ui.button(unlock_lbl).clicked() {
+                                                    toggle_unlock_external_target = Some(
+                                                        ExternalTargetRef::Surface(surf_id.clone()),
+                                                    );
+                                                    ui.close();
+                                                }
+                                                if ui.button("Relink File...").clicked() {
+                                                    action.relink_external_target = Some(
+                                                        ExternalTargetRef::Surface(surf_id.clone()),
+                                                    );
+                                                    ui.close();
+                                                }
+                                                ui.separator();
+                                            }
                                             if ui.button("Remove Surface").clicked() {
                                                 unload_surface_ids.push(surf_id.clone());
                                                 ui.close();
                                             }
                                         });
+                                        paint_external_badge(
+                                            ui,
+                                            origin_clone.as_ref(),
+                                            status_copy,
+                                        );
                                     });
                                 });
                             }
+                            });
+                            });
                         });
-                    });
-                }
-            });
+                    }
+                });
             surf_header.header_response.context_menu(|ui| {
                 if ui.button("New Group...").clicked() {
                     open_new_group = Some(GroupDomain::Surface);
@@ -576,7 +896,7 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
             };
 
             let selected = state.selected_tree_item.clone();
-            egui::ScrollArea::vertical()
+            egui::ScrollArea::both()
         .id_salt("layer_properties_scroll")
         .max_height(lower_content_h)
         .min_scrolled_height(lower_content_h)
@@ -615,6 +935,7 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
                         .sum();
                     ui.group(|ui| {
                         ui.horizontal(|ui| {
+                            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
                             ui.strong(group_name);
                             ui.weak("(CAD Group)");
                         });
@@ -681,6 +1002,7 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
                         .sum();
                     ui.group(|ui| {
                         ui.horizontal(|ui| {
+                            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
                             ui.strong(group_name);
                             ui.weak("(Surface Group)");
                         });
@@ -736,21 +1058,74 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
                     ui.push_id(("props_cad", cad_id), |ui| {
                         ui.group(|ui| {
                             ui.horizontal(|ui| {
+                                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
                                 ui.strong(&bnd.name);
                                 ui.weak("(CAD Layer)");
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if ui.small_button("Unload").clicked() {
-                                            unload_boundary_ids.push(cad_id.clone());
-                                        }
-                                    },
-                                );
+                                if ui.small_button("Unload").clicked() {
+                                    unload_boundary_ids.push(cad_id.clone());
+                                }
                             });
 
                             ui.small(format!(
                                 "Strings: {str_cnt} | 3DFACE: {face_cnt} | Points: {pt_cnt} | Polygons: {poly_cnt}"
                             ));
+                            if let Some(ref origin) = bnd.source_origin {
+                                match origin {
+                                    AssetOrigin::Internal { rel_path } => {
+                                        ui.small(format!("Project Asset: {rel_path}"));
+                                    }
+                                    AssetOrigin::External {
+                                        abs_path,
+                                        writable_unlocked,
+                                        ..
+                                    } => {
+                                        let is_missing =
+                                            bnd.source_status == ExternalLinkStatus::Missing;
+                                        ui.horizontal_wrapped(|ui| {
+                                            paint_external_badge(
+                                                ui,
+                                                Some(origin),
+                                                bnd.source_status,
+                                            );
+                                            ui.small(abs_path);
+                                        });
+                                        ui.horizontal_wrapped(|ui| {
+                                            if ui
+                                                .add_enabled(
+                                                    !worker_busy
+                                                        && in_project_mode
+                                                        && !is_missing,
+                                                    egui::Button::new("Import into Project...")
+                                                        .small(),
+                                                )
+                                                .clicked()
+                                            {
+                                                adopt_external_target =
+                                                    Some(ExternalTargetRef::Boundary(
+                                                        cad_id.clone(),
+                                                    ));
+                                            }
+                                            let lbl = if *writable_unlocked {
+                                                "Lock Read-Only"
+                                            } else {
+                                                "Unlock Edit In-Place..."
+                                            };
+                                            if ui.small_button(lbl).clicked() {
+                                                toggle_unlock_external_target =
+                                                    Some(ExternalTargetRef::Boundary(
+                                                        cad_id.clone(),
+                                                    ));
+                                            }
+                                            if ui.small_button("Relink File...").clicked() {
+                                                action.relink_external_target =
+                                                    Some(ExternalTargetRef::Boundary(
+                                                        cad_id.clone(),
+                                                    ));
+                                            }
+                                        });
+                                    }
+                                }
+                            }
 
                             ui.horizontal_wrapped(|ui| {
                                 if ui
@@ -850,33 +1225,26 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
                                 ui.small(format!(
                                     "Closed Polygons ({poly_cnt}) — pickable in 3D for Crop & Volume:"
                                 ));
-                                egui::ScrollArea::vertical()
+                                egui::ScrollArea::both()
                                     .id_salt(("cad_poly_list", cad_id))
                                     .max_height(130.0)
                                     .show(ui, |ui| {
+                                        ui.style_mut().wrap_mode =
+                                            Some(egui::TextWrapMode::Extend);
                                         for feat in &bnd.features {
                                             ui.horizontal(|ui| {
+                                                if ui
+                                                    .small_button("Zoom")
+                                                    .on_hover_text("Zoom camera to this polygon")
+                                                    .clicked()
+                                                {
+                                                    action.zoom_to_polygon =
+                                                        Some((cad_id.clone(), feat.id));
+                                                }
                                                 ui.small(format!(
                                                     "#{} {} ({:.0} m²)",
                                                     feat.id, feat.label, feat.area_2d
                                                 ));
-                                                ui.with_layout(
-                                                    egui::Layout::right_to_left(
-                                                        egui::Align::Center,
-                                                    ),
-                                                    |ui| {
-                                                        if ui
-                                                            .small_button("Zoom")
-                                                            .on_hover_text(
-                                                                "Zoom camera to this polygon",
-                                                            )
-                                                            .clicked()
-                                                        {
-                                                            action.zoom_to_polygon =
-                                                                Some((cad_id.clone(), feat.id));
-                                                        }
-                                                    },
-                                                );
                                             });
                                         }
                                     });
@@ -904,25 +1272,21 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
                     ui.push_id(("props_surf", surf_id), |ui| {
                         ui.group(|ui| {
                             ui.horizontal(|ui| {
+                                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
                                 ui.strong(&surf.name);
                                 ui.weak("(Surface)");
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if ui.small_button("Unload").clicked() {
-                                            unload_surface_ids.push(surf_id.clone());
-                                        }
-                                        let badge = if is_resident {
-                                            format!(
-                                                "GPU {:.1} MB",
-                                                vram_bytes as f64 / (1024.0 * 1024.0)
-                                            )
-                                        } else {
-                                            "CPU".to_string()
-                                        };
-                                        ui.small(badge);
-                                    },
-                                );
+                                let badge = if is_resident {
+                                    format!(
+                                        "GPU {:.1} MB",
+                                        vram_bytes as f64 / (1024.0 * 1024.0)
+                                    )
+                                } else {
+                                    "CPU".to_string()
+                                };
+                                ui.small(badge);
+                                if ui.small_button("Unload").clicked() {
+                                    unload_surface_ids.push(surf_id.clone());
+                                }
                             });
 
                             ui.small(if tri_count != base_tris {
@@ -1357,12 +1721,13 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
         });
         }
         LowerPaneTab::Display => {
-            egui::ScrollArea::vertical()
+            egui::ScrollArea::both()
                 .id_salt("layer_display_order_scroll")
                 .max_height(lower_content_h)
                 .min_scrolled_height(lower_content_h)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
                     ui.horizontal(|ui| {
                         ui.small(
                             RichText::new("Top = front on coplanar overlap (3D depth preserved)")
@@ -1402,7 +1767,7 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
 
                             ui.push_id(layer_id, |ui| {
                                 ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    ui.spacing_mut().item_spacing.x = 3.0;
                                     let lamp_resp = paint_lamp_button(ui, lamp_on).on_hover_text(
                                         if lamp_on {
                                             "Turn off temporarily in viewport (stays loaded in Layer Tree)"
@@ -1414,6 +1779,24 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
                                         display_toggle = Some((layer_id.clone(), !lamp_on));
                                     }
 
+                                    if ui
+                                        .add_enabled(idx > 0, egui::Button::new("↑").small())
+                                        .on_hover_text("Move up in display order")
+                                        .clicked()
+                                    {
+                                        display_move_up = Some(layer_id.clone());
+                                    }
+                                    if ui
+                                        .add_enabled(
+                                            idx + 1 < list_len,
+                                            egui::Button::new("↓").small(),
+                                        )
+                                        .on_hover_text("Move down in display order")
+                                        .clicked()
+                                    {
+                                        display_move_down = Some(layer_id.clone());
+                                    }
+
                                     paint_color_swatch(ui, color);
                                     ui.small(
                                         RichText::new(if is_surface { "S" } else { "C" }).weak(),
@@ -1423,40 +1806,17 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
                                     if !lamp_on {
                                         label_text = label_text.weak();
                                     }
-                                    if ui.selectable_label(is_sel, label_text).clicked() {
+                                    if ui
+                                        .selectable_label(is_sel, label_text)
+                                        .on_hover_text(&name_owned)
+                                        .clicked()
+                                    {
                                         state.selected_tree_item = Some(if is_surface {
                                             SelectedTreeItem::Surface(layer_id.clone())
                                         } else {
                                             SelectedTreeItem::CadLayer(layer_id.clone())
                                         });
                                     }
-
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            ui.spacing_mut().item_spacing.x = 2.0;
-                                            if ui
-                                                .add_enabled(
-                                                    idx + 1 < list_len,
-                                                    egui::Button::new("↓").small(),
-                                                )
-                                                .on_hover_text("Move down in display order")
-                                                .clicked()
-                                            {
-                                                display_move_down = Some(layer_id.clone());
-                                            }
-                                            if ui
-                                                .add_enabled(
-                                                    idx > 0,
-                                                    egui::Button::new("↑").small(),
-                                                )
-                                                .on_hover_text("Move up in display order")
-                                                .clicked()
-                                            {
-                                                display_move_up = Some(layer_id.clone());
-                                            }
-                                        },
-                                    );
                                 });
                             });
                         }
@@ -1592,6 +1952,29 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
 
     if let Some((domain, old_name)) = open_rename_group {
         state.open_rename_group_dialog(domain, old_name);
+    }
+
+    if let Some(target) = adopt_external_target {
+        if let Err(err) = state.open_adopt_asset_modal(target) {
+            state.last_error = Some(err.to_string());
+        }
+    }
+
+    if let Some(target) = toggle_unlock_external_target {
+        if let Err(err) = state.request_toggle_unlock_external(target) {
+            state.last_error = Some(err.to_string());
+        }
+    }
+
+    if let Some(boundary_id) = save_dgn_boundary_id {
+        if let Err(err) = state.dispatch_save_dgn_layer_file(&boundary_id) {
+            if !matches!(
+                err,
+                crate::state::AppError::Io(havex_io::IoError::ReadOnlyExternalAsset { .. })
+            ) {
+                state.last_error = Some(err.to_string());
+            }
+        }
     }
 
     action

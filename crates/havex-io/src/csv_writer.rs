@@ -1,7 +1,7 @@
 use crate::error::IoError;
 use havex_domain::{
-    format_sr, MultiSeamSrBlockReport, MultiSeamSrReport, OverdigReport, OverdigRowReport,
-    SeamReport, VolumeReport, VolumeRowReport,
+    format_sr, ExportConventions, MultiSeamSrBlockReport, MultiSeamSrReport, OverdigReport,
+    OverdigRowReport, SeamReport, UnitSettings, VolumeReport, VolumeRowReport,
 };
 use havex_geom::{BatchSectionItem, SeamSectionProfile, SurfaceSectionProfile};
 use std::fs::File;
@@ -222,11 +222,362 @@ fn write_overdig_row<W: Write>(out: &mut W, row: &OverdigRowReport) -> Result<()
 }
 
 fn escape_csv_field(field: &str) -> String {
-    if field.contains([',', '"', '\n', '\r']) {
+    escape_csv_field_with_delim(field, ',')
+}
+
+fn escape_csv_field_with_delim(field: &str, delim: char) -> String {
+    if field.contains([delim, '"', '\n', '\r']) {
         format!("\"{}\"", field.replace('"', "\"\""))
     } else {
         field.to_string()
     }
+}
+
+fn format_opt_f64_prec(value: Option<f64>, prec: usize) -> String {
+    match value {
+        Some(v) if v.is_finite() => format!("{v:.prec$}"),
+        _ => String::new(),
+    }
+}
+
+/// Write a [`VolumeReport`] to CSV using project [`UnitSettings`] and [`ExportConventions`].
+pub fn write_volume_report_csv_with_options(
+    path: impl AsRef<Path>,
+    report: &VolumeReport,
+    units: &UnitSettings,
+    export: &ExportConventions,
+) -> Result<(), IoError> {
+    let file = File::create(path)?;
+    write_volume_report_csv_writer_with_options(file, report, units, export)
+}
+
+/// Write a [`VolumeReport`] to any `Write` sink using [`UnitSettings`] and [`ExportConventions`].
+pub fn write_volume_report_csv_writer_with_options<W: Write>(
+    writer: W,
+    report: &VolumeReport,
+    units: &UnitSettings,
+    export: &ExportConventions,
+) -> Result<(), IoError> {
+    let mut out = BufWriter::new(writer);
+    let d = export.csv_delimiter.as_char();
+    let p = export.sanitized().csv_decimals as usize;
+    let vu = units.volume.csv_suffix();
+    let au = units.area.csv_suffix();
+
+    writeln!(
+        out,
+        "label{d}cut_volume_{vu}{d}fill_volume_{vu}{d}net_volume_{vu}{d}cut_area_{au}{d}fill_area_{au}{d}coplanar_area_{au}{d}covered_area_{au}{d}boundary_area_{au}{d}uncovered_area_{au}"
+    )?;
+
+    let write_row = |out: &mut BufWriter<W>, row: &VolumeRowReport| -> Result<(), IoError> {
+        let label = escape_csv_field_with_delim(&row.label, d);
+        let boundary_area =
+            format_opt_f64_prec(row.boundary_area_m2.map(|v| units.area_from_m2(v)), p);
+        writeln!(
+            out,
+            "{label}{d}{:.p$}{d}{:.p$}{d}{:.p$}{d}{:.p$}{d}{:.p$}{d}{:.p$}{d}{:.p$}{d}{boundary_area}{d}{:.p$}",
+            units.volume_from_bcm(row.cut_volume_bcm),
+            units.volume_from_bcm(row.fill_volume_bcm),
+            units.volume_from_bcm(row.net_volume_bcm),
+            units.area_from_m2(row.cut_area_m2),
+            units.area_from_m2(row.fill_area_m2),
+            units.area_from_m2(row.coplanar_area_m2),
+            units.area_from_m2(row.covered_area_m2),
+            units.area_from_m2(row.uncovered_area_m2),
+        )?;
+        Ok(())
+    };
+
+    if report.rows.is_empty() {
+        write_row(&mut out, &report.total)?;
+    } else if report.rows.len() == 1 {
+        write_row(&mut out, &report.rows[0])?;
+    } else {
+        for row in &report.rows {
+            write_row(&mut out, row)?;
+        }
+        write_row(&mut out, &report.total)?;
+    }
+
+    out.flush()?;
+    Ok(())
+}
+
+/// Write a [`MultiSeamSrReport`] to CSV using project [`UnitSettings`] and [`ExportConventions`].
+pub fn write_multi_seam_sr_csv_with_options(
+    path: impl AsRef<Path>,
+    report: &MultiSeamSrReport,
+    units: &UnitSettings,
+    export: &ExportConventions,
+) -> Result<(), IoError> {
+    let file = File::create(path)?;
+    write_multi_seam_sr_csv_writer_with_options(file, report, units, export)
+}
+
+/// Write a [`MultiSeamSrReport`] to any `Write` sink using [`UnitSettings`] and [`ExportConventions`].
+pub fn write_multi_seam_sr_csv_writer_with_options<W: Write>(
+    writer: W,
+    report: &MultiSeamSrReport,
+    units: &UnitSettings,
+    export: &ExportConventions,
+) -> Result<(), IoError> {
+    let mut out = BufWriter::new(writer);
+    let d = export.csv_delimiter.as_char();
+    let p = export.sanitized().csv_decimals as usize;
+    let vu = units.volume.csv_suffix();
+    let mu = units.mass.csv_suffix();
+    let au = units.area.csv_suffix();
+    let lu = units.length.symbol();
+
+    writeln!(
+        out,
+        "label{d}total_excavation_{vu}{d}total_coal_{vu}{d}total_coal_{mu}{d}waste_{vu}{d}stripping_ratio_{vu}_per_{mu}{d}global_covered_area_{au}{d}cut_footprint_area_{au}{d}boundary_area_{au}{d}global_uncovered_area_{au}"
+    )?;
+
+    let active_blocks: Vec<&MultiSeamSrBlockReport> = if report.rows.is_empty() {
+        vec![&report.total]
+    } else if report.rows.len() == 1 {
+        vec![&report.rows[0]]
+    } else {
+        let mut blocks: Vec<&MultiSeamSrBlockReport> = report.rows.iter().collect();
+        blocks.push(&report.total);
+        blocks
+    };
+
+    for block in &active_blocks {
+        let sr_str = match block.stripping_ratio {
+            Some(v) if v.is_finite() => format!("{:.p$}", units.sr_from_bcm_per_mt(v)),
+            _ => "N/A".to_string(),
+        };
+        writeln!(
+            out,
+            "{}{d}{:.p$}{d}{:.p$}{d}{:.p$}{d}{:.p$}{d}{sr_str}{d}{:.p$}{d}{:.p$}{d}{}{d}{:.p$}",
+            escape_csv_field_with_delim(&block.label, d),
+            units.volume_from_bcm(block.total_excavation_bcm),
+            units.volume_from_bcm(block.total_coal_bcm),
+            units.mass_from_mt(block.total_coal_ton),
+            units.volume_from_bcm(block.waste_bcm),
+            units.area_from_m2(block.global_covered_area_m2),
+            units.area_from_m2(block.cut_footprint_area_m2),
+            format_opt_f64_prec(block.boundary_area_m2.map(|v| units.area_from_m2(v)), p),
+            units.area_from_m2(block.global_uncovered_area_m2),
+        )?;
+    }
+
+    writeln!(out)?;
+    writeln!(
+        out,
+        "label{d}seam_name{d}sg{d}recovery{d}cot_{lu}{d}coal_volume_{vu}{d}coal_tonnage_{mu}{d}below_cot_{vu}{d}seam_covered_area_{au}{d}seam_uncovered_area_{au}{d}inverted_area_{au}{d}overlap_clamped_area_{au}"
+    )?;
+    for block in &active_blocks {
+        for seam in &block.seams {
+            writeln!(
+                out,
+                "{}{d}{}{d}{:.p$}{d}{:.p$}{d}{:.p$}{d}{:.p$}{d}{:.p$}{d}{:.p$}{d}{:.p$}{d}{:.p$}{d}{:.p$}{d}{:.p$}",
+                escape_csv_field_with_delim(&block.label, d),
+                escape_csv_field_with_delim(&seam.seam_name, d),
+                seam.sg,
+                seam.recovery,
+                units.length_from_m(seam.cot_m),
+                units.volume_from_bcm(seam.coal_volume_bcm),
+                units.mass_from_mt(seam.coal_tonnage_mt),
+                units.volume_from_bcm(seam.below_cot_bcm),
+                units.area_from_m2(seam.seam_covered_area_m2),
+                units.area_from_m2(seam.seam_uncovered_area_m2),
+                units.area_from_m2(seam.inverted_area_m2),
+                units.area_from_m2(seam.overlap_clamped_area_m2),
+            )?;
+        }
+    }
+
+    out.flush()?;
+    Ok(())
+}
+
+/// Write an [`OverdigReport`] to CSV using project [`UnitSettings`] and [`ExportConventions`].
+pub fn write_overdig_report_csv_with_options(
+    path: impl AsRef<Path>,
+    report: &OverdigReport,
+    units: &UnitSettings,
+    export: &ExportConventions,
+) -> Result<(), IoError> {
+    let file = File::create(path)?;
+    write_overdig_report_csv_writer_with_options(file, report, units, export)
+}
+
+/// Write an [`OverdigReport`] to any `Write` sink using [`UnitSettings`] and [`ExportConventions`].
+pub fn write_overdig_report_csv_writer_with_options<W: Write>(
+    writer: W,
+    report: &OverdigReport,
+    units: &UnitSettings,
+    export: &ExportConventions,
+) -> Result<(), IoError> {
+    let mut out = BufWriter::new(writer);
+    let d = export.csv_delimiter.as_char();
+    let p = export.sanitized().csv_decimals as usize;
+    let lu = units.length.symbol();
+    let au = units.area.csv_suffix();
+    let vu = units.volume.csv_suffix();
+
+    writeln!(
+        out,
+        "label{d}tolerance_{lu}{d}overdig_area_{au}{d}overdig_volume_{vu}{d}overdig_excess_beyond_tol_{vu}{d}on_grade_area_{au}{d}on_grade_net_volume_{vu}{d}underdig_area_{au}{d}underdig_volume_{vu}{d}underdig_excess_beyond_tol_{vu}{d}covered_area_{au}{d}boundary_area_{au}{d}uncovered_area_{au}{d}min_dz_{lu}{d}max_dz_{lu}{d}mean_dz_{lu}"
+    )?;
+
+    let write_row = |out: &mut BufWriter<W>, row: &OverdigRowReport| -> Result<(), IoError> {
+        writeln!(
+            out,
+            "{}{d}{:.p$}{d}{:.p$}{d}{:.p$}{d}{:.p$}{d}{:.p$}{d}{:.p$}{d}{:.p$}{d}{:.p$}{d}{:.p$}{d}{:.p$}{d}{}{d}{:.p$}{d}{}{d}{}{d}{}",
+            escape_csv_field_with_delim(&row.label, d),
+            units.length_from_m(row.tolerance_m),
+            units.area_from_m2(row.overdig_area_m2),
+            units.volume_from_bcm(row.overdig_volume_bcm),
+            units.volume_from_bcm(row.overdig_excess_beyond_tol_bcm),
+            units.area_from_m2(row.on_grade_area_m2),
+            units.volume_from_bcm(row.on_grade_net_volume_bcm),
+            units.area_from_m2(row.underdig_area_m2),
+            units.volume_from_bcm(row.underdig_volume_bcm),
+            units.volume_from_bcm(row.underdig_excess_beyond_tol_bcm),
+            units.area_from_m2(row.covered_area_m2),
+            format_opt_f64_prec(row.boundary_area_m2.map(|v| units.area_from_m2(v)), p),
+            units.area_from_m2(row.uncovered_area_m2),
+            format_opt_f64_prec(row.min_dz_m.map(|v| units.length_from_m(v)), p),
+            format_opt_f64_prec(row.max_dz_m.map(|v| units.length_from_m(v)), p),
+            format_opt_f64_prec(row.mean_dz_m.map(|v| units.length_from_m(v)), p),
+        )?;
+        Ok(())
+    };
+
+    if report.rows.is_empty() {
+        write_row(&mut out, &report.total)?;
+    } else if report.rows.len() == 1 {
+        write_row(&mut out, &report.rows[0])?;
+    } else {
+        for row in &report.rows {
+            write_row(&mut out, row)?;
+        }
+        write_row(&mut out, &report.total)?;
+    }
+
+    out.flush()?;
+    Ok(())
+}
+
+/// Write a single cross-section CSV using [`ExportConventions`] (coordinates remain canonical meters).
+pub fn write_section_csv_with_options(
+    path: impl AsRef<Path>,
+    section_id: &str,
+    station_m: Option<f64>,
+    profiles: &[SurfaceSectionProfile],
+    seams: &[SeamSectionProfile],
+    export: &ExportConventions,
+) -> Result<(), IoError> {
+    let file = File::create(path)?;
+    write_section_csv_writer_with_options(file, section_id, station_m, profiles, seams, export)
+}
+
+/// Write a single cross-section CSV into any `Write` sink using [`ExportConventions`].
+pub fn write_section_csv_writer_with_options<W: Write>(
+    writer: W,
+    section_id: &str,
+    station_m: Option<f64>,
+    profiles: &[SurfaceSectionProfile],
+    seams: &[SeamSectionProfile],
+    export: &ExportConventions,
+) -> Result<(), IoError> {
+    let mut out = BufWriter::new(writer);
+    let d = export.csv_delimiter.as_char();
+    let p = export.sanitized().csv_decimals as usize;
+    writeln!(
+        out,
+        "section_id{d}station_m{d}layer{d}segment_index{d}chainage_m{d}easting{d}northing{d}z{d}seam_thickness_m"
+    )?;
+    write_section_rows_with_options(&mut out, section_id, station_m, profiles, seams, d, p)?;
+    out.flush()?;
+    Ok(())
+}
+
+/// Write batch cross-sections CSV using [`ExportConventions`] (coordinates remain canonical meters).
+pub fn write_batch_sections_csv_with_options(
+    path: impl AsRef<Path>,
+    items: &[BatchSectionItem],
+    export: &ExportConventions,
+) -> Result<(), IoError> {
+    let file = File::create(path)?;
+    write_batch_sections_csv_writer_with_options(file, items, export)
+}
+
+/// Write batch cross-sections CSV into any `Write` sink using [`ExportConventions`].
+pub fn write_batch_sections_csv_writer_with_options<W: Write>(
+    writer: W,
+    items: &[BatchSectionItem],
+    export: &ExportConventions,
+) -> Result<(), IoError> {
+    let mut out = BufWriter::new(writer);
+    let d = export.csv_delimiter.as_char();
+    let p = export.sanitized().csv_decimals as usize;
+    writeln!(
+        out,
+        "section_id{d}station_m{d}layer{d}segment_index{d}chainage_m{d}easting{d}northing{d}z{d}seam_thickness_m"
+    )?;
+    for item in items {
+        let seams = item
+            .multi_seam
+            .as_ref()
+            .map_or(&[][..], |ms| ms.seams.as_slice());
+        write_section_rows_with_options(
+            &mut out,
+            &item.section_line.id,
+            Some(item.section_line.station_m),
+            &item.profiles,
+            seams,
+            d,
+            p,
+        )?;
+    }
+    out.flush()?;
+    Ok(())
+}
+
+fn write_section_rows_with_options<W: Write>(
+    out: &mut W,
+    section_id: &str,
+    station_m: Option<f64>,
+    profiles: &[SurfaceSectionProfile],
+    seams: &[SeamSectionProfile],
+    d: char,
+    p: usize,
+) -> Result<(), IoError> {
+    let escaped_id = escape_csv_field_with_delim(section_id, d);
+    let station_str = format_opt_f64_prec(station_m, p);
+
+    for profile in profiles {
+        let escaped_layer = escape_csv_field_with_delim(&profile.name, d);
+        for (seg_idx, seg) in profile.segments.iter().enumerate() {
+            for s in &seg.samples {
+                writeln!(
+                    out,
+                    "{escaped_id}{d}{station_str}{d}{escaped_layer}{d}{seg_idx}{d}{:.p$}{d}{:.p$}{d}{:.p$}{d}{:.p$}{d}",
+                    s.chainage, s.easting, s.northing, s.z
+                )?;
+            }
+        }
+    }
+
+    for seam in seams {
+        let escaped_layer = escape_csv_field_with_delim(&seam.name, d);
+        for (seg_idx, iv) in seam.intervals.iter().enumerate() {
+            for s in &iv.samples {
+                writeln!(
+                    out,
+                    "{escaped_id}{d}{station_str}{d}{escaped_layer}{d}{seg_idx}{d}{:.p$}{d}{:.p$}{d}{:.p$}{d}{:.p$}{d}{:.p$}",
+                    s.chainage, s.easting, s.northing, s.z_roof, s.thickness
+                )?;
+            }
+        }
+    }
+
+    Ok(())
 }
 
 /// Write a single cross-section's sampled points (surfaces + optional seam thicknesses) to CSV.
@@ -600,5 +951,48 @@ mod tests {
         assert!(lines[1].starts_with("PIT_N,0.200000,40.000000,24.000000,16.000000,"));
         assert!(lines[2].starts_with("PIT_S,0.200000,0.000000,0.000000,0.000000,50.000000,"));
         assert!(lines[3].starts_with("TOTAL,0.200000,40.000000,24.000000,16.000000,70.000000,"));
+    }
+
+    #[test]
+    fn write_volume_csv_with_imperial_units_and_semicolon_delimiter() {
+        use havex_domain::{
+            CsvDelimiter, ExportConventions, UnitSettings, CUBIC_METERS_PER_CUBIC_YARD,
+            SQ_METERS_PER_ACRE,
+        };
+
+        let row = VolumeRowReport {
+            label: "BLOCK;1".to_string(),
+            cut_volume_bcm: CUBIC_METERS_PER_CUBIC_YARD * 10.0,
+            fill_volume_bcm: 0.0,
+            net_volume_bcm: CUBIC_METERS_PER_CUBIC_YARD * 10.0,
+            cut_area_m2: SQ_METERS_PER_ACRE * 2.0,
+            fill_area_m2: 0.0,
+            coplanar_area_m2: 0.0,
+            covered_area_m2: SQ_METERS_PER_ACRE * 2.0,
+            boundary_area_m2: Some(SQ_METERS_PER_ACRE * 2.0),
+            uncovered_area_m2: 0.0,
+        };
+        let report = VolumeReport {
+            recipe: sample_recipe(false),
+            rows: vec![row.clone()],
+            total: row,
+            grid_sanity: None,
+            elapsed_ms: 0.5,
+        };
+        let units = UnitSettings::imperial_us();
+        let export = ExportConventions {
+            csv_delimiter: CsvDelimiter::Semicolon,
+            csv_decimals: 2,
+            ..ExportConventions::default()
+        };
+
+        let mut buf = Vec::new();
+        write_volume_report_csv_writer_with_options(&mut buf, &report, &units, &export).unwrap();
+        let text = String::from_utf8(buf).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].contains("cut_volume_bcy;fill_volume_bcy;"));
+        assert!(lines[0].contains("cut_area_ac;"));
+        assert!(lines[1].starts_with("\"BLOCK;1\";10.00;0.00;10.00;2.00;"));
     }
 }

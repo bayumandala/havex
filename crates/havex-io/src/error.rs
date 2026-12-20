@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use thiserror::Error;
 
 /// Structured error types for file parsing and sanitization in `havex-io`.
@@ -39,4 +40,13 @@ pub enum IoError {
 
     #[error("Missing layer file for '{layer_id}': {path}")]
     MissingLayerFile { layer_id: String, path: String },
+
+    #[error("External modification conflict detected for '{}'", path.display())]
+    ExternalModificationConflict { path: PathBuf },
+
+    #[error("Cannot write to read-only external asset '{}'", path.display())]
+    ReadOnlyExternalAsset { path: PathBuf },
+
+    #[error("Invalid .mnsproject file '{}': {reason}", path.display())]
+    InvalidMnsProject { path: PathBuf, reason: String },
 }

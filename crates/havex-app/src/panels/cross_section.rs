@@ -6,7 +6,8 @@
 //! coal seam `Roof`/`Floor` polygons, and seam thickness annotations.
 
 use crate::state::{AppState, InteractionMode, SectionDisplayData, SectionView2D};
-use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Sense, Shape, Stroke, Vec2 as EguiVec2};
+use crate::theme;
+use egui::{Align2, Color32, Painter, Pos2, Rect, Sense, Shape, Stroke, Vec2 as EguiVec2};
 use havex_geom::{SeamSectionProfile, SurfaceSectionProfile};
 
 const LEFT_MARGIN: f32 = 64.0;
@@ -135,7 +136,12 @@ pub fn show_cross_section_panel(ui: &mut egui::Ui, state: &mut AppState) {
     painter.rect_filled(plot_rect, 0.0, Color32::from_rgb(20, 25, 33));
 
     if state.section.view.show_grid {
-        draw_grid_and_axes(&painter, canvas_rect, &transform);
+        draw_grid_and_axes(
+            &painter,
+            canvas_rect,
+            &transform,
+            &state.project_settings.units,
+        );
     } else {
         painter.rect_stroke(
             plot_rect,
@@ -148,6 +154,7 @@ pub fn show_cross_section_panel(ui: &mut egui::Ui, state: &mut AppState) {
     let plot_painter = ui.painter_at(plot_rect);
 
     if let Some(ref disp) = state.section.display {
+        let units = state.project_settings.units.clone();
         draw_section_content(&plot_painter, &transform, disp, &state.section.view, state);
         draw_hover_crosshair(
             &plot_painter,
@@ -155,6 +162,7 @@ pub fn show_cross_section_panel(ui: &mut egui::Ui, state: &mut AppState) {
             &response,
             &transform,
             disp,
+            &units,
             &mut state.section.crosshair_chainage,
         );
         draw_legend_badge(&plot_painter, plot_rect, disp, &state.section.view);
@@ -168,8 +176,8 @@ pub fn show_cross_section_panel(ui: &mut egui::Ui, state: &mut AppState) {
             plot_rect.center(),
             Align2::CENTER_CENTER,
             msg,
-            FontId::proportional(13.0),
-            Color32::from_rgb(165, 178, 195),
+            theme::font_ui(13.0),
+            theme::TEXT_SECONDARY,
         );
     }
 }
@@ -431,18 +439,25 @@ fn handle_canvas_pan_zoom(
     }
 }
 
-fn draw_grid_and_axes(painter: &Painter, canvas_rect: Rect, transform: &SectionTransform2D) {
+fn draw_grid_and_axes(
+    painter: &Painter,
+    canvas_rect: Rect,
+    transform: &SectionTransform2D,
+    units: &havex_domain::UnitSettings,
+) {
     let plot_rect = transform.plot_rect;
     let (c_min, c_max, z_min, z_max) = transform.visible_bounds();
 
     let target_x_ticks = (f64::from(plot_rect.width()) / 90.0).clamp(3.0, 14.0);
     let target_z_ticks = (f64::from(plot_rect.height()) / 48.0).clamp(3.0, 12.0);
-    let step_c = nice_grid_step(c_max - c_min, target_x_ticks);
-    let step_z = nice_grid_step(z_max - z_min, target_z_ticks);
+    let step_c_disp = nice_grid_step(units.length_from_m(c_max - c_min), target_x_ticks);
+    let step_z_disp = nice_grid_step(units.length_from_m(z_max - z_min), target_z_ticks);
+    let step_c = units.length_to_m(step_c_disp);
+    let step_z = units.length_to_m(step_z_disp);
 
     let grid_stroke = Stroke::new(1.0, Color32::from_rgb(36, 44, 56));
-    let axis_text = Color32::from_rgb(175, 188, 204);
-    let font = FontId::monospace(10.5);
+    let axis_text = theme::TEXT_SECONDARY;
+    let font = theme::font_mono(theme::SIZE_MICRO);
 
     // Vertical chainage grid lines & bottom labels.
     let c_start = (c_min / step_c).floor() * step_c;
@@ -458,7 +473,7 @@ fn draw_grid_and_axes(painter: &Painter, canvas_rect: Rect, transform: &SectionT
                 ],
                 grid_stroke,
             );
-            let label = format_axis_val(c, step_c);
+            let label = format_axis_val(units.length_from_m(c), step_c_disp);
             painter.text(
                 Pos2::new(sx, plot_rect.max.y + 4.0),
                 Align2::CENTER_TOP,
@@ -485,7 +500,7 @@ fn draw_grid_and_axes(painter: &Painter, canvas_rect: Rect, transform: &SectionT
                 ],
                 grid_stroke,
             );
-            let label = format_axis_val(z, step_z);
+            let label = format_axis_val(units.length_from_m(z), step_z_disp);
             painter.text(
                 Pos2::new(plot_rect.min.x - 6.0, sy),
                 Align2::RIGHT_CENTER,
@@ -505,19 +520,21 @@ fn draw_grid_and_axes(painter: &Painter, canvas_rect: Rect, transform: &SectionT
         Stroke::new(1.0, Color32::from_rgb(76, 88, 104)),
         egui::StrokeKind::Inside,
     );
+    let lu = units.length.symbol();
+    let (_, _, az) = units.axis_labels.labels();
     painter.text(
         Pos2::new(plot_rect.center().x, canvas_rect.max.y - 3.0),
         Align2::CENTER_BOTTOM,
-        "Chainage (m)",
-        FontId::proportional(10.5),
-        Color32::from_rgb(140, 154, 172),
+        format!("Chainage ({lu})"),
+        theme::font_ui_medium(theme::SIZE_MICRO),
+        theme::TEXT_MUTED,
     );
     painter.text(
         Pos2::new(canvas_rect.min.x + 6.0, plot_rect.min.y + 2.0),
         Align2::LEFT_TOP,
-        "RL (m)",
-        FontId::proportional(10.5),
-        Color32::from_rgb(140, 154, 172),
+        format!("{az} ({lu})"),
+        theme::font_ui_medium(theme::SIZE_MICRO),
+        theme::TEXT_MUTED,
     );
 }
 
@@ -563,7 +580,7 @@ fn draw_section_content(
                 Pos2::new(sx + 3.0, transform.plot_rect.min.y + 4.0),
                 Align2::LEFT_TOP,
                 format!("V{vi} ({ch:.1}m)"),
-                FontId::monospace(10.0),
+                theme::font_mono(theme::SIZE_MICRO),
                 Color32::from_rgb(135, 215, 240),
             );
         }
@@ -596,6 +613,7 @@ fn draw_section_content(
             fill,
             stroke_col,
             view.show_seam_annotations,
+            &state.project_settings.units,
         );
     }
 
@@ -815,6 +833,7 @@ fn draw_seam_profile(
     fill_col: Color32,
     outline_col: Color32,
     show_annotations: bool,
+    units: &havex_domain::UnitSettings,
 ) {
     let outline_stroke = Stroke::new(1.3, outline_col);
 
@@ -859,10 +878,14 @@ fn draw_seam_profile(
                 Stroke::new(1.5, Color32::from_rgb(255, 232, 95)),
             );
 
-            let label = format!("{}: {:.2} m", seam.name, best_sample.thickness);
+            let label = format!(
+                "{}: {}",
+                seam.name,
+                units.format_length(best_sample.thickness)
+            );
             let galley = painter.layout_no_wrap(
                 label,
-                FontId::monospace(10.5),
+                theme::font_mono(theme::SIZE_MICRO),
                 Color32::from_rgb(255, 240, 140),
             );
             let bg = Rect::from_center_size(
@@ -885,6 +908,7 @@ fn draw_hover_crosshair(
     response: &egui::Response,
     transform: &SectionTransform2D,
     disp: &SectionDisplayData,
+    units: &havex_domain::UnitSettings,
     crosshair_chainage: &mut Option<f64>,
 ) {
     let Some(hover) = response.hover_pos() else {
@@ -916,45 +940,55 @@ fn draw_hover_crosshair(
     );
 
     let mut lines = Vec::new();
+    let (ax, ay, az) = units.axis_labels.labels();
     if let Some(pt) = disp.result.line.point_at_chainage(ch) {
         lines.push(format!(
-            "Ch: {ch:.2} m | E: {:.3} | N: {:.3} | Z: {z_cursor:.3} m",
-            pt.x, pt.y
+            "Ch: {} | {ax}: {} | {ay}: {} | {az}: {}",
+            units.format_length(ch),
+            units.format_length_value(pt.x),
+            units.format_length_value(pt.y),
+            units.format_length(z_cursor),
         ));
     } else {
         lines.push(format!(
-            "Ch: {ch:.2} m | Z: {z_cursor:.3} m (outside cut line)"
+            "Ch: {} | {az}: {} (outside cut line)",
+            units.format_length(ch),
+            units.format_length(z_cursor),
         ));
     }
 
     if let Some(ref topo) = disp.result.topo {
         if let Some(zt) = topo.elevation_at(ch) {
-            lines.push(format!("{}: {:.3} m", topo.name, zt));
+            lines.push(format!("{}: {}", topo.name, units.format_length(zt)));
         }
     }
     if let Some(ref base) = disp.result.pit_base {
         if let Some(zb) = base.elevation_at(ch) {
-            lines.push(format!("{}: {:.3} m", base.name, zb));
+            lines.push(format!("{}: {}", base.name, units.format_length(zb)));
         }
     }
     if let (Some(ref topo), Some(ref base)) = (&disp.result.topo, &disp.result.pit_base) {
         if let (Some(zt), Some(zb)) = (topo.elevation_at(ch), base.elevation_at(ch)) {
             let dz = zt - zb;
             let tag = if dz >= 0.0 { "Cut" } else { "Fill" };
-            lines.push(format!("dZ ({tag}): {:+.3} m", dz));
+            lines.push(format!("dZ ({tag}): {}", units.format_length_signed(dz)));
         }
     }
     for seam in &disp.result.seams {
         if let Some(th) = evaluate_seam_thickness_at(seam, ch) {
-            lines.push(format!("{} thickness: {:.3} m", seam.name, th));
+            lines.push(format!(
+                "{} thickness: {}",
+                seam.name,
+                units.format_length(th)
+            ));
         }
     }
 
     let text = lines.join("\n");
     let galley = canvas_painter.layout_no_wrap(
         text,
-        FontId::monospace(10.5),
-        Color32::from_rgb(232, 240, 248),
+        theme::font_mono(theme::SIZE_MICRO),
+        theme::TEXT_PRIMARY,
     );
     let box_size = galley.size() + EguiVec2::new(12.0, 8.0);
     let mut box_pos = Pos2::new(hover.x + 12.0, hover.y + 12.0);
@@ -999,8 +1033,8 @@ fn draw_legend_badge(
     );
     let galley = painter.layout_no_wrap(
         badge,
-        FontId::monospace(10.5),
-        Color32::from_rgb(215, 226, 238),
+        theme::font_mono(theme::SIZE_MICRO),
+        theme::TEXT_PRIMARY,
     );
     let pos = Pos2::new(
         plot_rect.max.x - galley.size().x - 16.0,

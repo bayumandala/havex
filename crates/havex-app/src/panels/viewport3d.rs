@@ -1,5 +1,6 @@
 use crate::state::{AppState, InteractionMode, PickBoxDrag, PickBoxMode};
-use egui::{Color32, FontId, Pos2, Rect, Sense, Stroke, TextureId, Vec2 as EguiVec2};
+use crate::theme;
+use egui::{Color32, Pos2, Rect, Sense, Stroke, TextureId, Vec2 as EguiVec2};
 use havex_geom::Vec3;
 
 /// Output returned each frame from the 3D viewport panel to coordinate offscreen texture sizing.
@@ -400,7 +401,7 @@ fn draw_boundary_pick_overlay(ui: &egui::Ui, state: &AppState, rect: Rect) {
             let num_text = format!("{}", order_idx + 1);
             let galley = painter.layout_no_wrap(
                 num_text,
-                FontId::monospace(11.0),
+                theme::font_mono(theme::SIZE_MICRO),
                 Color32::from_rgb(10, 16, 22),
             );
             let pill = Rect::from_center_size(center, galley.size() + egui::vec2(8.0, 4.0));
@@ -417,7 +418,7 @@ fn draw_boundary_pick_overlay(ui: &egui::Ui, state: &AppState, rect: Rect) {
     }
 
     let pos = Pos2::new(rect.center().x, rect.min.y + 18.0);
-    let galley = painter.layout_no_wrap(banner, FontId::proportional(13.0), highlight);
+    let galley = painter.layout_no_wrap(banner, theme::font_ui_medium(13.0), highlight);
     let bg_rect = Rect::from_center_size(pos, galley.size() + egui::vec2(16.0, 8.0));
     painter.rect_filled(
         bg_rect,
@@ -463,7 +464,7 @@ fn draw_measure_overlay(ui: &egui::Ui, state: &AppState, rect: Rect) {
             a + EguiVec2::new(8.0, -8.0),
             egui::Align2::LEFT_BOTTOM,
             "P1",
-            FontId::monospace(12.0),
+            theme::font_mono(theme::SIZE_DATA),
             accent,
         );
     }
@@ -474,25 +475,25 @@ fn draw_measure_overlay(ui: &egui::Ui, state: &AppState, rect: Rect) {
             b + EguiVec2::new(8.0, -8.0),
             egui::Align2::LEFT_BOTTOM,
             "P2",
-            FontId::monospace(12.0),
+            theme::font_mono(theme::SIZE_DATA),
             accent,
         );
     }
 
     if let Some(res) = state.measure_result {
-        let grade_str = match res.slope_percent {
-            Some(pct) => format!("{pct:+.2}% ({:.2}°)", res.slope_deg),
-            None => format!("Vertical ({:.2}°)", res.slope_deg),
-        };
+        let units = &state.project_settings.units;
+        let grade_str = units.format_slope_deg(res.slope_deg);
         let text = format!(
-            "3D: {:.3} m | 2D: {:.3} m | dZ: {:+.3} m | Grade: {grade_str}",
-            res.distance_3d, res.distance_2d, res.delta_z
+            "3D: {} | 2D: {} | dZ: {} | Grade: {grade_str}",
+            units.format_length(res.distance_3d),
+            units.format_length(res.distance_2d),
+            units.format_length_signed(res.delta_z),
         );
         let anchor = match (p1_screen, p2_screen) {
             (Some(a), Some(b)) => Pos2::new(0.5 * (a.x + b.x), 0.5 * (a.y + b.y) - 14.0),
             _ => Pos2::new(rect.center().x, rect.min.y + 42.0),
         };
-        let galley = painter.layout_no_wrap(text, FontId::monospace(12.0), accent);
+        let galley = painter.layout_no_wrap(text, theme::font_mono(theme::SIZE_DATA), accent);
         let bg_rect = Rect::from_center_size(anchor, galley.size() + EguiVec2::new(12.0, 6.0));
         painter.rect_filled(bg_rect, 4.0, Color32::from_black_alpha(190));
         painter.galley(bg_rect.min + EguiVec2::new(6.0, 3.0), galley, accent);
@@ -544,7 +545,7 @@ fn draw_section_overlay(ui: &egui::Ui, state: &AppState, rect: Rect) {
             pos + EguiVec2::new(7.0, -7.0),
             egui::Align2::LEFT_BOTTOM,
             format!("S{idx}"),
-            FontId::monospace(11.0),
+            theme::font_mono(theme::SIZE_MICRO),
             cyan,
         );
     }
@@ -577,17 +578,13 @@ fn draw_stats_hud(ui: &egui::Ui, state: &AppState, rect: Rect) {
 
     let galley = painter.layout_no_wrap(
         hud_text,
-        FontId::monospace(11.5),
-        Color32::from_rgb(228, 236, 245),
+        theme::font_mono(theme::SIZE_DATA),
+        theme::TEXT_PRIMARY,
     );
     let pos = Pos2::new(rect.min.x + 10.0, rect.min.y + 10.0);
     let bg = Rect::from_min_size(pos, galley.size() + EguiVec2::new(12.0, 8.0));
     painter.rect_filled(bg, 4.0, Color32::from_black_alpha(170));
-    painter.galley(
-        pos + EguiVec2::new(6.0, 4.0),
-        galley,
-        Color32::from_rgb(228, 236, 245),
-    );
+    painter.galley(pos + EguiVec2::new(6.0, 4.0), galley, theme::TEXT_PRIMARY);
 }
 
 fn draw_text_annotations(ui: &egui::Ui, state: &AppState, rect: Rect) {
@@ -598,8 +595,8 @@ fn draw_text_annotations(ui: &egui::Ui, state: &AppState, rect: Rect) {
     let vw = f64::from(rect.width());
     let vh = f64::from(rect.height());
     let cull_rect = rect.expand(40.0);
-    let text_font = FontId::monospace(11.5);
-    let anno_font = FontId::proportional(11.0);
+    let text_font = theme::font_mono(theme::SIZE_DATA);
+    let anno_font = theme::font_ui(theme::SIZE_MICRO);
     let text_color = Color32::from_rgb(245, 248, 255);
     let shadow_color = Color32::from_black_alpha(200);
     let anno_bg = Color32::from_rgba_unmultiplied(30, 36, 46, 205);
@@ -752,7 +749,7 @@ fn draw_pivot_axis_overlay(ui: &egui::Ui, state: &AppState, rect: Rect) {
                 tip_pos + u * 10.0,
                 egui::Align2::CENTER_CENTER,
                 label,
-                FontId::monospace(12.5),
+                theme::font_mono(theme::SIZE_DATA),
                 color,
             );
         }
@@ -838,7 +835,7 @@ fn draw_pick_box_overlay(ui: &egui::Ui, state: &AppState, rect: Rect, pointer_po
         ),
         egui::Align2::LEFT_BOTTOM,
         label,
-        FontId::proportional(11.0),
+        theme::font_ui_medium(theme::SIZE_MICRO),
         stroke,
     );
 }

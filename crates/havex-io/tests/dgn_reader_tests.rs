@@ -435,3 +435,88 @@ fn dgn_byte_range_index_reads_single_layer_bit_exact() {
 
     let _ = std::fs::remove_file(&path);
 }
+
+#[test]
+fn inspect_and_read_relocated_directory_beyond_64k_and_past_midpoint() {
+    let block_size: usize = 2048;
+    let blk_before: usize = 0x1000;
+    let dir_offset: usize = 0x1_8000; // 98,304 (> 65,536 and > half of total file length)
+    let dir_sectors: usize = 4; // 2,048 bytes
+    let blk_after: usize = dir_offset + dir_sectors * 512;
+    let mut buf = vec![0u8; blk_after + block_size];
+
+    // Header: relocated directory offset at 0x14 and sector count at 0x10
+    buf[0x00..0x04].copy_from_slice(&0x0004_53f9_u32.to_le_bytes());
+    buf[0x10..0x14].copy_from_slice(&(dir_sectors as u32).to_le_bytes());
+    buf[0x14..0x18].copy_from_slice(&(dir_offset as u32).to_le_bytes());
+    buf[0x3c..0x3c + MINCOM_DGN_SIGNATURE.len()].copy_from_slice(MINCOM_DGN_SIGNATURE);
+
+    // Relocated directory pointer table referencing blocks both before and after `dir_offset`
+    buf[dir_offset..dir_offset + 4].copy_from_slice(&(blk_before as u32).to_le_bytes());
+    buf[dir_offset + 4..dir_offset + 8].copy_from_slice(&(blk_after as u32).to_le_bytes());
+
+    let origin = [450_000.0_f64, 9_750_000.0, 50.0];
+    let push_rec = |data: &[u8], buf: &mut Vec<u8>| -> (usize, usize) {
+        let off = buf.len();
+        buf.extend_from_slice(data);
+        (off, data.len())
+    };
+
+    // Origin + layer record in `blk_before`
+    let mut origin_rec = vec![0u8; 0x5f + 24];
+    origin_rec[0] = 0x81;
+    origin_rec[0x5f..0x67].copy_from_slice(&origin[0].to_le_bytes());
+    origin_rec[0x67..0x6f].copy_from_slice(&origin[1].to_le_bytes());
+    origin_rec[0x6f..0x77].copy_from_slice(&origin[2].to_le_bytes());
+    let r_origin = push_rec(&origin_rec, &mut buf);
+
+    let mut lrec = vec![b' '; 75];
+    lrec[0] = 0x86;
+    lrec[1..3].copy_from_slice(&3u16.to_le_bytes());
+    lrec[3..12].copy_from_slice(b"RELOCATED");
+    let r_layer = push_rec(&lrec, &mut buf);
+
+    // Point record in `blk_after`
+    let mut grec = vec![0u8; 30 + 24 + 12];
+    grec[0..2].copy_from_slice(&1u16.to_le_bytes());
+    grec[2..4].copy_from_slice(&3u16.to_le_bytes());
+    grec[20..24].copy_from_slice(&1u32.to_le_bytes());
+    let xyz = 30 + 24;
+    grec[xyz..xyz + 4].copy_from_slice(&5.5f32.to_le_bytes());
+    grec[xyz + 4..xyz + 8].copy_from_slice(&(-2.0f32).to_le_bytes());
+    grec[xyz + 8..xyz + 12].copy_from_slice(&1.25f32.to_le_bytes());
+    let r_geom = push_rec(&grec, &mut buf);
+
+    for (i, &(off, len)) in [r_origin, r_layer].iter().enumerate() {
+        let e = blk_before + 8 + i * 16;
+        buf[e..e + 4].copy_from_slice(&(off as u32).to_le_bytes());
+        buf[e + 4..e + 8].copy_from_slice(&(len as u32).to_le_bytes());
+    }
+    let e_after = blk_after + 8;
+    buf[e_after..e_after + 4].copy_from_slice(&(r_geom.0 as u32).to_le_bytes());
+    buf[e_after + 4..e_after + 8].copy_from_slice(&(r_geom.1 as u32).to_le_bytes());
+
+    assert!(buf.len() < dir_offset * 2);
+
+    let summary = inspect_dgn_bytes(&buf).unwrap();
+    assert_eq!(summary.origin, origin);
+    assert_eq!(summary.layers.len(), 1);
+    assert_eq!(summary.layers[0].name, "RELOCATED");
+    assert_eq!(summary.layers[0].point_count, 1);
+
+    let (raw, _) = read_dgn_bytes(&buf, "relocated.dgn", &DgnReadOptions::default()).unwrap();
+    assert_eq!(raw.points.len(), 1);
+    assert!((raw.points.points[0].x - 450_005.5).abs() < 1e-6);
+    assert!((raw.points.points[0].y - 9_749_998.0).abs() < 1e-6);
+    assert!((raw.points.points[0].z - 51.25).abs() < 1e-6);
+
+    // Invalid directory offsets (too small or beyond EOF) must still error
+    for bad_off in [0u32, 256u32, buf.len() as u32] {
+        let mut corrupt = buf.clone();
+        corrupt[0x14..0x18].copy_from_slice(&bad_off.to_le_bytes());
+        assert!(matches!(
+            inspect_dgn_bytes(&corrupt),
+            Err(IoError::InvalidDgn(_))
+        ));
+    }
+}

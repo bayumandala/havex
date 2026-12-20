@@ -1,15 +1,16 @@
 use crate::worker::{
     aggregate_cut_fill_rows, aggregate_multi_seam_rows, aggregate_overdig_rows,
     detect_boundary_overlaps, load_raw_file, split_raw_data_by_layer, ActiveJobStatus,
-    CadLayerPayload, CutFillRowResult, ExportJobKind, JobOutcome, JobRequest, JobResult,
-    MultiSeamRowResult, NamedBoundaryInput, OverdigRowResult, OwnedSeamSectionInput,
+    CadLayerPayload, CutFillRowResult, ExportJobKind, ExternalTargetRef, JobOutcome, JobRequest,
+    JobResult, MultiSeamRowResult, NamedBoundaryInput, OverdigRowResult, OwnedSeamSectionInput,
     OwnedSeamSrInput, OwnedSurfaceSectionInput, WorkerManager,
 };
 use havex_domain::{
-    BoundarySelection, CrsInfo, LayerAuditRecipe, LayerKind, LayerMeta, MultiSeamConfig,
-    MultiSeamSrBlockReport, MultiSeamSrRecipe, MultiSeamSrReport, OverdigConfig, OverdigRecipe,
-    OverdigReport, OverdigRowReport, Project, SanitizeConfig, SanitizeRecipe, SeamSpec,
-    SectionLineConfig, VolumeConfig, VolumeRecipe, VolumeReport, VolumeRowReport,
+    AssetOrigin, BoundarySelection, CrsInfo, ExternalLinkMeta, ExternalLinkStatus,
+    LayerAuditRecipe, LayerKind, LayerMeta, MultiSeamConfig, MultiSeamSrBlockReport,
+    MultiSeamSrRecipe, MultiSeamSrReport, OverdigConfig, OverdigRecipe, OverdigReport,
+    OverdigRowReport, Project, ProjectMode, ProjectSettings, SanitizeConfig, SanitizeRecipe,
+    SeamSpec, SectionLineConfig, VolumeConfig, VolumeRecipe, VolumeReport, VolumeRowReport,
 };
 use havex_geom::{
     build_cdt, clip_tin_to_boundaries, compute_multi_seam_sr, compute_overdig_underdig,
@@ -21,11 +22,14 @@ use havex_geom::{
     TextAnnotation, TinMesh, TinVolumeResult, Vec2, Vec3,
 };
 use havex_io::{
-    compute_file_sha256, extract_boundary_features_with_mode, index_dgn_file, inspect_dgn_file,
-    lineweight_mm_to_px, read_dgn_file, read_dgn_layer_from_index, sanitize_raw_data,
-    BoundaryHoleMode, ContourDxfMode, DgnFileSummary, DgnLayerIndex, DgnLayerSummary,
-    DgnReadOptions, DgnRecordSlice, DiagnosticReport, HvxGeometry, IoError, LineTypePattern,
-    ProjectBundle, RawImportData, SectionDxfMode, SectionDxfOptions, Severity as DiagSeverity,
+    compute_file_fingerprint, compute_file_sha256, detect_project_folder, ensure_export_dir,
+    extract_boundary_features_with_mode, index_dgn_file, inspect_dgn_file, lineweight_mm_to_px,
+    read_dgn_file, read_dgn_layer_from_index, resolve_asset_path, sanitize_raw_data,
+    AdoptTargetFolder, BoundaryHoleMode, ContourDxfMode, DgnFileSummary, DgnLayerIndex,
+    DgnLayerSummary, DgnReadOptions, DgnRecordSlice, DiagnosticReport, ExportCategory,
+    FileFingerprint, HvxGeometry, IoError, LineTypePattern, ProjectBundle, ProjectFsEntry,
+    ProjectOpenKind, RawImportData, SectionDxfMode, SectionDxfOptions, Severity as DiagSeverity,
+    DEFAULT_MAX_BACKUPS, HAVEX_INTERNAL_DIR, PROJECT_BACKUPS_DIR, PROJECT_DESIGNS_DIR,
 };
 use havex_render::{
     build_boundary_lines, build_breakline_lines, build_contour_lines, build_spatial_chunks,
@@ -713,6 +717,10 @@ pub struct SurfaceLayerState {
     pub diagnostics_warnings: usize,
     pub diagnostics_hard_warnings: usize,
     pub audit_recipe: Option<LayerAuditRecipe>,
+    /// Asset provenance distinguishing internal project assets from `[External]` links.
+    pub source_origin: Option<AssetOrigin>,
+    /// Disk availability status for linked source files.
+    pub source_status: ExternalLinkStatus,
 }
 
 impl SurfaceLayerState {
@@ -861,6 +869,10 @@ pub struct BoundaryLayerState {
     pub show_annotations: bool,
     pub texts: Vec<TextAnnotation>,
     pub audit_recipe: Option<LayerAuditRecipe>,
+    /// Asset provenance distinguishing internal project assets from `[External]` links.
+    pub source_origin: Option<AssetOrigin>,
+    /// Disk availability status for linked source files.
+    pub source_status: ExternalLinkStatus,
 }
 
 impl SurfaceLayerState {
@@ -868,6 +880,29 @@ impl SurfaceLayerState {
     #[inline]
     pub fn is_displayed(&self) -> bool {
         self.visible && self.display_visible
+    }
+
+    /// Returns `true` if this surface originates from an external file outside the project root.
+    #[inline]
+    pub fn is_external(&self) -> bool {
+        matches!(self.source_origin, Some(AssetOrigin::External { .. }))
+    }
+
+    /// Returns `true` if this surface asset may be saved in place.
+    #[inline]
+    pub fn is_writable(&self) -> bool {
+        match &self.source_origin {
+            Some(AssetOrigin::External {
+                writable_unlocked, ..
+            }) => *writable_unlocked,
+            Some(AssetOrigin::Internal { .. }) | None => true,
+        }
+    }
+
+    /// Returns `true` if the backing source file is missing on disk.
+    #[inline]
+    pub fn is_missing(&self) -> bool {
+        self.source_status == ExternalLinkStatus::Missing
     }
 
     /// Display label of the parent group under `Surfaces` in the Layer Tree.
@@ -899,6 +934,29 @@ impl BoundaryLayerState {
     #[inline]
     pub fn is_displayed(&self) -> bool {
         self.visible && self.display_visible
+    }
+
+    /// Returns `true` if this CAD layer originates from an external file outside the project root.
+    #[inline]
+    pub fn is_external(&self) -> bool {
+        matches!(self.source_origin, Some(AssetOrigin::External { .. }))
+    }
+
+    /// Returns `true` if this CAD layer asset may be saved in place.
+    #[inline]
+    pub fn is_writable(&self) -> bool {
+        match &self.source_origin {
+            Some(AssetOrigin::External {
+                writable_unlocked, ..
+            }) => *writable_unlocked,
+            Some(AssetOrigin::Internal { .. }) | None => true,
+        }
+    }
+
+    /// Returns `true` if the backing source file is missing on disk.
+    #[inline]
+    pub fn is_missing(&self) -> bool {
+        self.source_status == ExternalLinkStatus::Missing
     }
 
     /// Display label of the parent file group in the Layer Tree.
@@ -1299,12 +1357,95 @@ pub struct DxfImportGroupDialogState {
     pub error: Option<String>,
 }
 
+/// Active tab inside the `File → Project Settings...` modal dialog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ProjectSettingsTab {
+    #[default]
+    ProjectInfo,
+    Units,
+    MiningDefaults,
+    Export,
+}
+
+/// Modal dialog state for editing project-level settings (`File → Project Settings...`).
+#[derive(Debug, Clone)]
+pub struct ProjectSettingsDialogState {
+    pub active_tab: ProjectSettingsTab,
+    pub draft_name: String,
+    pub draft_crs: CrsInfo,
+    pub draft_epsg_text: String,
+    pub draft_origin: [f64; 3],
+    pub draft_has_origin: bool,
+    pub draft_settings: ProjectSettings,
+    pub apply_defaults_to_current: bool,
+    pub error: Option<String>,
+}
+
+/// Modal state asking the user whether to initialize an uninitialized folder as a Havex project.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InitProjectModalState {
+    pub folder: PathBuf,
+}
+
+/// Modal state for importing/copying an `[External]` asset into `designs/` or `imports/`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdoptAssetModalState {
+    pub target: ExternalTargetRef,
+    pub source_path: PathBuf,
+    pub target_folder: AdoptTargetFolder,
+    pub subfolder: String,
+    pub file_name: String,
+    pub error: Option<String>,
+}
+
+/// Modal state requiring explicit confirmation before unlocking an `[External]` asset for in-place edits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnlockExternalModalState {
+    pub target: ExternalTargetRef,
+    pub display_name: String,
+    pub abs_path: PathBuf,
+}
+
+/// Modal state shown when saving to a Read-Only `[External]` asset is blocked (`IoError::ReadOnlyExternalAsset`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadOnlySaveModalState {
+    pub layer_id: Option<String>,
+    pub path: PathBuf,
+    pub pending_bytes: Vec<u8>,
+    pub message: String,
+}
+
+/// Modal state shown when disk fingerprint mismatch triggers `IoError::ExternalModificationConflict`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DgnConflictModalState {
+    pub layer_id: Option<String>,
+    pub path: PathBuf,
+    pub pending_bytes: Vec<u8>,
+    pub message: String,
+}
+
 /// Root application state decoupled from `eframe`/`egui` windowing so all core logic is unit-testable.
 pub struct AppState {
     pub project_name: String,
     pub project_dir: Option<PathBuf>,
+    pub project_mode: ProjectMode,
+    pub is_legacy_v1_project: bool,
+    pub minescape_description: Option<String>,
     pub project_crs: CrsInfo,
     pub project_origin: Option<[f64; 3]>,
+    pub project_settings: ProjectSettings,
+    /// External links persisted in `project.json` (strictly `AssetOrigin::External` only).
+    pub external_links: Vec<ExternalLinkMeta>,
+    /// Live availability status keyed by `ExternalLinkMeta::id`.
+    pub external_link_statuses: BTreeMap<String, ExternalLinkStatus>,
+    /// Cached physical workspace entries displayed in the Project Explorer panel.
+    pub workspace_entries: Vec<ProjectFsEntry>,
+    /// Search/filter query for Project Explorer (critical for 1,800+ MineScape `.dgn` files).
+    pub project_explorer_search: String,
+    /// Selected relative path in Project Explorer for visual highlight.
+    pub selected_workspace_path: Option<String>,
+    /// Disk fingerprints captured on load/save for 3-layer `.dgn` conflict detection.
+    pub loaded_file_fingerprints: BTreeMap<PathBuf, FileFingerprint>,
     pub camera: Camera64,
     pub surfaces: Vec<SurfaceLayerState>,
     pub boundaries: Vec<BoundaryLayerState>,
@@ -1345,6 +1486,12 @@ pub struct AppState {
     pub dxf_import_group_dialog: Option<DxfImportGroupDialogState>,
     pub group_dialog: Option<GroupDialogState>,
     pub build_tin_dialog: Option<BuildTinDialogState>,
+    pub project_settings_dialog: Option<ProjectSettingsDialogState>,
+    pub init_project_modal: Option<InitProjectModalState>,
+    pub adopt_asset_modal: Option<AdoptAssetModalState>,
+    pub unlock_external_modal: Option<UnlockExternalModalState>,
+    pub readonly_save_modal: Option<ReadOnlySaveModalState>,
+    pub dgn_conflict_modal: Option<DgnConflictModalState>,
     pending_dxf_import_queue: VecDeque<(PathBuf, String)>,
     pub worker: WorkerManager,
     pub active_job: Option<ActiveJobStatus>,
@@ -1382,8 +1529,18 @@ impl AppState {
         Self {
             project_name: "Untitled Havex Project".to_string(),
             project_dir: None,
+            project_mode: ProjectMode::Native,
+            is_legacy_v1_project: false,
+            minescape_description: None,
             project_crs: CrsInfo::default(),
             project_origin: None,
+            project_settings: ProjectSettings::default(),
+            external_links: Vec::new(),
+            external_link_statuses: BTreeMap::new(),
+            workspace_entries: Vec::new(),
+            project_explorer_search: String::new(),
+            selected_workspace_path: None,
+            loaded_file_fingerprints: BTreeMap::new(),
             camera,
             surfaces: Vec::new(),
             boundaries: Vec::new(),
@@ -1416,12 +1573,18 @@ impl AppState {
             dxf_import_group_dialog: None,
             group_dialog: None,
             build_tin_dialog: None,
+            project_settings_dialog: None,
+            init_project_modal: None,
+            adopt_asset_modal: None,
+            unlock_external_modal: None,
+            readonly_save_modal: None,
+            dgn_conflict_modal: None,
             pending_dxf_import_queue: VecDeque::new(),
             worker: WorkerManager::new(),
             active_job: None,
             frame_stats: FrameRenderStats::default(),
             fps: 0.0,
-            status_message: "Ready — Import DXF, DGN, CSV, .dat, or Open .havex project."
+            status_message: "Ready — Import DXF, DGN, CSV, .dat, or Open project folder."
                 .to_string(),
             last_error: None,
             cad_warm_cache_budget_bytes: DEFAULT_CAD_WARM_CACHE_BUDGET_BYTES,
@@ -1812,9 +1975,33 @@ impl AppState {
                 .and_then(|s| s.to_str())
                 .map(ToOwned::to_owned)
         });
+        let source_origin = source_path
+            .as_deref()
+            .and_then(|p| self.classify_source_origin(p));
+        let source_status = source_path
+            .as_deref()
+            .map_or(ExternalLinkStatus::Available, |p| {
+                if p.exists() {
+                    ExternalLinkStatus::Available
+                } else {
+                    ExternalLinkStatus::Missing
+                }
+            });
+        if let Some(ref p) = source_path {
+            self.track_loaded_file_fingerprint(p);
+        }
+        let surface_name = name.into();
+        if let Some(ref origin) = source_origin {
+            let link_name = source_path
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .and_then(|s| s.to_str())
+                .unwrap_or(&surface_name);
+            self.register_external_link_if_needed(origin, link_name, None);
+        }
         let entry = SurfaceLayerState {
             id: id.clone(),
-            name: name.into(),
+            name: surface_name,
             source_path,
             source_layer_name: None,
             group_name,
@@ -1861,6 +2048,8 @@ impl AppState {
             diagnostics_warnings: 0,
             diagnostics_hard_warnings: 0,
             audit_recipe: None,
+            source_origin,
+            source_status,
         };
 
         let resolved_group = entry.resolved_group_name();
@@ -1909,9 +2098,33 @@ impl AppState {
         let resolved_group = file_group_name
             .clone()
             .unwrap_or_else(|| "Imported Layers".to_string());
+        let source_origin = source_path
+            .as_deref()
+            .and_then(|p| self.classify_source_origin(p));
+        let source_status = source_path
+            .as_deref()
+            .map_or(ExternalLinkStatus::Available, |p| {
+                if p.exists() {
+                    ExternalLinkStatus::Available
+                } else {
+                    ExternalLinkStatus::Missing
+                }
+            });
+        if let Some(ref p) = source_path {
+            self.track_loaded_file_fingerprint(p);
+        }
+        let bnd_name = name.into();
+        if let Some(ref origin) = source_origin {
+            let link_name = source_path
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .and_then(|s| s.to_str())
+                .unwrap_or(&bnd_name);
+            self.register_external_link_if_needed(origin, link_name, None);
+        }
         self.boundaries.push(BoundaryLayerState {
             id: id.clone(),
-            name: name.into(),
+            name: bnd_name,
             source_path,
             file_group_name,
             features,
@@ -1932,6 +2145,8 @@ impl AppState {
             show_annotations: false,
             texts: Vec::new(),
             audit_recipe: None,
+            source_origin,
+            source_status,
         });
         self.ensure_cad_group(&resolved_group);
         self.sync_display_order();
@@ -2007,6 +2222,30 @@ impl AppState {
         self.cad_cache_tick = self.cad_cache_tick.saturating_add(1);
         let tick = self.cad_cache_tick;
         let est_bytes = estimate_cad_layer_ram_bytes(Some(&raw_data), &features, &texts);
+        let source_origin = source_path
+            .as_deref()
+            .and_then(|p| self.classify_source_origin(p));
+        let source_status = source_path
+            .as_deref()
+            .map_or(ExternalLinkStatus::Available, |p| {
+                if p.exists() {
+                    ExternalLinkStatus::Available
+                } else {
+                    ExternalLinkStatus::Missing
+                }
+            });
+        if let Some(ref p) = source_path {
+            self.track_loaded_file_fingerprint(p);
+        }
+        if let Some(ref origin) = source_origin {
+            let link_name = source_path
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .and_then(|s| s.to_str())
+                .unwrap_or(&layer_name_str);
+            let sha = audit_recipe.as_ref().and_then(|r| r.source_sha256.clone());
+            self.register_external_link_if_needed(origin, link_name, sha);
+        }
 
         let bnd = BoundaryLayerState {
             id: id.clone(),
@@ -2031,6 +2270,8 @@ impl AppState {
             show_annotations,
             texts,
             audit_recipe,
+            source_origin,
+            source_status,
         };
         let resolved_group = bnd.resolved_file_group();
         self.boundaries.push(bnd);
@@ -2197,6 +2438,16 @@ impl AppState {
                 let color = self.next_palette_color();
                 self.cad_cache_tick = self.cad_cache_tick.saturating_add(1);
                 let tick = self.cad_cache_tick;
+                let source_origin = self.classify_source_origin(path);
+                let source_status = if path.exists() {
+                    ExternalLinkStatus::Available
+                } else {
+                    ExternalLinkStatus::Missing
+                };
+                self.track_loaded_file_fingerprint(path);
+                if let Some(ref origin) = source_origin {
+                    self.register_external_link_if_needed(origin, &file_name, sha.clone());
+                }
                 self.boundaries.push(BoundaryLayerState {
                     id: id.clone(),
                     name: cold.layer_name.clone(),
@@ -2220,6 +2471,8 @@ impl AppState {
                     show_annotations: false,
                     texts: Vec::new(),
                     audit_recipe: recipe,
+                    source_origin,
+                    source_status,
                 });
                 if first_id.is_none() {
                     first_id = Some(id);
@@ -2626,7 +2879,7 @@ impl AppState {
         }
     }
 
-    /// Collect CAD groups (including empty groups) with their member indices in deterministic order.
+    /// Collect CAD groups (including empty groups) with their member indices in ascending name order.
     pub fn ordered_cad_groups(&self) -> Vec<(String, Vec<usize>)> {
         let mut groups: Vec<(String, Vec<usize>)> = self
             .cad_groups
@@ -2641,10 +2894,17 @@ impl AppState {
                 groups.push((gname, vec![idx]));
             }
         }
+        groups.sort_by(|(a, _), (b, _)| cmp_name_asc(a, b));
+        for (_, indices) in &mut groups {
+            indices.sort_by(|&a, &b| {
+                cmp_name_asc(&self.boundaries[a].name, &self.boundaries[b].name)
+                    .then_with(|| cmp_name_asc(&self.boundaries[a].id, &self.boundaries[b].id))
+            });
+        }
         groups
     }
 
-    /// Collect Surface groups (including empty groups) with their member indices in deterministic order.
+    /// Collect Surface groups (including empty groups) with their member indices in ascending name order.
     pub fn ordered_surface_groups(&self) -> Vec<(String, Vec<usize>)> {
         let mut groups: Vec<(String, Vec<usize>)> = self
             .surface_groups
@@ -2658,6 +2918,13 @@ impl AppState {
             } else {
                 groups.push((gname, vec![idx]));
             }
+        }
+        groups.sort_by(|(a, _), (b, _)| cmp_name_asc(a, b));
+        for (_, indices) in &mut groups {
+            indices.sort_by(|&a, &b| {
+                cmp_name_asc(&self.surfaces[a].name, &self.surfaces[b].name)
+                    .then_with(|| cmp_name_asc(&self.surfaces[a].id, &self.surfaces[b].id))
+            });
         }
         groups
     }
@@ -5146,13 +5413,14 @@ impl AppState {
     /// Add an empty seam row to the Multi-Seam SR panel configuration.
     pub fn add_sr_seam_row(&mut self) {
         let idx = self.volume.sr_seams.len();
+        let md = self.project_settings.mining_defaults.sanitized();
         self.volume.sr_seams.push(SrSeamRowState {
             name: format!("Seam {}", idx + 1),
             roof_layer_id: None,
             floor_layer_id: None,
-            sg: 1.30,
-            recovery: 1.0,
-            cot_m: 0.0,
+            sg: md.coal_sg,
+            recovery: md.coal_recovery,
+            cot_m: md.coal_cot_m,
         });
     }
 
@@ -6296,9 +6564,12 @@ impl AppState {
                 JobResult::ProjectSaved {
                     project_dir,
                     layer_count,
+                    workspace_entries,
                     elapsed_ms,
                 } => {
                     self.project_dir = Some(project_dir.clone());
+                    self.is_legacy_v1_project = false;
+                    self.workspace_entries = workspace_entries;
                     self.status_message = format!(
                         "Saved project ({layer_count} layer(s)) to '{}' in {elapsed_ms:.0} ms.",
                         project_dir.display()
@@ -6307,13 +6578,30 @@ impl AppState {
                 }
                 JobResult::ProjectLoaded {
                     project_dir,
+                    open_kind,
                     bundle,
+                    workspace_entries,
                     elapsed_ms,
-                } => match self.apply_loaded_project(project_dir.clone(), *bundle, viewport_aspect)
-                {
+                } => match self.apply_loaded_project_with_context(
+                    project_dir.clone(),
+                    open_kind,
+                    *bundle,
+                    workspace_entries,
+                    viewport_aspect,
+                ) {
                     Ok(layer_count) => {
+                        let mode_note = match open_kind {
+                            ProjectOpenKind::MinescapeSidecarNew => {
+                                " [MineScape Sidecar — read-only until Save]"
+                            }
+                            ProjectOpenKind::HavexV1Legacy => {
+                                " [Legacy v1 — will migrate to .havex/ v2 on Save]"
+                            }
+                            ProjectOpenKind::HavexV2 => "",
+                            ProjectOpenKind::UninitializedFolder => "",
+                        };
                         self.status_message = format!(
-                            "Loaded project '{}' ({layer_count} layer(s)) in {elapsed_ms:.0} ms.",
+                            "Loaded project '{}' ({layer_count} layer(s)) in {elapsed_ms:.0} ms.{mode_note}",
                             project_dir.display()
                         );
                         self.last_error = None;
@@ -6323,6 +6611,104 @@ impl AppState {
                         self.last_error = Some(err.to_string());
                     }
                 },
+                JobResult::WorkspaceScanned {
+                    project_root,
+                    entries,
+                    external_link_statuses,
+                    elapsed_ms,
+                } => {
+                    if self.project_dir.as_deref() == Some(project_root.as_path()) {
+                        self.workspace_entries = entries;
+                        self.external_link_statuses = external_link_statuses;
+                        self.refresh_layer_source_statuses();
+                        self.status_message =
+                            format!("Refreshed Project Explorer in {elapsed_ms:.0} ms.");
+                    }
+                    self.last_error = None;
+                }
+                JobResult::ExternalAssetAdopted {
+                    target,
+                    old_source_path,
+                    new_origin,
+                    new_abs_path,
+                    new_fingerprint,
+                    workspace_entries,
+                    elapsed_ms,
+                } => {
+                    if let Some(fp) = new_fingerprint {
+                        self.loaded_file_fingerprints
+                            .insert(new_abs_path.clone(), fp);
+                    }
+                    self.apply_adopted_origin_to_target(
+                        &target,
+                        &old_source_path,
+                        &new_origin,
+                        &new_abs_path,
+                    );
+                    self.workspace_entries = workspace_entries;
+                    let rel_label = match &new_origin {
+                        AssetOrigin::Internal { rel_path } => rel_path.as_str(),
+                        AssetOrigin::External { abs_path, .. } => abs_path.as_str(),
+                    };
+                    self.status_message = format!(
+                        "Imported external asset into project at '{rel_label}' in {elapsed_ms:.0} ms."
+                    );
+                    self.last_error = None;
+                }
+                JobResult::DesignBytesSaved {
+                    layer_id,
+                    path,
+                    new_fingerprint,
+                    new_internal_origin,
+                    workspace_entries,
+                    elapsed_ms,
+                } => {
+                    self.loaded_file_fingerprints
+                        .insert(path.clone(), new_fingerprint);
+                    if let Some(entries) = workspace_entries {
+                        self.workspace_entries = entries;
+                    }
+                    if let Some(new_origin) = new_internal_origin {
+                        if let Some(ref lid) = layer_id {
+                            self.apply_layer_internal_copy(lid, &path, &new_origin);
+                        }
+                    }
+                    self.status_message = format!(
+                        "Saved '{}' safely with backup protection in {elapsed_ms:.0} ms.",
+                        path.display()
+                    );
+                    self.last_error = None;
+                }
+                JobResult::DesignSaveBlockedReadOnly {
+                    layer_id,
+                    path,
+                    bytes,
+                    message,
+                } => {
+                    self.readonly_save_modal = Some(ReadOnlySaveModalState {
+                        layer_id,
+                        path,
+                        pending_bytes: bytes,
+                        message: message.clone(),
+                    });
+                    self.status_message = message;
+                    self.last_error = None;
+                }
+                JobResult::DesignSaveConflict {
+                    layer_id,
+                    path,
+                    bytes,
+                    message,
+                } => {
+                    self.dgn_conflict_modal = Some(DgnConflictModalState {
+                        layer_id,
+                        path,
+                        pending_bytes: bytes,
+                        message: message.clone(),
+                    });
+                    self.status_message = message;
+                    self.last_error = None;
+                }
                 JobResult::FileExported {
                     path,
                     description,
@@ -6625,7 +7011,18 @@ impl AppState {
             .unwrap_or(&self.project_name);
 
         let mut project = Project::new(name, self.project_crs.clone());
+        project.mode = self.project_mode;
         project.project_origin = self.project_origin;
+        project.minescape_description = self.minescape_description.clone();
+        project.settings = self.project_settings.sanitized();
+
+        // Enforce Review 1 invariant: `external_links` may only contain `AssetOrigin::External`.
+        project.external_links = self
+            .external_links
+            .iter()
+            .filter(|link| matches!(link.origin, AssetOrigin::External { .. }))
+            .cloned()
+            .collect();
 
         let mut geometries: BTreeMap<String, HvxGeometry> = BTreeMap::new();
 
@@ -6634,6 +7031,8 @@ impl AppState {
             meta.visible = surf.visible;
             meta.aabb = Some(surf.base_tin.aabb);
             meta.recipe = surf.audit_recipe.clone();
+            meta.group_name = surf.group_name.clone();
+            meta.source_origin = surf.source_origin.clone();
             project.layers.push(meta);
             geometries.insert(
                 surf.id.clone(),
@@ -6648,6 +7047,8 @@ impl AppState {
                 meta.visible = bnd.visible;
                 meta.aabb = Some(feat.aabb_3d(bnd.elevation_z));
                 meta.recipe = bnd.audit_recipe.clone();
+                meta.group_name = bnd.file_group_name.clone();
+                meta.source_origin = bnd.source_origin.clone();
                 project.layers.push(meta);
                 geometries.insert(
                     bnd.id.clone(),
@@ -6661,6 +7062,8 @@ impl AppState {
                     meta.visible = bnd.visible;
                     meta.aabb = Some(feat.aabb_3d(bnd.elevation_z));
                     meta.recipe = bnd.audit_recipe.clone();
+                    meta.group_name = bnd.file_group_name.clone();
+                    meta.source_origin = bnd.source_origin.clone();
                     project.layers.push(meta);
                     geometries.insert(fid, HvxGeometry::BoundaryPolygon(feat.polygon.clone()));
                 }
@@ -6753,15 +7156,16 @@ impl AppState {
         }
     }
 
-    /// Dispatch saving the current workspace into a `.havex/` directory via the background worker.
+    /// Dispatch saving the current workspace into a project directory (`.havex/` v2 layout)
+    /// via the background worker.
     pub fn dispatch_save_project(&mut self, project_dir: PathBuf) {
-        let derived_name = project_dir
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .filter(|s| !s.trim().is_empty())
-            .map(str::to_string);
+        let derived_name = derive_project_name_from_dir(&project_dir);
         if let Some(ref name) = derived_name {
             self.project_name = name.clone();
+        }
+        if self.project_dir.is_none() {
+            self.project_dir = Some(project_dir.clone());
+            self.reclassify_loaded_sources_for_project(&project_dir);
         }
         let bundle = self.build_project_bundle(derived_name.as_deref());
         let label = format!("Save {}", self.project_name);
@@ -6775,7 +7179,19 @@ impl AppState {
         self.active_job = Some(status);
     }
 
-    /// Dispatch loading a `.havex/` project directory via the background worker.
+    /// Save directly to the currently active project directory when in Project Mode.
+    /// Returns `true` if a background save was dispatched, or `false` if Standalone (caller should
+    /// open Save Project As).
+    pub fn dispatch_save_current_project(&mut self) -> bool {
+        if let Some(dir) = self.project_dir.clone() {
+            self.dispatch_save_project(dir);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Dispatch loading a project directory (Havex v2, legacy v1, or MineScape sidecar) via worker.
     pub fn dispatch_load_project(&mut self, project_dir: PathBuf) {
         let label = format!(
             "Open {}",
@@ -6790,15 +7206,40 @@ impl AppState {
         self.active_job = Some(status);
     }
 
-    /// Replace current `AppState` workspace contents with a loaded `.havex/` `ProjectBundle`.
+    /// Replace current `AppState` workspace contents with a loaded `ProjectBundle`.
     pub fn apply_loaded_project(
         &mut self,
         project_dir: PathBuf,
+        bundle: ProjectBundle,
+        viewport_aspect: f64,
+    ) -> Result<usize, AppError> {
+        let open_kind = detect_project_folder(&project_dir);
+        self.apply_loaded_project_with_context(
+            project_dir,
+            open_kind,
+            bundle,
+            Vec::new(),
+            viewport_aspect,
+        )
+    }
+
+    fn apply_loaded_project_with_context(
+        &mut self,
+        project_dir: PathBuf,
+        open_kind: ProjectOpenKind,
         mut bundle: ProjectBundle,
+        workspace_entries: Vec<ProjectFsEntry>,
         viewport_aspect: f64,
     ) -> Result<usize, AppError> {
         self.surfaces.clear();
         self.boundaries.clear();
+        self.cad_groups.clear();
+        self.surface_groups.clear();
+        self.external_links.clear();
+        self.external_link_statuses.clear();
+        self.loaded_file_fingerprints.clear();
+        self.selected_tree_item = None;
+        self.selected_workspace_path = None;
         self.mesh_manager = MeshLayerManager::new();
         self.line_manager = LineLayerManager::new();
         self.point_manager = PointLayerManager::new();
@@ -6813,11 +7254,41 @@ impl AppState {
         self.next_layer_seq = 1;
 
         self.project_name = bundle.project.name.clone();
-        self.project_dir = Some(project_dir);
+        self.project_dir = Some(project_dir.clone());
+        self.project_mode = bundle.project.mode;
+        self.is_legacy_v1_project = open_kind == ProjectOpenKind::HavexV1Legacy;
+        self.minescape_description = bundle.project.minescape_description.clone();
+        self.workspace_entries = workspace_entries;
         self.project_crs = bundle.project.crs.clone();
         self.project_origin = bundle.project.project_origin;
+        self.project_settings = bundle.project.settings.sanitized();
+        self.volume.overdig_tolerance_m = self.project_settings.mining_defaults.overdig_tolerance_m;
+        if (self.project_settings.mining_defaults.section_ve - 1.0).abs() > 1e-6 {
+            let _ = self
+                .section
+                .view
+                .set_vertical_exaggeration(self.project_settings.mining_defaults.section_ve);
+        }
         if let Some(origin) = self.project_origin {
             self.camera.set_project_origin(origin)?;
+        }
+
+        // Restore external links (strictly `AssetOrigin::External` only per Review 1 invariant).
+        for link in bundle.project.external_links.iter() {
+            if matches!(link.origin, AssetOrigin::External { .. }) {
+                let status = resolve_asset_path(&project_dir, &link.origin)
+                    .map(|(resolved, st)| {
+                        if st == ExternalLinkStatus::Available {
+                            if let Ok(fp) = compute_file_fingerprint(&resolved) {
+                                self.loaded_file_fingerprints.insert(resolved, fp);
+                            }
+                        }
+                        st
+                    })
+                    .unwrap_or(ExternalLinkStatus::Missing);
+                self.external_link_statuses.insert(link.id.clone(), status);
+                self.external_links.push(link.clone());
+            }
         }
 
         let mut loaded_count = 0usize;
@@ -6825,6 +7296,36 @@ impl AppState {
             let Some(geom) = bundle.geometries.remove(&meta.id) else {
                 continue;
             };
+            let (resolved_source_path, source_status) = match &meta.source_origin {
+                Some(origin) => match resolve_asset_path(&project_dir, origin) {
+                    Ok((resolved, st)) => {
+                        if st == ExternalLinkStatus::Available {
+                            if let Ok(fp) = compute_file_fingerprint(&resolved) {
+                                self.loaded_file_fingerprints.insert(resolved.clone(), fp);
+                            }
+                        }
+                        (Some(resolved), st)
+                    }
+                    Err(_) => (None, ExternalLinkStatus::Missing),
+                },
+                None => {
+                    let p = meta
+                        .recipe
+                        .as_ref()
+                        .and_then(|r| r.source_path.as_ref())
+                        .map(PathBuf::from);
+                    (p, ExternalLinkStatus::Available)
+                }
+            };
+            if let Some(ref origin) = meta.source_origin {
+                let link_name = resolved_source_path
+                    .as_ref()
+                    .and_then(|p| p.file_name())
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(&meta.name);
+                let sha = meta.recipe.as_ref().and_then(|r| r.source_sha256.clone());
+                self.register_external_link_if_needed(origin, link_name, sha);
+            }
             match geom {
                 HvxGeometry::TinMesh(tin) => {
                     let origin = self.ensure_project_origin(tin.aabb)?;
@@ -6843,24 +7344,20 @@ impl AppState {
                         shading_mode,
                     );
 
-                    let source_path = meta
-                        .recipe
-                        .as_ref()
-                        .and_then(|r| r.source_path.as_ref())
-                        .map(PathBuf::from);
-
                     let active_area_2d_m2 = tin.area_2d();
-                    let group_name = source_path
-                        .as_ref()
-                        .and_then(|p| p.file_name())
-                        .and_then(|s| s.to_str())
-                        .map(ToOwned::to_owned);
+                    let group_name = meta.group_name.clone().or_else(|| {
+                        resolved_source_path
+                            .as_ref()
+                            .and_then(|p| p.file_name())
+                            .and_then(|s| s.to_str())
+                            .map(ToOwned::to_owned)
+                    });
                     let resolved_group =
                         group_name.clone().unwrap_or_else(|| "Surfaces".to_string());
                     self.surfaces.push(SurfaceLayerState {
                         id: meta.id.clone(),
                         name: meta.name.clone(),
-                        source_path,
+                        source_path: resolved_source_path,
                         source_layer_name: None,
                         group_name,
                         base_tin: Arc::new(tin),
@@ -6906,6 +7403,8 @@ impl AppState {
                         diagnostics_warnings: 0,
                         diagnostics_hard_warnings: 0,
                         audit_recipe: meta.recipe.clone(),
+                        source_origin: meta.source_origin.clone(),
+                        source_status,
                     });
                     self.ensure_surface_group(&resolved_group);
                     loaded_count += 1;
@@ -6950,16 +7449,13 @@ impl AppState {
                             geom,
                             meta.visible,
                         );
-                        let source_path = meta
-                            .recipe
-                            .as_ref()
-                            .and_then(|r| r.source_path.as_ref())
-                            .map(PathBuf::from);
-                        let file_group_name = source_path
-                            .as_ref()
-                            .and_then(|p| p.file_name())
-                            .and_then(|s| s.to_str())
-                            .map(ToOwned::to_owned);
+                        let file_group_name = meta.group_name.clone().or_else(|| {
+                            resolved_source_path
+                                .as_ref()
+                                .and_then(|p| p.file_name())
+                                .and_then(|s| s.to_str())
+                                .map(ToOwned::to_owned)
+                        });
                         self.cad_cache_tick = self.cad_cache_tick.saturating_add(1);
                         let tick = self.cad_cache_tick;
                         let est_bytes =
@@ -6970,7 +7466,7 @@ impl AppState {
                         self.boundaries.push(BoundaryLayerState {
                             id: meta.id.clone(),
                             name: meta.name.clone(),
-                            source_path,
+                            source_path: resolved_source_path,
                             file_group_name,
                             features: vec![feature],
                             raw_data: None,
@@ -6990,6 +7486,8 @@ impl AppState {
                             show_annotations: false,
                             texts: Vec::new(),
                             audit_recipe: meta.recipe.clone(),
+                            source_origin: meta.source_origin.clone(),
+                            source_status,
                         });
                         self.ensure_cad_group(&resolved_cad_group);
                         loaded_count += 1;
@@ -7175,6 +7673,79 @@ impl AppState {
         Ok(())
     }
 
+    /// Open the `File → Project Settings...` modal dialog pre-populated with current project state.
+    pub fn open_project_settings_dialog(&mut self) {
+        self.project_settings_dialog = Some(ProjectSettingsDialogState {
+            active_tab: ProjectSettingsTab::ProjectInfo,
+            draft_name: self.project_name.clone(),
+            draft_crs: self.project_crs.clone(),
+            draft_epsg_text: self
+                .project_crs
+                .epsg
+                .map(|e| e.to_string())
+                .unwrap_or_default(),
+            draft_origin: self.project_origin.unwrap_or([0.0, 0.0, 0.0]),
+            draft_has_origin: self.project_origin.is_some(),
+            draft_settings: self.project_settings.clone(),
+            apply_defaults_to_current: false,
+            error: None,
+        });
+    }
+
+    /// Validate and apply edited project settings to `AppState`.
+    pub fn apply_project_settings(
+        &mut self,
+        name: String,
+        crs: CrsInfo,
+        origin: Option<[f64; 3]>,
+        settings: ProjectSettings,
+        apply_defaults_to_current: bool,
+    ) -> Result<(), AppError> {
+        let trimmed_name = name.trim();
+        if trimmed_name.is_empty() {
+            return Err(AppError::InvalidParameter(
+                "project name cannot be empty".to_string(),
+            ));
+        }
+
+        let clean = settings.sanitized();
+        if clean.info.lock_project_origin {
+            if let Some(o) = origin {
+                if !o.iter().all(|v| v.is_finite()) {
+                    return Err(AppError::InvalidParameter(
+                        "manual project origin must contain finite coordinates".to_string(),
+                    ));
+                }
+                self.project_origin = Some(o);
+                self.camera.set_project_origin(o)?;
+            }
+        }
+
+        self.project_name = trimmed_name.to_string();
+        self.project_crs = crs;
+        self.project_settings = clean;
+
+        if apply_defaults_to_current {
+            let md = &self.project_settings.mining_defaults;
+            self.volume.overdig_tolerance_m = md.overdig_tolerance_m;
+            if (md.section_ve - 1.0).abs() > 1e-6 {
+                let _ = self.section.view.set_vertical_exaggeration(md.section_ve);
+            } else {
+                self.section.view.lock_1_to_1 = true;
+                self.section.view.vertical_exaggeration = 1.0;
+            }
+        }
+
+        self.status_message = format!(
+            "Project settings updated ({} | {} / {} / {}).",
+            self.project_name,
+            self.project_settings.units.length.symbol(),
+            self.project_settings.units.volume.symbol(),
+            self.project_settings.units.mass.symbol(),
+        );
+        Ok(())
+    }
+
     /// Dispatch exporting the active single cross-section points & seam thicknesses to CSV via worker.
     pub fn dispatch_export_single_section_csv(&mut self, path: PathBuf) -> Result<(), AppError> {
         let profiles = self.collect_active_section_profiles()?;
@@ -7184,6 +7755,7 @@ impl AppState {
             .as_ref()
             .map(|d| d.result.seams.clone())
             .unwrap_or_default();
+        let export = self.project_settings.export.sanitized();
         let description = "Cross-Section CSV".to_string();
         let status = self.worker.submit(
             description.clone(),
@@ -7195,6 +7767,7 @@ impl AppState {
                     station_m: None,
                     profiles,
                     seams,
+                    export,
                 }),
             },
         );
@@ -7251,13 +7824,14 @@ impl AppState {
                     "run batch cross-section first before exporting".to_string(),
                 )
             })?;
+        let export = self.project_settings.export.sanitized();
         let description = format!("Batch Cross-Section CSV ({} stations)", items.len());
         let status = self.worker.submit(
             description.clone(),
             JobRequest::ExportFile {
                 path,
                 description,
-                kind: Box::new(ExportJobKind::BatchSectionsCsv { items }),
+                kind: Box::new(ExportJobKind::BatchSectionsCsv { items, export }),
             },
         );
         self.active_job = Some(status);
@@ -7294,13 +7868,19 @@ impl AppState {
             grid_sanity: None,
             elapsed_ms: disp.elapsed_ms,
         };
+        let units = self.project_settings.units.sanitized();
+        let export = self.project_settings.export.sanitized();
         let description = "Cut/Fill Volume CSV".to_string();
         let status = self.worker.submit(
             description.clone(),
             JobRequest::ExportFile {
                 path,
                 description,
-                kind: Box::new(ExportJobKind::CutFillCsv { report }),
+                kind: Box::new(ExportJobKind::CutFillCsv {
+                    report,
+                    units,
+                    export,
+                }),
             },
         );
         self.active_job = Some(status);
@@ -7357,13 +7937,19 @@ impl AppState {
             total,
             elapsed_ms: disp.elapsed_ms,
         };
+        let units = self.project_settings.units.sanitized();
+        let export = self.project_settings.export.sanitized();
         let description = "Multi-Seam SR CSV".to_string();
         let status = self.worker.submit(
             description.clone(),
             JobRequest::ExportFile {
                 path,
                 description,
-                kind: Box::new(ExportJobKind::MultiSeamSrCsv { report }),
+                kind: Box::new(ExportJobKind::MultiSeamSrCsv {
+                    report,
+                    units,
+                    export,
+                }),
             },
         );
         self.active_job = Some(status);
@@ -7403,17 +7989,1271 @@ impl AppState {
             grid_sanity: None,
             elapsed_ms: disp.elapsed_ms,
         };
+        let units = self.project_settings.units.sanitized();
+        let export = self.project_settings.export.sanitized();
         let description = "Overdig/Underdig CSV".to_string();
         let status = self.worker.submit(
             description.clone(),
             JobRequest::ExportFile {
                 path,
                 description,
-                kind: Box::new(ExportJobKind::OverdigCsv { report }),
+                kind: Box::new(ExportJobKind::OverdigCsv {
+                    report,
+                    units,
+                    export,
+                }),
             },
         );
         self.active_job = Some(status);
         Ok(())
+    }
+
+    // -------------------------------------------------------------------------
+    // Project Storage v2, External Links, Export Routing & Safe .dgn Save Flows
+    // -------------------------------------------------------------------------
+
+    /// Returns `true` when a project folder is currently active (Native or MineScape Sidecar).
+    #[inline]
+    pub fn is_project_mode(&self) -> bool {
+        self.project_dir.is_some()
+    }
+
+    /// Inspect `dir` using `detect_project_folder` without mutating disk:
+    /// - `HavexV2` / `HavexV1Legacy` / `MinescapeSidecarNew` -> dispatch background load immediately.
+    /// - `UninitializedFolder` -> open the confirmation modal without leaving Standalone mode.
+    pub fn open_project_folder(&mut self, dir: PathBuf) -> ProjectOpenKind {
+        let kind = detect_project_folder(&dir);
+        match kind {
+            ProjectOpenKind::HavexV2
+            | ProjectOpenKind::HavexV1Legacy
+            | ProjectOpenKind::MinescapeSidecarNew => {
+                self.init_project_modal = None;
+                self.dispatch_load_project(dir);
+            }
+            ProjectOpenKind::UninitializedFolder => {
+                self.status_message =
+                    format!("Folder '{}' is not yet a Havex project.", dir.display());
+                self.init_project_modal = Some(InitProjectModalState { folder: dir });
+            }
+        }
+        kind
+    }
+
+    /// Confirm initializing the selected uninitialized folder as an in-memory Havex v2 project.
+    /// Does not create `.havex/` on disk until the user executes Save Project.
+    pub fn confirm_initialize_project_folder(&mut self) -> bool {
+        let Some(modal) = self.init_project_modal.take() else {
+            return false;
+        };
+        let folder = modal.folder;
+        if let Some(name) = derive_project_name_from_dir(&folder) {
+            self.project_name = name;
+        }
+        self.project_dir = Some(folder.clone());
+        self.project_mode = ProjectMode::Native;
+        self.is_legacy_v1_project = false;
+        self.minescape_description = None;
+        self.reclassify_loaded_sources_for_project(&folder);
+        self.status_message = format!(
+            "Initialized Havex project '{}' in memory (press Ctrl+S to write .havex/).",
+            folder.display()
+        );
+        self.last_error = None;
+        self.dispatch_refresh_workspace();
+        true
+    }
+
+    /// Cancel initializing an uninitialized folder, staying in Standalone mode with zero disk writes.
+    pub fn cancel_initialize_project_folder(&mut self) {
+        self.init_project_modal = None;
+        self.status_message =
+            "Project initialization cancelled — remaining in Standalone mode.".to_string();
+    }
+
+    /// Refresh the Project Explorer workspace tree and External Link availability via background worker.
+    pub fn dispatch_refresh_workspace(&mut self) {
+        let Some(project_root) = self.project_dir.clone() else {
+            return;
+        };
+        let external_links: Vec<(String, AssetOrigin)> = self
+            .external_links
+            .iter()
+            .filter(|l| matches!(l.origin, AssetOrigin::External { .. }))
+            .map(|l| (l.id.clone(), l.origin.clone()))
+            .collect();
+        let status = self.worker.submit(
+            "Refresh Project Explorer",
+            JobRequest::ScanProjectWorkspace {
+                project_root,
+                mode: self.project_mode,
+                external_links,
+            },
+        );
+        self.active_job = Some(status);
+    }
+
+    /// Resolve the default export directory for `category` when Project Mode is active
+    /// (`exports/` for DXF, `reports/` for CSV/Excel), creating the folder on-demand.
+    /// Returns `None` in Standalone mode.
+    pub fn resolve_export_directory(&self, category: ExportCategory) -> Option<PathBuf> {
+        let root = self.project_dir.as_deref()?;
+        ensure_export_dir(root, category).ok()
+    }
+
+    /// Classify `path` relative to the active project root as `Internal` or `External` (Read-Only).
+    /// Returns `None` in Standalone mode.
+    pub fn classify_source_origin(&self, path: &Path) -> Option<AssetOrigin> {
+        let root = self.project_dir.as_deref()?;
+        Some(classify_path_against_project_root(root, path))
+    }
+
+    /// Register an `AssetOrigin::External` entry into `self.external_links` (deduplicated).
+    /// Strictly ignores `AssetOrigin::Internal` to uphold Review 1's invariant.
+    pub fn register_external_link_if_needed(
+        &mut self,
+        origin: &AssetOrigin,
+        display_name: &str,
+        sha256: Option<String>,
+    ) {
+        let AssetOrigin::External {
+            abs_path,
+            rel_path_hint,
+            writable_unlocked,
+        } = origin
+        else {
+            return;
+        };
+
+        let key = normalize_path_key(Path::new(abs_path));
+        if let Some(existing_idx) = self.external_links.iter().position(|link| {
+            matches!(&link.origin, AssetOrigin::External { abs_path: p, .. } if normalize_path_key(Path::new(p)) == key)
+        }) {
+            let new_origin = AssetOrigin::External {
+                abs_path: abs_path.clone(),
+                rel_path_hint: rel_path_hint.clone(),
+                writable_unlocked: *writable_unlocked,
+            };
+            let existing_id = self.external_links[existing_idx].id.clone();
+            self.external_links[existing_idx].origin = new_origin.clone();
+            if sha256.is_some() {
+                self.external_links[existing_idx].last_known_sha256 = sha256;
+            }
+            let status = self.resolve_origin_status(&new_origin);
+            self.external_link_statuses.insert(existing_id, status);
+            return;
+        }
+
+        let id = self.alloc_layer_id("ext");
+        let name = if display_name.trim().is_empty() {
+            Path::new(abs_path)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("External Asset")
+                .to_string()
+        } else {
+            display_name.to_string()
+        };
+        let status = self.resolve_origin_status(origin);
+        self.external_link_statuses.insert(id.clone(), status);
+        self.external_links.push(ExternalLinkMeta {
+            id,
+            display_name: name,
+            origin: origin.clone(),
+            last_known_sha256: sha256,
+        });
+    }
+
+    /// Open a workspace file (double-clicked in Project Explorer or External Links) into the viewport.
+    pub fn open_workspace_file(&mut self, path: PathBuf) -> Result<(), AppError> {
+        if !path.is_file() {
+            return Err(AppError::InvalidParameter(format!(
+                "file '{}' does not exist on disk",
+                path.display()
+            )));
+        }
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        match ext.as_str() {
+            "dgn" => {
+                self.open_dgn_import_dialog_for_group(path, false, None)?;
+            }
+            "dxf" | "dat" | "csv" | "txt" | "xyz" => {
+                self.dispatch_import_cad_file(path);
+            }
+            _ => {
+                self.status_message = format!(
+                    "Unsupported file type '{}' — supported: .dgn, .dxf, .dat, .csv",
+                    path.display()
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Open the "Import / Save As into Project..." modal for an external target.
+    pub fn open_adopt_asset_modal(&mut self, target: ExternalTargetRef) -> Result<(), AppError> {
+        if self.project_dir.is_none() {
+            return Err(AppError::InvalidParameter(
+                "Open or save a project folder before importing external assets into the project."
+                    .to_string(),
+            ));
+        }
+        let source_path = self.resolve_target_source_path(&target).ok_or_else(|| {
+            AppError::InvalidParameter("selected item has no backing file path".to_string())
+        })?;
+        if !source_path.is_file() {
+            return Err(AppError::InvalidParameter(format!(
+                "external file '{}' is missing on disk; relink it first",
+                source_path.display()
+            )));
+        }
+        let target_folder = if source_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("dgn"))
+        {
+            AdoptTargetFolder::Designs
+        } else {
+            AdoptTargetFolder::Imports
+        };
+        let file_name = source_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("asset.dgn")
+            .to_string();
+
+        self.adopt_asset_modal = Some(AdoptAssetModalState {
+            target,
+            source_path,
+            target_folder,
+            subfolder: String::new(),
+            file_name,
+            error: None,
+        });
+        Ok(())
+    }
+
+    /// Dispatch adopting the external asset configured in `adopt_asset_modal` via background worker.
+    pub fn confirm_adopt_external_asset(&mut self) -> Result<(), AppError> {
+        let project_root = self
+            .project_dir
+            .clone()
+            .ok_or_else(|| AppError::InvalidParameter("no active project folder".to_string()))?;
+        let Some(modal) = self.adopt_asset_modal.clone() else {
+            return Ok(());
+        };
+        let file_name = modal.file_name.trim();
+        if file_name.is_empty() {
+            if let Some(m) = self.adopt_asset_modal.as_mut() {
+                m.error = Some("File name cannot be empty.".to_string());
+            }
+            return Err(AppError::InvalidParameter(
+                "file name cannot be empty".to_string(),
+            ));
+        }
+        let subfolder = {
+            let trimmed = modal.subfolder.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        };
+
+        self.adopt_asset_modal = None;
+        let label = format!("Import '{}' into Project", file_name);
+        let status = self.worker.submit(
+            label,
+            JobRequest::AdoptExternalAsset {
+                target: modal.target,
+                project_root,
+                mode: self.project_mode,
+                source_path: modal.source_path,
+                target_folder: modal.target_folder,
+                subfolder,
+                file_name_override: Some(file_name.to_string()),
+            },
+        );
+        self.active_job = Some(status);
+        Ok(())
+    }
+
+    /// Toggle Unlock Edit In-Place / Lock Read-Only for an external target.
+    /// Locking happens immediately; unlocking requires explicit confirmation via `unlock_external_modal`.
+    pub fn request_toggle_unlock_external(
+        &mut self,
+        target: ExternalTargetRef,
+    ) -> Result<(), AppError> {
+        let (is_unlocked, display_name, abs_path) =
+            self.inspect_external_target(&target).ok_or_else(|| {
+                AppError::InvalidParameter("selected item is not an external asset".to_string())
+            })?;
+
+        if is_unlocked {
+            self.set_external_writable_unlocked(&target, &abs_path, false);
+            self.status_message = format!("Locked external asset '{display_name}' as Read-Only.");
+        } else {
+            self.unlock_external_modal = Some(UnlockExternalModalState {
+                target,
+                display_name,
+                abs_path,
+            });
+        }
+        Ok(())
+    }
+
+    /// Confirm unlocking an `[External]` asset for in-place editing after explicit user acknowledgement.
+    pub fn confirm_unlock_external_asset(&mut self) -> bool {
+        let Some(modal) = self.unlock_external_modal.take() else {
+            return false;
+        };
+        self.set_external_writable_unlocked(&modal.target, &modal.abs_path, true);
+        self.status_message = format!(
+            "Unlocked '{}' for in-place editing (Save will write to '{}').",
+            modal.display_name,
+            modal.abs_path.display()
+        );
+        self.last_error = None;
+        true
+    }
+
+    /// Relink a missing or moved `[External]` asset to `new_path`, updating `abs_path` and `rel_path_hint`.
+    pub fn relink_external_asset(
+        &mut self,
+        target: ExternalTargetRef,
+        new_path: PathBuf,
+    ) -> Result<(), AppError> {
+        let old_path = self.resolve_target_source_path(&target);
+        let old_unlocked = self
+            .inspect_external_target(&target)
+            .map(|(unlocked, _, _)| unlocked)
+            .unwrap_or(false);
+
+        let rel_path_hint = self
+            .project_dir
+            .as_deref()
+            .and_then(|root| compute_relative_path_hint(root, &new_path));
+        let new_origin = AssetOrigin::External {
+            abs_path: new_path.to_string_lossy().into_owned(),
+            rel_path_hint,
+            writable_unlocked: old_unlocked,
+        };
+        let new_status = if new_path.exists() {
+            ExternalLinkStatus::Available
+        } else {
+            ExternalLinkStatus::Missing
+        };
+        if new_status == ExternalLinkStatus::Available {
+            self.track_loaded_file_fingerprint(&new_path);
+        }
+
+        let old_key = old_path.as_deref().map(normalize_path_key);
+        let matches_old_path = |p: Option<&Path>| -> bool {
+            match (old_key.as_deref(), p) {
+                (Some(k), Some(cur)) => normalize_path_key(cur) == k,
+                _ => false,
+            }
+        };
+
+        for surf in &mut self.surfaces {
+            let is_direct = matches!(&target, ExternalTargetRef::Surface(id) if id == &surf.id);
+            if is_direct || matches_old_path(surf.source_path.as_deref()) {
+                surf.source_path = Some(new_path.clone());
+                surf.source_origin = Some(new_origin.clone());
+                surf.source_status = new_status;
+            }
+        }
+        for bnd in &mut self.boundaries {
+            let is_direct = match &target {
+                ExternalTargetRef::Boundary(id) => id == &bnd.id,
+                ExternalTargetRef::CadGroup(g) => bnd.resolved_file_group() == *g,
+                _ => false,
+            };
+            if is_direct || matches_old_path(bnd.source_path.as_deref()) {
+                bnd.source_path = Some(new_path.clone());
+                bnd.source_origin = Some(new_origin.clone());
+                bnd.source_status = new_status;
+                if let Some(ref mut cold) = bnd.cold_source {
+                    cold.path = new_path.clone();
+                }
+            }
+        }
+
+        let new_display = new_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("External Asset")
+            .to_string();
+        let mut updated_link = false;
+        for link in &mut self.external_links {
+            let is_direct =
+                matches!(&target, ExternalTargetRef::ExternalLink(id) if id == &link.id);
+            let is_same_old = matches!(&link.origin, AssetOrigin::External { abs_path, .. } if matches_old_path(Some(Path::new(abs_path))));
+            if is_direct || is_same_old {
+                link.origin = new_origin.clone();
+                link.display_name = new_display.clone();
+                self.external_link_statuses
+                    .insert(link.id.clone(), new_status);
+                updated_link = true;
+            }
+        }
+        if !updated_link {
+            self.register_external_link_if_needed(&new_origin, &new_display, None);
+        }
+
+        self.status_message = format!("Relinked external file to '{}'.", new_path.display());
+        self.last_error = None;
+        Ok(())
+    }
+
+    /// Save design file bytes (`.dgn` etc.) through 3-layer safe write protection via background worker:
+    /// - Immediately rejects Read-Only `[External]` assets with `IoError::ReadOnlyExternalAsset`
+    ///   and opens `readonly_save_modal` (offering Import into Project or Unlock Edit In-Place).
+    /// - Passes tracked `FileFingerprint` so external modifications trigger `dgn_conflict_modal`.
+    pub fn dispatch_save_design_bytes(
+        &mut self,
+        layer_id: Option<String>,
+        target_path: PathBuf,
+        bytes: Vec<u8>,
+    ) -> Result<(), AppError> {
+        let source_origin = self.lookup_origin_for_save(layer_id.as_deref(), &target_path);
+        if matches!(
+            source_origin,
+            Some(AssetOrigin::External {
+                writable_unlocked: false,
+                ..
+            })
+        ) {
+            let err = IoError::ReadOnlyExternalAsset {
+                path: target_path.clone(),
+            };
+            self.readonly_save_modal = Some(ReadOnlySaveModalState {
+                layer_id,
+                path: target_path,
+                pending_bytes: bytes,
+                message: err.to_string(),
+            });
+            self.status_message = err.to_string();
+            return Err(AppError::Io(err));
+        }
+
+        let expected_fingerprint = self.loaded_file_fingerprints.get(&target_path).cloned();
+        let backup_dir = self
+            .project_dir
+            .as_ref()
+            .map(|root| root.join(HAVEX_INTERNAL_DIR).join(PROJECT_BACKUPS_DIR));
+        let refresh_project_root = self
+            .project_dir
+            .as_ref()
+            .map(|root| (root.clone(), self.project_mode));
+        let label = format!(
+            "Save {}",
+            target_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("design")
+        );
+        let status = self.worker.submit(
+            label,
+            JobRequest::SaveDesignBytes {
+                layer_id,
+                target_path,
+                bytes,
+                source_origin,
+                backup_dir,
+                max_backups: DEFAULT_MAX_BACKUPS,
+                expected_fingerprint,
+                new_internal_origin: None,
+                refresh_project_root,
+            },
+        );
+        self.active_job = Some(status);
+        Ok(())
+    }
+
+    /// Trigger a protected save for a CAD layer's backing `.dgn` file.
+    pub fn dispatch_save_dgn_layer_file(&mut self, boundary_id: &str) -> Result<(), AppError> {
+        let bnd = self
+            .boundaries
+            .iter()
+            .find(|b| b.id == boundary_id)
+            .ok_or_else(|| AppError::LayerNotFound(boundary_id.to_string()))?;
+        let path = bnd.source_path.clone().ok_or_else(|| {
+            AppError::InvalidParameter("selected CAD layer has no source file path".to_string())
+        })?;
+        let bytes = std::fs::read(&path).map_err(IoError::from)?;
+        self.dispatch_save_design_bytes(Some(boundary_id.to_string()), path, bytes)
+    }
+
+    /// From the Read-Only External Save modal, transition to "Import / Save As into Project...".
+    pub fn resolve_readonly_save_import_into_project(&mut self) -> Result<(), AppError> {
+        let Some(modal) = self.readonly_save_modal.take() else {
+            return Ok(());
+        };
+        let target = self
+            .find_target_for_path(modal.layer_id.as_deref(), &modal.path)
+            .ok_or_else(|| {
+                AppError::InvalidParameter("could not locate external asset to import".to_string())
+            })?;
+        self.open_adopt_asset_modal(target)
+    }
+
+    /// From the Read-Only External Save modal, transition to the explicit Unlock confirmation modal.
+    pub fn resolve_readonly_save_unlock(&mut self) -> Result<(), AppError> {
+        let Some(modal) = self.readonly_save_modal.take() else {
+            return Ok(());
+        };
+        let target = self
+            .find_target_for_path(modal.layer_id.as_deref(), &modal.path)
+            .ok_or_else(|| {
+                AppError::InvalidParameter("could not locate external asset to unlock".to_string())
+            })?;
+        self.request_toggle_unlock_external(target)
+    }
+
+    /// Conflict Choice 1: Reload from Disk — discard pending bytes and refresh disk fingerprint/data.
+    pub fn resolve_dgn_conflict_reload(&mut self) -> Result<(), AppError> {
+        let Some(modal) = self.dgn_conflict_modal.take() else {
+            return Ok(());
+        };
+        let path = modal.path;
+        if path.is_file() {
+            let fp = compute_file_fingerprint(&path)?;
+            self.loaded_file_fingerprints.insert(path.clone(), fp);
+            if path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("dgn"))
+            {
+                let key = normalize_path_key(&path);
+                let matching_ids: Vec<(String, String)> = self
+                    .boundaries
+                    .iter()
+                    .filter(|b| {
+                        b.source_path
+                            .as_deref()
+                            .is_some_and(|p| normalize_path_key(p) == key)
+                    })
+                    .map(|b| (b.id.clone(), b.name.clone()))
+                    .collect();
+                if !matching_ids.is_empty() {
+                    if let Ok(index) = index_dgn_file(&path) {
+                        let by_upper: std::collections::HashMap<String, DgnLayerIndex> = index
+                            .layers
+                            .into_iter()
+                            .map(|l| (l.summary.name.trim().to_ascii_uppercase(), l))
+                            .collect();
+                        for (bid, bname) in matching_ids {
+                            if let Some(layer_idx) =
+                                by_upper.get(&bname.trim().to_ascii_uppercase())
+                            {
+                                if let Some(bnd) = self.boundaries.iter_mut().find(|b| b.id == bid)
+                                {
+                                    let was_loaded = bnd.raw_data.is_some();
+                                    bnd.cold_source = Some(DgnColdSource {
+                                        path: path.clone(),
+                                        origin: index.origin,
+                                        layer_name: layer_idx.summary.name.clone(),
+                                        records: layer_idx.records.clone(),
+                                        summary: layer_idx.summary.clone(),
+                                        total_record_bytes: layer_idx.total_record_bytes,
+                                    });
+                                    bnd.raw_data = None;
+                                    if was_loaded {
+                                        let _ = self.hydrate_cad_layer(&bid);
+                                        let _ = self.sync_boundary_layer(&bid);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.status_message = format!(
+            "Reloaded '{}' from disk; pending conflicting write discarded.",
+            path.display()
+        );
+        self.last_error = None;
+        Ok(())
+    }
+
+    /// Conflict Choice 2: Overwrite (Create Backup First) — bypasses expected fingerprint check
+    /// while forcing a rolling backup before atomic rename.
+    pub fn resolve_dgn_conflict_overwrite_with_backup(&mut self) -> Result<(), AppError> {
+        let Some(modal) = self.dgn_conflict_modal.take() else {
+            return Ok(());
+        };
+        let backup_dir = self
+            .project_dir
+            .as_ref()
+            .map(|root| root.join(HAVEX_INTERNAL_DIR).join(PROJECT_BACKUPS_DIR))
+            .unwrap_or_else(|| {
+                modal
+                    .path
+                    .parent()
+                    .unwrap_or_else(|| Path::new("."))
+                    .join(HAVEX_INTERNAL_DIR)
+                    .join(PROJECT_BACKUPS_DIR)
+            });
+        let source_origin = self.lookup_origin_for_save(modal.layer_id.as_deref(), &modal.path);
+        let refresh_project_root = self
+            .project_dir
+            .as_ref()
+            .map(|root| (root.clone(), self.project_mode));
+        let status = self.worker.submit(
+            "Overwrite with Backup",
+            JobRequest::SaveDesignBytes {
+                layer_id: modal.layer_id,
+                target_path: modal.path,
+                bytes: modal.pending_bytes,
+                source_origin,
+                backup_dir: Some(backup_dir),
+                max_backups: DEFAULT_MAX_BACKUPS,
+                expected_fingerprint: None,
+                new_internal_origin: None,
+                refresh_project_root,
+            },
+        );
+        self.active_job = Some(status);
+        Ok(())
+    }
+
+    /// Conflict Choice 3: Save As Copy into `designs/` — writes atomically to a non-conflicting
+    /// file in `<project_root>/designs/` without touching the conflicting file.
+    pub fn resolve_dgn_conflict_save_copy_to_designs(&mut self) -> Result<(), AppError> {
+        let Some(modal) = self.dgn_conflict_modal.take() else {
+            return Ok(());
+        };
+        let designs_dir = match self.project_dir.as_deref() {
+            Some(root) => root.join(PROJECT_DESIGNS_DIR),
+            None => modal
+                .path
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join(PROJECT_DESIGNS_DIR),
+        };
+        let stem = modal
+            .path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("design");
+        let ext = modal.path.extension().and_then(|s| s.to_str());
+        let ts = current_unix_timestamp();
+        let mut copy_name = match ext {
+            Some(e) if !e.is_empty() => format!("{stem}_copy_{ts}.{e}"),
+            _ => format!("{stem}_copy_{ts}"),
+        };
+        let mut candidate = designs_dir.join(&copy_name);
+        let mut suffix = 1u32;
+        while candidate.exists() {
+            copy_name = match ext {
+                Some(e) if !e.is_empty() => format!("{stem}_copy_{ts}_{suffix}.{e}"),
+                _ => format!("{stem}_copy_{ts}_{suffix}"),
+            };
+            candidate = designs_dir.join(&copy_name);
+            suffix += 1;
+        }
+
+        let new_internal_origin = self.project_dir.as_ref().map(|_| AssetOrigin::Internal {
+            rel_path: format!("{PROJECT_DESIGNS_DIR}/{copy_name}"),
+        });
+        let refresh_project_root = self
+            .project_dir
+            .as_ref()
+            .map(|root| (root.clone(), self.project_mode));
+        let status = self.worker.submit(
+            format!("Save Copy to designs/{copy_name}"),
+            JobRequest::SaveDesignBytes {
+                layer_id: modal.layer_id,
+                target_path: candidate,
+                bytes: modal.pending_bytes,
+                source_origin: new_internal_origin.clone(),
+                backup_dir: None,
+                max_backups: DEFAULT_MAX_BACKUPS,
+                expected_fingerprint: None,
+                new_internal_origin,
+                refresh_project_root,
+            },
+        );
+        self.active_job = Some(status);
+        Ok(())
+    }
+
+    /// Return the external link availability status for `link_id`.
+    pub fn external_link_status(&self, link_id: &str) -> ExternalLinkStatus {
+        self.external_link_statuses
+            .get(link_id)
+            .copied()
+            .unwrap_or(ExternalLinkStatus::Available)
+    }
+
+    /// Resolve the current on-disk path for an `ExternalLinkMeta` entry (if available).
+    pub fn resolve_external_link_path(&self, link: &ExternalLinkMeta) -> Option<PathBuf> {
+        if let Some(ref root) = self.project_dir {
+            if let Ok((resolved, status)) = resolve_asset_path(root, &link.origin) {
+                if status == ExternalLinkStatus::Available {
+                    return Some(resolved);
+                }
+            }
+        }
+        match &link.origin {
+            AssetOrigin::External { abs_path, .. } => {
+                let p = PathBuf::from(abs_path);
+                p.exists().then_some(p)
+            }
+            AssetOrigin::Internal { .. } => None,
+        }
+    }
+
+    fn track_loaded_file_fingerprint(&mut self, path: &Path) {
+        if path.is_file() {
+            if let Ok(fp) = compute_file_fingerprint(path) {
+                self.loaded_file_fingerprints.insert(path.to_path_buf(), fp);
+            }
+        }
+    }
+
+    fn resolve_origin_status(&self, origin: &AssetOrigin) -> ExternalLinkStatus {
+        if let Some(ref root) = self.project_dir {
+            resolve_asset_path(root, origin)
+                .map(|(_, st)| st)
+                .unwrap_or(ExternalLinkStatus::Missing)
+        } else {
+            match origin {
+                AssetOrigin::External { abs_path, .. } => {
+                    if Path::new(abs_path).exists() {
+                        ExternalLinkStatus::Available
+                    } else {
+                        ExternalLinkStatus::Missing
+                    }
+                }
+                AssetOrigin::Internal { rel_path } => {
+                    if Path::new(rel_path).exists() {
+                        ExternalLinkStatus::Available
+                    } else {
+                        ExternalLinkStatus::Missing
+                    }
+                }
+            }
+        }
+    }
+
+    fn reclassify_loaded_sources_for_project(&mut self, project_root: &Path) {
+        let mut to_register: Vec<(AssetOrigin, String, Option<String>)> = Vec::new();
+        for surf in &mut self.surfaces {
+            if let Some(ref p) = surf.source_path {
+                let origin = classify_path_against_project_root(project_root, p);
+                let name = p
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(&surf.name)
+                    .to_string();
+                let sha = surf
+                    .audit_recipe
+                    .as_ref()
+                    .and_then(|r| r.source_sha256.clone());
+                to_register.push((origin.clone(), name, sha));
+                surf.source_origin = Some(origin);
+            }
+        }
+        for bnd in &mut self.boundaries {
+            if let Some(ref p) = bnd.source_path {
+                let origin = classify_path_against_project_root(project_root, p);
+                let name = p
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(&bnd.name)
+                    .to_string();
+                let sha = bnd
+                    .audit_recipe
+                    .as_ref()
+                    .and_then(|r| r.source_sha256.clone());
+                to_register.push((origin.clone(), name, sha));
+                bnd.source_origin = Some(origin);
+            }
+        }
+        for (origin, name, sha) in to_register {
+            self.register_external_link_if_needed(&origin, &name, sha);
+        }
+    }
+
+    fn refresh_layer_source_statuses(&mut self) {
+        let Some(ref root) = self.project_dir else {
+            return;
+        };
+        for surf in &mut self.surfaces {
+            if let Some(ref origin) = surf.source_origin {
+                surf.source_status = resolve_asset_path(root, origin)
+                    .map(|(_, st)| st)
+                    .unwrap_or(ExternalLinkStatus::Missing);
+            }
+        }
+        for bnd in &mut self.boundaries {
+            if let Some(ref origin) = bnd.source_origin {
+                bnd.source_status = resolve_asset_path(root, origin)
+                    .map(|(_, st)| st)
+                    .unwrap_or(ExternalLinkStatus::Missing);
+            }
+        }
+    }
+
+    fn resolve_target_source_path(&self, target: &ExternalTargetRef) -> Option<PathBuf> {
+        match target {
+            ExternalTargetRef::Surface(id) => {
+                self.surfaces
+                    .iter()
+                    .find(|s| s.id == *id)
+                    .and_then(|s| match &s.source_origin {
+                        Some(AssetOrigin::External { abs_path, .. }) => {
+                            Some(PathBuf::from(abs_path))
+                        }
+                        _ => s.source_path.clone(),
+                    })
+            }
+            ExternalTargetRef::Boundary(id) => self
+                .boundaries
+                .iter()
+                .find(|b| b.id == *id)
+                .and_then(|b| match &b.source_origin {
+                    Some(AssetOrigin::External { abs_path, .. }) => Some(PathBuf::from(abs_path)),
+                    _ => b.source_path.clone(),
+                }),
+            ExternalTargetRef::CadGroup(group) => self
+                .boundaries
+                .iter()
+                .find(|b| b.resolved_file_group() == *group && b.is_external())
+                .and_then(|b| match &b.source_origin {
+                    Some(AssetOrigin::External { abs_path, .. }) => Some(PathBuf::from(abs_path)),
+                    _ => b.source_path.clone(),
+                }),
+            ExternalTargetRef::ExternalLink(link_id) => self
+                .external_links
+                .iter()
+                .find(|l| l.id == *link_id)
+                .and_then(|l| match &l.origin {
+                    AssetOrigin::External { abs_path, .. } => Some(PathBuf::from(abs_path)),
+                    AssetOrigin::Internal { .. } => None,
+                }),
+        }
+    }
+
+    fn inspect_external_target(
+        &self,
+        target: &ExternalTargetRef,
+    ) -> Option<(bool, String, PathBuf)> {
+        match target {
+            ExternalTargetRef::Surface(id) => {
+                let s = self.surfaces.iter().find(|s| s.id == *id)?;
+                if let Some(AssetOrigin::External {
+                    abs_path,
+                    writable_unlocked,
+                    ..
+                }) = &s.source_origin
+                {
+                    Some((*writable_unlocked, s.name.clone(), PathBuf::from(abs_path)))
+                } else {
+                    None
+                }
+            }
+            ExternalTargetRef::Boundary(id) => {
+                let b = self.boundaries.iter().find(|b| b.id == *id)?;
+                if let Some(AssetOrigin::External {
+                    abs_path,
+                    writable_unlocked,
+                    ..
+                }) = &b.source_origin
+                {
+                    Some((*writable_unlocked, b.name.clone(), PathBuf::from(abs_path)))
+                } else {
+                    None
+                }
+            }
+            ExternalTargetRef::CadGroup(group) => {
+                let b = self
+                    .boundaries
+                    .iter()
+                    .find(|b| b.resolved_file_group() == *group && b.is_external())?;
+                if let Some(AssetOrigin::External {
+                    abs_path,
+                    writable_unlocked,
+                    ..
+                }) = &b.source_origin
+                {
+                    Some((*writable_unlocked, group.clone(), PathBuf::from(abs_path)))
+                } else {
+                    None
+                }
+            }
+            ExternalTargetRef::ExternalLink(link_id) => {
+                let l = self.external_links.iter().find(|l| l.id == *link_id)?;
+                if let AssetOrigin::External {
+                    abs_path,
+                    writable_unlocked,
+                    ..
+                } = &l.origin
+                {
+                    Some((
+                        *writable_unlocked,
+                        l.display_name.clone(),
+                        PathBuf::from(abs_path),
+                    ))
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    fn set_external_writable_unlocked(
+        &mut self,
+        target: &ExternalTargetRef,
+        abs_path: &Path,
+        unlocked: bool,
+    ) {
+        let key = normalize_path_key(abs_path);
+        for surf in &mut self.surfaces {
+            let direct = matches!(target, ExternalTargetRef::Surface(id) if id == &surf.id);
+            if let Some(AssetOrigin::External {
+                abs_path: p,
+                writable_unlocked,
+                ..
+            }) = &mut surf.source_origin
+            {
+                if direct || normalize_path_key(Path::new(p)) == key {
+                    *writable_unlocked = unlocked;
+                }
+            }
+        }
+        for bnd in &mut self.boundaries {
+            let direct = match target {
+                ExternalTargetRef::Boundary(id) => id == &bnd.id,
+                ExternalTargetRef::CadGroup(g) => bnd.resolved_file_group() == *g,
+                _ => false,
+            };
+            if let Some(AssetOrigin::External {
+                abs_path: p,
+                writable_unlocked,
+                ..
+            }) = &mut bnd.source_origin
+            {
+                if direct || normalize_path_key(Path::new(p)) == key {
+                    *writable_unlocked = unlocked;
+                }
+            }
+        }
+        for link in &mut self.external_links {
+            let direct = matches!(target, ExternalTargetRef::ExternalLink(id) if id == &link.id);
+            if let AssetOrigin::External {
+                abs_path: p,
+                writable_unlocked,
+                ..
+            } = &mut link.origin
+            {
+                if direct || normalize_path_key(Path::new(p)) == key {
+                    *writable_unlocked = unlocked;
+                }
+            }
+        }
+    }
+
+    fn apply_adopted_origin_to_target(
+        &mut self,
+        target: &ExternalTargetRef,
+        old_source_path: &Path,
+        new_origin: &AssetOrigin,
+        new_abs_path: &Path,
+    ) {
+        let old_key = normalize_path_key(old_source_path);
+        let matches_old =
+            |p: Option<&Path>| -> bool { p.is_some_and(|cur| normalize_path_key(cur) == old_key) };
+
+        for surf in &mut self.surfaces {
+            let direct = matches!(target, ExternalTargetRef::Surface(id) if id == &surf.id);
+            if direct || matches_old(surf.source_path.as_deref()) {
+                surf.source_origin = Some(new_origin.clone());
+                surf.source_path = Some(new_abs_path.to_path_buf());
+                surf.source_status = ExternalLinkStatus::Available;
+            }
+        }
+        for bnd in &mut self.boundaries {
+            let direct = match target {
+                ExternalTargetRef::Boundary(id) => id == &bnd.id,
+                ExternalTargetRef::CadGroup(g) => bnd.resolved_file_group() == *g,
+                _ => false,
+            };
+            if direct || matches_old(bnd.source_path.as_deref()) {
+                bnd.source_origin = Some(new_origin.clone());
+                bnd.source_path = Some(new_abs_path.to_path_buf());
+                bnd.source_status = ExternalLinkStatus::Available;
+                if let Some(ref mut cold) = bnd.cold_source {
+                    cold.path = new_abs_path.to_path_buf();
+                }
+            }
+        }
+
+        // Remove adopted entry from `external_links` since `external_links` must only hold External items.
+        self.external_links.retain(|link| {
+            let is_direct = matches!(target, ExternalTargetRef::ExternalLink(id) if id == &link.id);
+            let is_same_old = matches!(&link.origin, AssetOrigin::External { abs_path, .. } if normalize_path_key(Path::new(abs_path)) == old_key);
+            if is_direct || is_same_old {
+                self.external_link_statuses.remove(&link.id);
+                false
+            } else {
+                matches!(link.origin, AssetOrigin::External { .. })
+            }
+        });
+    }
+
+    fn apply_layer_internal_copy(
+        &mut self,
+        layer_id: &str,
+        new_abs_path: &Path,
+        new_origin: &AssetOrigin,
+    ) {
+        if let Some(bnd) = self.boundaries.iter_mut().find(|b| b.id == layer_id) {
+            bnd.source_path = Some(new_abs_path.to_path_buf());
+            bnd.source_origin = Some(new_origin.clone());
+            bnd.source_status = ExternalLinkStatus::Available;
+            if let Some(ref mut cold) = bnd.cold_source {
+                cold.path = new_abs_path.to_path_buf();
+            }
+        } else if let Some(surf) = self.surfaces.iter_mut().find(|s| s.id == layer_id) {
+            surf.source_path = Some(new_abs_path.to_path_buf());
+            surf.source_origin = Some(new_origin.clone());
+            surf.source_status = ExternalLinkStatus::Available;
+        }
+    }
+
+    fn lookup_origin_for_save(
+        &self,
+        layer_id: Option<&str>,
+        target_path: &Path,
+    ) -> Option<AssetOrigin> {
+        if let Some(lid) = layer_id {
+            if let Some(b) = self.boundaries.iter().find(|b| b.id == lid) {
+                if b.source_origin.is_some() {
+                    return b.source_origin.clone();
+                }
+            }
+            if let Some(s) = self.surfaces.iter().find(|s| s.id == lid) {
+                if s.source_origin.is_some() {
+                    return s.source_origin.clone();
+                }
+            }
+        }
+        let key = normalize_path_key(target_path);
+        for b in &self.boundaries {
+            if b.source_path
+                .as_deref()
+                .is_some_and(|p| normalize_path_key(p) == key)
+                && b.source_origin.is_some()
+            {
+                return b.source_origin.clone();
+            }
+        }
+        for s in &self.surfaces {
+            if s.source_path
+                .as_deref()
+                .is_some_and(|p| normalize_path_key(p) == key)
+                && s.source_origin.is_some()
+            {
+                return s.source_origin.clone();
+            }
+        }
+        for link in &self.external_links {
+            if let AssetOrigin::External { abs_path, .. } = &link.origin {
+                if normalize_path_key(Path::new(abs_path)) == key {
+                    return Some(link.origin.clone());
+                }
+            }
+        }
+        self.classify_source_origin(target_path)
+    }
+
+    fn find_target_for_path(
+        &self,
+        layer_id: Option<&str>,
+        path: &Path,
+    ) -> Option<ExternalTargetRef> {
+        if let Some(lid) = layer_id {
+            if self.boundaries.iter().any(|b| b.id == lid) {
+                return Some(ExternalTargetRef::Boundary(lid.to_string()));
+            }
+            if self.surfaces.iter().any(|s| s.id == lid) {
+                return Some(ExternalTargetRef::Surface(lid.to_string()));
+            }
+        }
+        let key = normalize_path_key(path);
+        if let Some(b) = self.boundaries.iter().find(|b| {
+            b.source_path
+                .as_deref()
+                .is_some_and(|p| normalize_path_key(p) == key)
+        }) {
+            return Some(ExternalTargetRef::Boundary(b.id.clone()));
+        }
+        if let Some(s) = self.surfaces.iter().find(|s| {
+            s.source_path
+                .as_deref()
+                .is_some_and(|p| normalize_path_key(p) == key)
+        }) {
+            return Some(ExternalTargetRef::Surface(s.id.clone()));
+        }
+        if let Some(link) = self.external_links.iter().find(|l| {
+            matches!(&l.origin, AssetOrigin::External { abs_path, .. } if normalize_path_key(Path::new(abs_path)) == key)
+        }) {
+            return Some(ExternalTargetRef::ExternalLink(link.id.clone()));
+        }
+        None
+    }
+}
+
+fn derive_project_name_from_dir(project_dir: &Path) -> Option<String> {
+    let raw = project_dir.file_name()?.to_str()?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let stripped = raw
+        .strip_suffix(".havex")
+        .or_else(|| raw.strip_suffix(".HAVEX"))
+        .unwrap_or(raw)
+        .trim();
+    if stripped.is_empty() {
+        Some(raw.to_string())
+    } else {
+        Some(stripped.to_string())
+    }
+}
+
+fn normalize_path_key(path: &Path) -> String {
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let raw = canonical.to_string_lossy().replace('\\', "/");
+    let trimmed = raw.strip_prefix("//?/").unwrap_or(&raw);
+    if cfg!(windows) {
+        trimmed.to_ascii_lowercase()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn classify_path_against_project_root(project_root: &Path, path: &Path) -> AssetOrigin {
+    let root_norm =
+        std::fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf());
+    let path_norm = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+
+    if let Ok(rel) = path_norm.strip_prefix(&root_norm) {
+        let rel_str = rel
+            .components()
+            .filter_map(|c| match c {
+                std::path::Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("/");
+        if !rel_str.is_empty() {
+            return AssetOrigin::Internal { rel_path: rel_str };
+        }
+    }
+
+    let root_key = normalize_path_key(project_root);
+    let path_key = normalize_path_key(path);
+    let prefix = if root_key.ends_with('/') {
+        root_key.clone()
+    } else {
+        format!("{root_key}/")
+    };
+    if path_key.starts_with(&prefix) {
+        let orig_slash = path.to_string_lossy().replace('\\', "/");
+        let orig_trimmed = orig_slash.strip_prefix("//?/").unwrap_or(&orig_slash);
+        let root_slash = project_root.to_string_lossy().replace('\\', "/");
+        let root_trimmed = root_slash.strip_prefix("//?/").unwrap_or(&root_slash);
+        let root_len = root_trimmed.trim_end_matches('/').len();
+        if orig_trimmed.len() > root_len + 1 {
+            let rel_str = orig_trimmed[root_len + 1..]
+                .trim_start_matches('/')
+                .to_string();
+            if !rel_str.is_empty() && !rel_str.contains("..") {
+                return AssetOrigin::Internal { rel_path: rel_str };
+            }
+        }
+    }
+
+    let rel_path_hint = compute_relative_path_hint(project_root, path);
+    AssetOrigin::External {
+        abs_path: path.to_string_lossy().into_owned(),
+        rel_path_hint,
+        writable_unlocked: false,
+    }
+}
+
+/// Compute a portable forward-slash relative path hint from `base` to `target` when both
+/// share the same root/drive prefix. Returns `None` across different drives or non-absolute paths.
+fn compute_relative_path_hint(base: &Path, target: &Path) -> Option<String> {
+    use std::path::Component;
+
+    let base_abs = std::fs::canonicalize(base).unwrap_or_else(|_| base.to_path_buf());
+    let target_abs = std::fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
+
+    let base_comps: Vec<Component<'_>> = base_abs.components().collect();
+    let target_comps: Vec<Component<'_>> = target_abs.components().collect();
+
+    if base_comps.is_empty() || target_comps.is_empty() {
+        return None;
+    }
+
+    // Must share identical Prefix (Windows drive) and RootDir.
+    let mut common = 0usize;
+    while common < base_comps.len() && common < target_comps.len() {
+        let same = match (base_comps[common], target_comps[common]) {
+            (Component::Prefix(a), Component::Prefix(b)) => a
+                .as_os_str()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&b.as_os_str().to_string_lossy()),
+            (Component::RootDir, Component::RootDir) => true,
+            (Component::Normal(a), Component::Normal(b)) => {
+                if cfg!(windows) {
+                    a.to_string_lossy()
+                        .eq_ignore_ascii_case(&b.to_string_lossy())
+                } else {
+                    a == b
+                }
+            }
+            _ => false,
+        };
+        if same {
+            common += 1;
+        } else {
+            break;
+        }
+    }
+
+    // Require at least the drive/root to match.
+    if common == 0 {
+        return None;
+    }
+    if matches!(base_comps.first(), Some(Component::Prefix(_))) && common < 2 {
+        return None;
+    }
+
+    let mut parts: Vec<String> = Vec::new();
+    for comp in &base_comps[common..] {
+        if matches!(comp, Component::Normal(_)) {
+            parts.push("..".to_string());
+        }
+    }
+    for comp in &target_comps[common..] {
+        if let Component::Normal(s) = comp {
+            parts.push(s.to_string_lossy().into_owned());
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("/"))
     }
 }
 
@@ -7501,4 +9341,11 @@ fn polygon_crosses_rect_2d(
         }
     }
     false
+}
+
+fn cmp_name_asc(a: &str, b: &str) -> std::cmp::Ordering {
+    a.bytes()
+        .map(|c| c.to_ascii_lowercase())
+        .cmp(b.bytes().map(|c| c.to_ascii_lowercase()))
+        .then_with(|| a.cmp(b))
 }

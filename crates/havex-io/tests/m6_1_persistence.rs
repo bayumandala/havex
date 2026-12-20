@@ -1,17 +1,21 @@
 #![allow(clippy::unwrap_used)]
 
 use havex_domain::{
-    BoundarySelection, CrsInfo, EdgeLengthMode, LayerAuditRecipe, LayerKind, LayerMeta,
-    MultiSeamConfig, MultiSeamSrRecipe, OverdigConfig, OverdigRecipe, Project, SanitizeConfig,
-    SanitizeRecipe, SeamSpec, SectionLineConfig, TinBuildConfig, TinBuildRecipe, VolumeConfig,
-    VolumeRecipe,
+    AssetOrigin, BoundarySelection, CrsInfo, EdgeLengthMode, ExternalLinkMeta, ExternalLinkStatus,
+    LayerAuditRecipe, LayerKind, LayerMeta, MultiSeamConfig, MultiSeamSrRecipe, OverdigConfig,
+    OverdigRecipe, Project, ProjectMode, SanitizeConfig, SanitizeRecipe, SeamSpec,
+    SectionLineConfig, TinBuildConfig, TinBuildRecipe, VolumeConfig, VolumeRecipe,
 };
 use havex_geom::{Aabb3, BoundaryPolygon, PointCloud, Polyline3D, StringSet, TinMesh, Vec2, Vec3};
 use havex_io::{
-    compute_bytes_sha256, compute_file_sha256, load_project, read_hvxbin_reader, save_project,
-    write_hvxbin_writer, DiagnosticReport, HvxGeometry, HvxGeometryKind, IoError, ProjectBundle,
-    Severity, DEFAULT_ZSTD_LEVEL, FLAG_HAS_BREAKLINES, FLAG_HAS_PART_OFFSETS, FLAG_ZSTD_COMPRESSED,
-    HVXBIN_HEADER_SIZE, HVXBIN_SCHEMA_VERSION, PROJECT_MANIFEST_FILE,
+    adopt_external_asset, compute_bytes_sha256, compute_file_fingerprint, compute_file_sha256,
+    detect_project_folder, ensure_export_dir, list_project_workspace_entries, load_project,
+    read_hvxbin_reader, resolve_asset_path, safe_write_bytes_with_backup, save_project,
+    write_hvxbin_writer, AdoptTargetFolder, DiagnosticReport, ExportCategory, HvxGeometry,
+    HvxGeometryKind, IoError, ProjectBundle, ProjectOpenKind, SafeWriteOptions, Severity,
+    DEFAULT_MAX_BACKUPS, DEFAULT_ZSTD_LEVEL, FLAG_HAS_BREAKLINES, FLAG_HAS_PART_OFFSETS,
+    FLAG_ZSTD_COMPRESSED, HAVEX_INTERNAL_DIR, HVXBIN_HEADER_SIZE, HVXBIN_SCHEMA_VERSION,
+    MINESCAPE_PROJECT_FILE, PROJECT_BACKUPS_DIR, PROJECT_MANIFEST_FILE,
 };
 use std::fs;
 use std::io::Cursor;
@@ -498,23 +502,31 @@ fn project_folder_full_roundtrip_with_recipes_configs_and_diagnostics() {
 
     save_project(&dir, &bundle).unwrap();
 
-    // Verify expected directory structure and no leftover .tmp files
-    assert!(dir.join(PROJECT_MANIFEST_FILE).exists());
-    assert!(dir.join("diagnostics/last_import_report.json").exists());
-    assert!(dir.join("layers/01_topo.hvxbin").exists());
-    assert!(dir.join("layers/02_survey_pts.hvxbin").exists());
-    assert!(dir.join("layers/03_breaklines.hvxbin").exists());
-    assert!(dir.join("layers/04_pit_boundary.hvxbin").exists());
-    assert!(!dir.join("project.json.tmp").exists());
+    // Verify expected v2 `.havex/` directory structure and no leftover .tmp files
+    let internal = dir.join(HAVEX_INTERNAL_DIR);
+    assert!(internal.join(PROJECT_MANIFEST_FILE).exists());
+    assert!(internal
+        .join("diagnostics/last_import_report.json")
+        .exists());
+    assert!(internal.join("layers/01_topo.hvxbin").exists());
+    assert!(internal.join("layers/02_survey_pts.hvxbin").exists());
+    assert!(internal.join("layers/03_breaklines.hvxbin").exists());
+    assert!(internal.join("layers/04_pit_boundary.hvxbin").exists());
+    assert!(!internal.join("project.json.tmp").exists());
+    assert_eq!(detect_project_folder(&dir), ProjectOpenKind::HavexV2);
 
     // Verify streaming file SHA-256 matches in-memory SHA-256
-    let manifest_bytes = fs::read(dir.join(PROJECT_MANIFEST_FILE)).unwrap();
-    let file_hash = compute_file_sha256(&dir.join(PROJECT_MANIFEST_FILE)).unwrap();
+    let manifest_bytes = fs::read(internal.join(PROJECT_MANIFEST_FILE)).unwrap();
+    let file_hash = compute_file_sha256(&internal.join(PROJECT_MANIFEST_FILE)).unwrap();
     assert_eq!(file_hash, compute_bytes_sha256(&manifest_bytes));
 
     // Load back and verify full equality
     let loaded = load_project(&dir).unwrap();
-    assert_eq!(loaded.project.schema_version, 1);
+    assert_eq!(
+        loaded.project.schema_version,
+        Project::CURRENT_SCHEMA_VERSION
+    );
+    assert_eq!(loaded.project.mode, ProjectMode::Native);
     assert_eq!(loaded.project.crs.epsg, Some(32750));
     assert_eq!(loaded.project.layers, bundle.project.layers);
     assert_eq!(loaded.project.sr_configs, bundle.project.sr_configs);
@@ -576,8 +588,10 @@ fn project_load_error_handling_schema_version_missing_layer_and_path_traversal()
     );
     save_project(&dir, &bundle).unwrap();
 
+    let internal = dir.join(HAVEX_INTERNAL_DIR);
+
     // 1. Missing layer file
-    fs::remove_file(dir.join("layers/01_topo.hvxbin")).unwrap();
+    fs::remove_file(internal.join("layers/01_topo.hvxbin")).unwrap();
     let err = load_project(&dir).unwrap_err();
     assert!(matches!(
         err,
@@ -589,8 +603,8 @@ fn project_load_error_handling_schema_version_missing_layer_and_path_traversal()
 
     // 2. Unsupported schema_version in project.json (even with future unknown fields)
     fs::write(
-        dir.join(PROJECT_MANIFEST_FILE),
-        r#"{"schema_version": 2, "future_field": true}"#,
+        internal.join(PROJECT_MANIFEST_FILE),
+        r#"{"schema_version": 99, "future_field": true}"#,
     )
     .unwrap();
     let err = load_project(&dir).unwrap_err();
@@ -598,16 +612,16 @@ fn project_load_error_handling_schema_version_missing_layer_and_path_traversal()
         err,
         IoError::UnsupportedSchemaVersion {
             context: "project.json",
-            found: 2,
-            supported: 1
+            found: 99,
+            supported: 2
         }
     ));
 
     // 3. Path traversal rejection on load
     fs::write(
-        dir.join(PROJECT_MANIFEST_FILE),
+        internal.join(PROJECT_MANIFEST_FILE),
         r#"{
-            "schema_version": 1,
+            "schema_version": 2,
             "name": "Evil",
             "crs": {"epsg": null, "name": "UTM"},
             "layers": [{
@@ -624,9 +638,403 @@ fn project_load_error_handling_schema_version_missing_layer_and_path_traversal()
     assert!(matches!(err, IoError::InvalidProject(_)));
 
     // 4. Corrupt project.json
-    fs::write(dir.join(PROJECT_MANIFEST_FILE), "{not valid json").unwrap();
+    fs::write(internal.join(PROJECT_MANIFEST_FILE), "{not valid json").unwrap();
     let err = load_project(&dir).unwrap_err();
     assert!(matches!(err, IoError::InvalidProject(_)));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn t1_v2_roundtrip_with_mode_external_links_and_layer_provenance() {
+    let dir = unique_temp_dir("t1_v2_roundtrip");
+
+    let mut project = Project::new(
+        "Pit8_Dec2026",
+        CrsInfo {
+            epsg: Some(32750),
+            name: "WGS 84 / UTM zone 50S".to_string(),
+        },
+    );
+    project.mode = ProjectMode::Native;
+    project.project_origin = Some([422_857.125, 9_693_835.625, 15.25]);
+    project.minescape_description = Some("Pit 8 Design Baseline".to_string());
+    project.external_links.push(ExternalLinkMeta {
+        id: "ext_topo".to_string(),
+        display_name: "regional_topo.dgn".to_string(),
+        origin: AssetOrigin::External {
+            abs_path: "D:/shared/regional_topo.dgn".to_string(),
+            rel_path_hint: Some("../shared/regional_topo.dgn".to_string()),
+            writable_unlocked: false,
+        },
+        last_known_sha256: Some(compute_bytes_sha256(b"dummy")),
+    });
+
+    let mut layer = LayerMeta::new("01_design", "Pit 8 Design", LayerKind::SurfaceTin);
+    layer.group_name = Some("pit8_design.dgn".to_string());
+    layer.source_origin = Some(AssetOrigin::Internal {
+        rel_path: "designs/pit8/pit8_design.dgn".to_string(),
+    });
+    assert!(!layer.is_external());
+    assert!(layer.is_writable());
+
+    let mut ext_layer = LayerMeta::new("02_ext", "External Ref", LayerKind::PointCloud);
+    ext_layer.source_origin = Some(AssetOrigin::External {
+        abs_path: "D:/shared/ref.dgn".to_string(),
+        rel_path_hint: None,
+        writable_unlocked: false,
+    });
+    assert!(ext_layer.is_external());
+    assert!(!ext_layer.is_writable());
+
+    project.layers = vec![layer, ext_layer];
+
+    let mut bundle = ProjectBundle::new(project);
+    bundle.geometries.insert(
+        "01_design".to_string(),
+        HvxGeometry::TinMesh(sample_utm_tin()),
+    );
+    bundle.geometries.insert(
+        "02_ext".to_string(),
+        HvxGeometry::PointCloud(sample_utm_point_cloud()),
+    );
+
+    save_project(&dir, &bundle).unwrap();
+    let loaded = load_project(&dir).unwrap();
+
+    assert_eq!(loaded.project.schema_version, 2);
+    assert_eq!(loaded.project.mode, ProjectMode::Native);
+    assert_eq!(
+        loaded.project.project_origin,
+        Some([422_857.125, 9_693_835.625, 15.25])
+    );
+    assert_eq!(
+        loaded.project.minescape_description.as_deref(),
+        Some("Pit 8 Design Baseline")
+    );
+    assert_eq!(loaded.project.external_links, bundle.project.external_links);
+    assert_eq!(loaded.project.layers, bundle.project.layers);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn t2_backward_compatibility_v1_legacy_loads_and_migrates_to_v2() {
+    let legacy_dir = unique_temp_dir("t2_legacy_v1");
+    let v2_dir = unique_temp_dir("t2_migrated_v2");
+
+    // Create a genuine v1 layout: `<legacy_dir>/project.json` + `<legacy_dir>/layers/01_topo.hvxbin`
+    fs::create_dir_all(legacy_dir.join("layers")).unwrap();
+    let tin = sample_utm_tin();
+    let mut hvx_bytes = Vec::new();
+    write_hvxbin_writer(
+        &mut hvx_bytes,
+        &HvxGeometry::TinMesh(tin.clone()),
+        Some([UTM_E, UTM_N, 100.0]),
+        DEFAULT_ZSTD_LEVEL,
+    )
+    .unwrap();
+    fs::write(legacy_dir.join("layers/01_topo.hvxbin"), &hvx_bytes).unwrap();
+    fs::write(
+        legacy_dir.join(PROJECT_MANIFEST_FILE),
+        r#"{
+            "schema_version": 1,
+            "name": "Legacy Pit",
+            "crs": { "epsg": 32750, "name": "UTM 50S" },
+            "project_origin": [500000.0, 9800000.0, 100.0],
+            "layers": [{
+                "id": "01_topo",
+                "name": "Topo Legacy",
+                "kind": "surface_tin",
+                "visible": true,
+                "data_path": "layers/01_topo.hvxbin"
+            }]
+        }"#,
+    )
+    .unwrap();
+
+    assert_eq!(
+        detect_project_folder(&legacy_dir),
+        ProjectOpenKind::HavexV1Legacy
+    );
+
+    let loaded = load_project(&legacy_dir).unwrap();
+    assert_eq!(loaded.project.schema_version, 1);
+    assert_eq!(loaded.project.name, "Legacy Pit");
+    assert_eq!(loaded.project.layers.len(), 1);
+    assert_eq!(
+        loaded.geometries.get("01_topo"),
+        Some(&HvxGeometry::TinMesh(tin))
+    );
+
+    // Save loaded legacy bundle into a v2 folder -> upgrades schema_version to 2 under `.havex/`
+    save_project(&v2_dir, &loaded).unwrap();
+    assert_eq!(detect_project_folder(&v2_dir), ProjectOpenKind::HavexV2);
+    assert!(v2_dir
+        .join(HAVEX_INTERNAL_DIR)
+        .join(PROJECT_MANIFEST_FILE)
+        .exists());
+
+    let migrated = load_project(&v2_dir).unwrap();
+    assert_eq!(migrated.project.schema_version, 2);
+    assert_eq!(migrated.project.name, "Legacy Pit");
+    assert_eq!(migrated.project.layers.len(), 1);
+
+    let _ = fs::remove_dir_all(&legacy_dir);
+    let _ = fs::remove_dir_all(&v2_dir);
+}
+
+#[test]
+fn t3_minescape_sidecar_is_non_destructive_until_first_save() {
+    let mns_dir = unique_temp_dir("t3_minescape_sidecar");
+    fs::create_dir_all(mns_dir.join("designs")).unwrap();
+    fs::create_dir_all(mns_dir.join("autocad")).unwrap();
+    fs::write(mns_dir.join("designs/pit8.dgn"), b"synthetic_dgn").unwrap();
+
+    let mns_content = "\
+# MineScape Project
+MNS_DESCRIPTION = \"SNK Pit 8-14\"
+MNS_VERSION = 5.7
+MNS_ORIGINX = 422857
+MNS_ORIGINY = 9693835
+MNS_ORIGINZ = 0
+MNS_DGNUNIT = Metres
+MNS_QUADRANT = 1
+";
+    let mns_file = mns_dir.join(MINESCAPE_PROJECT_FILE);
+    fs::write(&mns_file, mns_content).unwrap();
+    let before_fp = compute_file_fingerprint(&mns_file).unwrap();
+
+    assert_eq!(
+        detect_project_folder(&mns_dir),
+        ProjectOpenKind::MinescapeSidecarNew
+    );
+
+    let loaded = load_project(&mns_dir).unwrap();
+    assert_eq!(loaded.project.mode, ProjectMode::MinescapeSidecar);
+    assert_eq!(
+        loaded.project.project_origin,
+        Some([422_857.0, 9_693_835.0, 0.0])
+    );
+    assert_eq!(
+        loaded.project.minescape_description.as_deref(),
+        Some("SNK Pit 8-14")
+    );
+
+    // Zero disk mutation: `.havex/` must NOT exist yet and `.mnsproject` must be untouched.
+    assert!(!mns_dir.join(HAVEX_INTERNAL_DIR).exists());
+    assert_eq!(compute_file_fingerprint(&mns_file).unwrap(), before_fp);
+
+    // Workspace explorer lists MineScape folders and hides `.mnsproject` / `.havex/`.
+    let entries = list_project_workspace_entries(&mns_dir, ProjectMode::MinescapeSidecar).unwrap();
+    let top_names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(top_names, vec!["autocad", "designs"]);
+
+    // First save creates `.havex/` lazily while keeping `.mnsproject` untouched.
+    save_project(&mns_dir, &loaded).unwrap();
+    assert!(mns_dir
+        .join(HAVEX_INTERNAL_DIR)
+        .join(PROJECT_MANIFEST_FILE)
+        .exists());
+    assert_eq!(detect_project_folder(&mns_dir), ProjectOpenKind::HavexV2);
+    assert_eq!(compute_file_fingerprint(&mns_file).unwrap(), before_fp);
+
+    let _ = fs::remove_dir_all(&mns_dir);
+}
+
+#[test]
+fn t4_relative_path_portability_and_path_traversal_guard() {
+    let dir_a = unique_temp_dir("t4_pc_a");
+    let dir_b = unique_temp_dir("t4_pc_b");
+
+    let mut project = Project::new("Portable Pit", CrsInfo::default());
+    let mut layer = LayerMeta::new("01_topo", "Topo", LayerKind::SurfaceTin);
+    layer.source_origin = Some(AssetOrigin::Internal {
+        rel_path: "designs/pit8/topo.dgn".to_string(),
+    });
+    project.layers.push(layer);
+
+    let mut bundle = ProjectBundle::new(project);
+    bundle.geometries.insert(
+        "01_topo".to_string(),
+        HvxGeometry::TinMesh(sample_utm_tin()),
+    );
+    save_project(&dir_a, &bundle).unwrap();
+    fs::create_dir_all(dir_a.join("designs/pit8")).unwrap();
+    fs::write(dir_a.join("designs/pit8/topo.dgn"), b"dgn_payload").unwrap();
+
+    // Move entire project folder to a new directory (simulate opening on another PC).
+    fs::rename(&dir_a, &dir_b).unwrap();
+
+    let loaded = load_project(&dir_b).unwrap();
+    let origin = loaded.project.layers[0].source_origin.as_ref().unwrap();
+    let (resolved, status) = resolve_asset_path(&dir_b, origin).unwrap();
+    assert_eq!(status, ExternalLinkStatus::Available);
+    assert_eq!(resolved, dir_b.join("designs/pit8/topo.dgn"));
+
+    // Malicious path traversal & absolute/drive paths on AssetOrigin::Internal must be rejected.
+    for evil in [
+        "../../secret.dgn",
+        "..\\..\\secret.dgn",
+        "C:\\outside.hvxbin",
+        "C:outside.hvxbin",
+        "/etc/passwd",
+        "\\\\server\\share\\file.dgn",
+    ] {
+        let err = resolve_asset_path(
+            &dir_b,
+            &AssetOrigin::Internal {
+                rel_path: evil.to_string(),
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, IoError::InvalidProject(_)),
+            "expected InvalidProject for '{evil}', got {err:?}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir_b);
+}
+
+#[test]
+fn t5_missing_external_link_loads_cleanly_and_relinks() {
+    let dir = unique_temp_dir("t5_ext_relink");
+    let ext_orig = unique_temp_dir("t5_ext_src");
+    let ext_moved = unique_temp_dir("t5_ext_moved");
+
+    fs::create_dir_all(&ext_orig).unwrap();
+    fs::create_dir_all(&ext_moved).unwrap();
+    let ext_file = ext_orig.join("survey.dgn");
+    fs::write(&ext_file, b"survey_data").unwrap();
+
+    let mut project = Project::new("Relink Test", CrsInfo::default());
+    project.external_links.push(ExternalLinkMeta {
+        id: "link_1".to_string(),
+        display_name: "survey.dgn".to_string(),
+        origin: AssetOrigin::External {
+            abs_path: ext_file.to_string_lossy().into_owned(),
+            rel_path_hint: None,
+            writable_unlocked: false,
+        },
+        last_known_sha256: Some(compute_file_sha256(&ext_file).unwrap()),
+    });
+
+    let bundle = ProjectBundle::new(project);
+    save_project(&dir, &bundle).unwrap();
+
+    // Move external file away -> project still loads, status is Missing.
+    let relocated = ext_moved.join("survey.dgn");
+    fs::rename(&ext_file, &relocated).unwrap();
+
+    let mut loaded = load_project(&dir).unwrap();
+    let (_, status) = resolve_asset_path(&dir, &loaded.project.external_links[0].origin).unwrap();
+    assert_eq!(status, ExternalLinkStatus::Missing);
+
+    // Relink to new location -> status returns to Available.
+    loaded.project.external_links[0].origin = AssetOrigin::External {
+        abs_path: relocated.to_string_lossy().into_owned(),
+        rel_path_hint: None,
+        writable_unlocked: false,
+    };
+    let (resolved, status) =
+        resolve_asset_path(&dir, &loaded.project.external_links[0].origin).unwrap();
+    assert_eq!(status, ExternalLinkStatus::Available);
+    assert_eq!(resolved, relocated);
+
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&ext_orig);
+    let _ = fs::remove_dir_all(&ext_moved);
+}
+
+#[test]
+fn t6_adopt_external_asset_and_on_demand_export_dirs() {
+    let dir = unique_temp_dir("t6_adopt_export");
+    let ext_dir = unique_temp_dir("t6_ext");
+    fs::create_dir_all(&dir).unwrap();
+    fs::create_dir_all(&ext_dir).unwrap();
+
+    let src = ext_dir.join("pit8_raw.dgn");
+    fs::write(&src, b"immutable_source_bytes").unwrap();
+    let src_hash = compute_file_sha256(&src).unwrap();
+
+    assert!(!dir.join("designs").exists());
+    let origin = adopt_external_asset(
+        &dir,
+        &src,
+        AdoptTargetFolder::Designs,
+        Some("pit8/2026-12"),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        origin,
+        AssetOrigin::Internal {
+            rel_path: "designs/pit8/2026-12/pit8_raw.dgn".to_string()
+        }
+    );
+
+    let adopted_path = dir.join("designs/pit8/2026-12/pit8_raw.dgn");
+    assert_eq!(fs::read(&adopted_path).unwrap(), b"immutable_source_bytes");
+    assert_eq!(compute_file_sha256(&src).unwrap(), src_hash);
+
+    // Re-adopting to the same target must not silently overwrite.
+    let dup = adopt_external_asset(
+        &dir,
+        &src,
+        AdoptTargetFolder::Designs,
+        Some("pit8/2026-12"),
+        None,
+    );
+    assert!(matches!(dup, Err(IoError::InvalidProject(_))));
+
+    // On-demand export directories.
+    let exp = ensure_export_dir(&dir, ExportCategory::CadDxf).unwrap();
+    let rep = ensure_export_dir(&dir, ExportCategory::ReportCsvOrExcel).unwrap();
+    assert_eq!(exp, dir.join("exports"));
+    assert_eq!(rep, dir.join("reports"));
+    assert!(exp.is_dir());
+    assert!(rep.is_dir());
+
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&ext_dir);
+}
+
+#[test]
+fn t7_three_layer_safe_write_backups_conflict_and_atomic() {
+    let dir = unique_temp_dir("t7_safe_write");
+    let target = dir.join("designs/pit8.dgn");
+    let backups = dir.join(HAVEX_INTERNAL_DIR).join(PROJECT_BACKUPS_DIR);
+
+    let mut opts = SafeWriteOptions {
+        backup_dir: Some(backups.clone()),
+        max_backups: DEFAULT_MAX_BACKUPS,
+        expected_fingerprint: None,
+    };
+
+    // Initial write + 7 overwrites -> 5 backups retained, zero `.tmp` left behind.
+    let mut fp = safe_write_bytes_with_backup(&target, b"initial", &opts).unwrap();
+    for i in 1..=7u32 {
+        opts.expected_fingerprint = Some(fp);
+        fp = safe_write_bytes_with_backup(&target, format!("save-{i}").as_bytes(), &opts).unwrap();
+    }
+
+    let backup_count = fs::read_dir(&backups).unwrap().count();
+    assert_eq!(backup_count, 5);
+
+    let tmp_count = fs::read_dir(dir.join("designs"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+        .count();
+    assert_eq!(tmp_count, 0);
+
+    // External modification must trigger ExternalModificationConflict without overwriting.
+    fs::write(&target, b"external_edit").unwrap();
+    opts.expected_fingerprint = Some(fp);
+    let err = safe_write_bytes_with_backup(&target, b"havex_edit", &opts).unwrap_err();
+    assert!(matches!(err, IoError::ExternalModificationConflict { .. }));
+    assert_eq!(fs::read(&target).unwrap(), b"external_edit");
 
     let _ = fs::remove_dir_all(&dir);
 }

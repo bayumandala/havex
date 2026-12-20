@@ -5,7 +5,10 @@
 //! Multi-Seam SR, Overdig/Underdig, and cross-section slicing) run off the UI thread so the
 //! 3D viewport stays responsive at 60 FPS and jobs can be cancelled cleanly without panic or deadlock.
 
-use havex_domain::{MultiSeamSrReport, OverdigReport, SanitizeConfig, VolumeReport};
+use havex_domain::{
+    AssetOrigin, ExportConventions, ExternalLinkStatus, MultiSeamSrReport, OverdigReport,
+    ProjectMode, SanitizeConfig, UnitSettings, VolumeReport,
+};
 use havex_geom::{
     boundary_polygons_overlap_2d, build_cdt, compute_multi_seam_sr, compute_overdig_underdig,
     compute_tin_volume, extract_contours, generate_batch_section_lines, slice_multi_seam_section,
@@ -15,18 +18,32 @@ use havex_geom::{
     SurfaceSectionProfile, TextAnnotation, TinMesh, TinVolumeResult, SR_MIN_COAL_TON,
 };
 use havex_io::{
-    compute_file_sha256, extract_boundary_features_with_mode, load_project, read_ascii_file,
-    read_dgn_file, read_dxf_file, sanitize_raw_data, save_project, write_batch_sections_csv,
-    write_batch_sections_dxf, write_contours_dxf_with_mode, write_multi_seam_sr_csv,
-    write_overdig_report_csv, write_section_csv, write_section_dxf,
-    write_tin_dxf_3dface_with_breaklines, write_volume_report_csv, AsciiFormatConfig,
-    BoundaryHoleMode, ContourDxfMode, DgnReadOptions, DiagnosticReport, DxfReadOptions, IoError,
-    ProjectBundle, RawImportData, SectionDxfOptions,
+    adopt_external_asset, compute_file_fingerprint, compute_file_sha256, detect_project_folder,
+    extract_boundary_features_with_mode, list_project_workspace_entries, load_project,
+    read_ascii_file, read_dgn_file, read_dxf_file, resolve_asset_path,
+    safe_write_bytes_with_backup, sanitize_raw_data, save_project,
+    write_batch_sections_csv_with_options, write_batch_sections_dxf, write_contours_dxf_with_mode,
+    write_multi_seam_sr_csv_with_options, write_overdig_report_csv_with_options,
+    write_section_csv_with_options, write_section_dxf, write_tin_dxf_3dface_with_breaklines,
+    write_volume_report_csv_with_options, AdoptTargetFolder, AsciiFormatConfig, BoundaryHoleMode,
+    ContourDxfMode, DgnReadOptions, DiagnosticReport, DxfReadOptions, FileFingerprint, IoError,
+    ProjectBundle, ProjectFsEntry, ProjectOpenKind, RawImportData, SafeWriteOptions,
+    SectionDxfOptions,
 };
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::Instant;
+
+/// Identifies an external asset target for Import into Project, Unlock/Lock, or Relink actions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExternalTargetRef {
+    Surface(String),
+    Boundary(String),
+    CadGroup(String),
+    ExternalLink(String),
+}
 
 /// Progress update emitted from a background worker to the UI thread.
 #[derive(Debug, Clone)]
@@ -324,18 +341,26 @@ pub enum ExportJobKind {
         station_m: Option<f64>,
         profiles: Vec<SurfaceSectionProfile>,
         seams: Vec<SeamSectionProfile>,
+        export: ExportConventions,
     },
     BatchSectionsCsv {
         items: Vec<BatchSectionItem>,
+        export: ExportConventions,
     },
     CutFillCsv {
         report: VolumeReport,
+        units: UnitSettings,
+        export: ExportConventions,
     },
     MultiSeamSrCsv {
         report: MultiSeamSrReport,
+        units: UnitSettings,
+        export: ExportConventions,
     },
     OverdigCsv {
         report: OverdigReport,
+        units: UnitSettings,
+        export: ExportConventions,
     },
 }
 
@@ -532,6 +557,31 @@ pub enum JobRequest {
     LoadProject {
         project_dir: PathBuf,
     },
+    ScanProjectWorkspace {
+        project_root: PathBuf,
+        mode: ProjectMode,
+        external_links: Vec<(String, AssetOrigin)>,
+    },
+    AdoptExternalAsset {
+        target: ExternalTargetRef,
+        project_root: PathBuf,
+        mode: ProjectMode,
+        source_path: PathBuf,
+        target_folder: AdoptTargetFolder,
+        subfolder: Option<String>,
+        file_name_override: Option<String>,
+    },
+    SaveDesignBytes {
+        layer_id: Option<String>,
+        target_path: PathBuf,
+        bytes: Vec<u8>,
+        source_origin: Option<AssetOrigin>,
+        backup_dir: Option<PathBuf>,
+        max_backups: usize,
+        expected_fingerprint: Option<FileFingerprint>,
+        new_internal_origin: Option<AssetOrigin>,
+        refresh_project_root: Option<(PathBuf, ProjectMode)>,
+    },
     ExportFile {
         path: PathBuf,
         description: String,
@@ -607,12 +657,50 @@ pub enum JobResult {
     ProjectSaved {
         project_dir: PathBuf,
         layer_count: usize,
+        workspace_entries: Vec<ProjectFsEntry>,
         elapsed_ms: f64,
     },
     ProjectLoaded {
         project_dir: PathBuf,
+        open_kind: ProjectOpenKind,
         bundle: Box<ProjectBundle>,
+        workspace_entries: Vec<ProjectFsEntry>,
         elapsed_ms: f64,
+    },
+    WorkspaceScanned {
+        project_root: PathBuf,
+        entries: Vec<ProjectFsEntry>,
+        external_link_statuses: BTreeMap<String, ExternalLinkStatus>,
+        elapsed_ms: f64,
+    },
+    ExternalAssetAdopted {
+        target: ExternalTargetRef,
+        old_source_path: PathBuf,
+        new_origin: AssetOrigin,
+        new_abs_path: PathBuf,
+        new_fingerprint: Option<FileFingerprint>,
+        workspace_entries: Vec<ProjectFsEntry>,
+        elapsed_ms: f64,
+    },
+    DesignBytesSaved {
+        layer_id: Option<String>,
+        path: PathBuf,
+        new_fingerprint: FileFingerprint,
+        new_internal_origin: Option<AssetOrigin>,
+        workspace_entries: Option<Vec<ProjectFsEntry>>,
+        elapsed_ms: f64,
+    },
+    DesignSaveBlockedReadOnly {
+        layer_id: Option<String>,
+        path: PathBuf,
+        bytes: Vec<u8>,
+        message: String,
+    },
+    DesignSaveConflict {
+        layer_id: Option<String>,
+        path: PathBuf,
+        bytes: Vec<u8>,
+        message: String,
     },
     FileExported {
         path: PathBuf,
@@ -1719,6 +1807,7 @@ fn execute_job(
                 ),
             );
             let layer_count = bundle.project.layers.len();
+            let mode = bundle.project.mode;
             if let Err(e) = save_project(&project_dir, &bundle) {
                 return JobOutcome::Failed {
                     job_id,
@@ -1731,12 +1820,15 @@ fn execute_job(
                     stage: "Save Project".to_string(),
                 };
             }
+            let workspace_entries =
+                list_project_workspace_entries(&project_dir, mode).unwrap_or_default();
             send_progress(progress_tx, job_id, 1.0, "Complete", "Project saved.");
             JobOutcome::Completed {
                 job_id,
                 result: Box::new(JobResult::ProjectSaved {
                     project_dir,
                     layer_count,
+                    workspace_entries,
                     elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
                 }),
             }
@@ -1752,10 +1844,11 @@ fn execute_job(
             send_progress(
                 progress_tx,
                 job_id,
-                0.25,
+                0.20,
                 "Loading project",
                 format!("Reading {}...", project_dir.display()),
             );
+            let open_kind = detect_project_folder(&project_dir);
             let bundle = match load_project(&project_dir) {
                 Ok(b) => b,
                 Err(e) => {
@@ -1771,14 +1864,241 @@ fn execute_job(
                     stage: "Load Project".to_string(),
                 };
             }
+            send_progress(
+                progress_tx,
+                job_id,
+                0.75,
+                "Scanning workspace",
+                format!("Indexing files in {}...", project_dir.display()),
+            );
+            let workspace_entries =
+                list_project_workspace_entries(&project_dir, bundle.project.mode)
+                    .unwrap_or_default();
             send_progress(progress_tx, job_id, 1.0, "Complete", "Project loaded.");
             JobOutcome::Completed {
                 job_id,
                 result: Box::new(JobResult::ProjectLoaded {
                     project_dir,
+                    open_kind,
                     bundle: Box::new(bundle),
+                    workspace_entries,
                     elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
                 }),
+            }
+        }
+
+        JobRequest::ScanProjectWorkspace {
+            project_root,
+            mode,
+            external_links,
+        } => {
+            if is_cancelled(cancel) {
+                return JobOutcome::Cancelled {
+                    job_id,
+                    stage: "Scan Workspace".to_string(),
+                };
+            }
+            send_progress(
+                progress_tx,
+                job_id,
+                0.30,
+                "Scanning workspace",
+                format!("Refreshing {}...", project_root.display()),
+            );
+            let entries = match list_project_workspace_entries(&project_root, mode) {
+                Ok(e) => e,
+                Err(e) => {
+                    return JobOutcome::Failed {
+                        job_id,
+                        error: e.to_string(),
+                    };
+                }
+            };
+            if is_cancelled(cancel) {
+                return JobOutcome::Cancelled {
+                    job_id,
+                    stage: "Scan Workspace".to_string(),
+                };
+            }
+            let mut external_link_statuses = BTreeMap::new();
+            for (link_id, origin) in external_links {
+                let status = resolve_asset_path(&project_root, &origin)
+                    .map(|(_, st)| st)
+                    .unwrap_or(ExternalLinkStatus::Missing);
+                external_link_statuses.insert(link_id, status);
+            }
+            send_progress(progress_tx, job_id, 1.0, "Complete", "Workspace refreshed.");
+            JobOutcome::Completed {
+                job_id,
+                result: Box::new(JobResult::WorkspaceScanned {
+                    project_root,
+                    entries,
+                    external_link_statuses,
+                    elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+                }),
+            }
+        }
+
+        JobRequest::AdoptExternalAsset {
+            target,
+            project_root,
+            mode,
+            source_path,
+            target_folder,
+            subfolder,
+            file_name_override,
+        } => {
+            if is_cancelled(cancel) {
+                return JobOutcome::Cancelled {
+                    job_id,
+                    stage: "Import into Project".to_string(),
+                };
+            }
+            send_progress(
+                progress_tx,
+                job_id,
+                0.35,
+                "Importing asset",
+                format!("Copying {} into project...", source_path.display()),
+            );
+            let new_origin = match adopt_external_asset(
+                &project_root,
+                &source_path,
+                target_folder,
+                subfolder.as_deref(),
+                file_name_override.as_deref(),
+            ) {
+                Ok(origin) => origin,
+                Err(e) => {
+                    return JobOutcome::Failed {
+                        job_id,
+                        error: e.to_string(),
+                    };
+                }
+            };
+            let new_abs_path = match &new_origin {
+                AssetOrigin::Internal { rel_path } => project_root.join(rel_path),
+                AssetOrigin::External { abs_path, .. } => PathBuf::from(abs_path),
+            };
+            let new_fingerprint = compute_file_fingerprint(&new_abs_path).ok();
+            let workspace_entries =
+                list_project_workspace_entries(&project_root, mode).unwrap_or_default();
+            send_progress(progress_tx, job_id, 1.0, "Complete", "Asset imported.");
+            JobOutcome::Completed {
+                job_id,
+                result: Box::new(JobResult::ExternalAssetAdopted {
+                    target,
+                    old_source_path: source_path,
+                    new_origin,
+                    new_abs_path,
+                    new_fingerprint,
+                    workspace_entries,
+                    elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+                }),
+            }
+        }
+
+        JobRequest::SaveDesignBytes {
+            layer_id,
+            target_path,
+            bytes,
+            source_origin,
+            backup_dir,
+            max_backups,
+            expected_fingerprint,
+            new_internal_origin,
+            refresh_project_root,
+        } => {
+            if is_cancelled(cancel) {
+                return JobOutcome::Cancelled {
+                    job_id,
+                    stage: "Save Design".to_string(),
+                };
+            }
+            if matches!(
+                source_origin,
+                Some(AssetOrigin::External {
+                    writable_unlocked: false,
+                    ..
+                })
+            ) {
+                let err = IoError::ReadOnlyExternalAsset {
+                    path: target_path.clone(),
+                };
+                return JobOutcome::Completed {
+                    job_id,
+                    result: Box::new(JobResult::DesignSaveBlockedReadOnly {
+                        layer_id,
+                        path: target_path,
+                        bytes,
+                        message: err.to_string(),
+                    }),
+                };
+            }
+
+            send_progress(
+                progress_tx,
+                job_id,
+                0.40,
+                "Saving design",
+                format!(
+                    "Writing {} with backup protection...",
+                    target_path.display()
+                ),
+            );
+
+            let opts = SafeWriteOptions {
+                backup_dir,
+                max_backups,
+                expected_fingerprint,
+            };
+            match safe_write_bytes_with_backup(&target_path, &bytes, &opts) {
+                Ok(new_fingerprint) => {
+                    let workspace_entries = refresh_project_root.map(|(root, mode)| {
+                        list_project_workspace_entries(&root, mode).unwrap_or_default()
+                    });
+                    send_progress(progress_tx, job_id, 1.0, "Complete", "Design saved.");
+                    JobOutcome::Completed {
+                        job_id,
+                        result: Box::new(JobResult::DesignBytesSaved {
+                            layer_id,
+                            path: target_path,
+                            new_fingerprint,
+                            new_internal_origin,
+                            workspace_entries,
+                            elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+                        }),
+                    }
+                }
+                Err(IoError::ExternalModificationConflict { path }) => {
+                    let message =
+                        IoError::ExternalModificationConflict { path: path.clone() }.to_string();
+                    JobOutcome::Completed {
+                        job_id,
+                        result: Box::new(JobResult::DesignSaveConflict {
+                            layer_id,
+                            path,
+                            bytes,
+                            message,
+                        }),
+                    }
+                }
+                Err(IoError::ReadOnlyExternalAsset { path }) => {
+                    let message = IoError::ReadOnlyExternalAsset { path: path.clone() }.to_string();
+                    JobOutcome::Completed {
+                        job_id,
+                        result: Box::new(JobResult::DesignSaveBlockedReadOnly {
+                            layer_id,
+                            path,
+                            bytes,
+                            message,
+                        }),
+                    }
+                }
+                Err(e) => JobOutcome::Failed {
+                    job_id,
+                    error: e.to_string(),
+                },
             }
         }
 
@@ -1856,20 +2176,38 @@ fn execute_job(
                     station_m,
                     profiles,
                     seams,
-                } => write_section_csv(&path, &section_id, station_m, &profiles, &seams)
+                    export,
+                } => write_section_csv_with_options(
+                    &path,
+                    &section_id,
+                    station_m,
+                    &profiles,
+                    &seams,
+                    &export,
+                )
+                .map_err(|e| e.to_string()),
+                ExportJobKind::BatchSectionsCsv { items, export } => {
+                    write_batch_sections_csv_with_options(&path, &items, &export)
+                        .map_err(|e| e.to_string())
+                }
+                ExportJobKind::CutFillCsv {
+                    report,
+                    units,
+                    export,
+                } => write_volume_report_csv_with_options(&path, &report, &units, &export)
                     .map_err(|e| e.to_string()),
-                ExportJobKind::BatchSectionsCsv { items } => {
-                    write_batch_sections_csv(&path, &items).map_err(|e| e.to_string())
-                }
-                ExportJobKind::CutFillCsv { report } => {
-                    write_volume_report_csv(&path, &report).map_err(|e| e.to_string())
-                }
-                ExportJobKind::MultiSeamSrCsv { report } => {
-                    write_multi_seam_sr_csv(&path, &report).map_err(|e| e.to_string())
-                }
-                ExportJobKind::OverdigCsv { report } => {
-                    write_overdig_report_csv(&path, &report).map_err(|e| e.to_string())
-                }
+                ExportJobKind::MultiSeamSrCsv {
+                    report,
+                    units,
+                    export,
+                } => write_multi_seam_sr_csv_with_options(&path, &report, &units, &export)
+                    .map_err(|e| e.to_string()),
+                ExportJobKind::OverdigCsv {
+                    report,
+                    units,
+                    export,
+                } => write_overdig_report_csv_with_options(&path, &report, &units, &export)
+                    .map_err(|e| e.to_string()),
             };
 
             if let Err(error) = res {

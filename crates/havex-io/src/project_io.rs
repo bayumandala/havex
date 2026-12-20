@@ -1,11 +1,16 @@
-//! Folder-based `.havex/` project persistence (`project.json`, `diagnostics/`, `layers/*.hvxbin`).
+//! Project storage v2 (`<Project>/.havex/`), legacy v1 fallback (`*.havex/`),
+//! non-destructive MineScape sidecar support, asset resolution, adopt, and workspace scanning.
 
 use crate::diagnostics::DiagnosticReport;
 use crate::error::IoError;
 use crate::hvxbin::{
     read_hvxbin_file, write_hvxbin_writer, HvxGeometry, HvxGeometryKind, DEFAULT_ZSTD_LEVEL,
 };
-use havex_domain::{LayerKind, Project};
+use crate::mnsproject::parse_mnsproject_file;
+use crate::safe_write::{build_sibling_temp_path, write_bytes_atomic_sibling};
+use havex_domain::{
+    AssetOrigin, CrsInfo, ExternalLinkStatus, LayerKind, LengthUnit, Project, ProjectMode,
+};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -13,14 +18,66 @@ use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
-/// Manifest filename inside a `.havex/` project directory.
+/// Internal Havex metadata/cache directory inside a v2 project root.
+pub const HAVEX_INTERNAL_DIR: &str = ".havex";
+/// Manifest filename inside `.havex/` (v2) or project root (legacy v1).
 pub const PROJECT_MANIFEST_FILE: &str = "project.json";
 /// Subdirectory storing `.hvxbin` geometry files.
 pub const PROJECT_LAYERS_DIR: &str = "layers";
 /// Subdirectory storing diagnostic reports.
 pub const PROJECT_DIAGNOSTICS_DIR: &str = "diagnostics";
+/// On-demand working folder for `.dgn` and CAD design strings.
+pub const PROJECT_DESIGNS_DIR: &str = "designs";
+/// On-demand folder for adopted raw survey/CAD inputs (`.dxf`, `.dat`, `.csv`).
+pub const PROJECT_IMPORTS_DIR: &str = "imports";
+/// On-demand default output folder for spatial/CAD exports (`.dxf`).
+pub const PROJECT_EXPORTS_DIR: &str = "exports";
+/// On-demand default output folder for calculation reports (`.csv`, `.xlsx`).
+pub const PROJECT_REPORTS_DIR: &str = "reports";
+/// Rolling backup directory inside `.havex/` for protected `.dgn` writes.
+pub const PROJECT_BACKUPS_DIR: &str = "backups";
+/// MineScape project metadata marker file.
+pub const MINESCAPE_PROJECT_FILE: &str = ".mnsproject";
 
-/// Complete in-memory representation of a `.havex/` project folder.
+/// Detection result when opening a candidate project folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProjectOpenKind {
+    /// `<dir>/.havex/project.json` exists (v2 Native or MinescapeSidecar).
+    HavexV2,
+    /// `<dir>/project.json` exists (legacy v0.1 `*.havex/` layout).
+    HavexV1Legacy,
+    /// `<dir>/.mnsproject` exists without `.havex/` (non-destructive sidecar).
+    MinescapeSidecarNew,
+    /// Neither `.havex/project.json`, `project.json`, nor `.mnsproject` exists.
+    UninitializedFolder,
+}
+
+/// Export routing category for on-demand project output directories.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportCategory {
+    CadDxf,
+    ReportCsvOrExcel,
+}
+
+/// Target workspace folder when adopting an external asset into the project.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdoptTargetFolder {
+    Designs,
+    Imports,
+}
+
+/// Physical filesystem entry returned for the Project Explorer tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectFsEntry {
+    pub name: String,
+    /// Relative path from `project_root` using `/` separators.
+    pub rel_path: String,
+    pub is_dir: bool,
+    pub size_bytes: Option<u64>,
+    pub children: Vec<ProjectFsEntry>,
+}
+
+/// Complete in-memory representation of a Havex project.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProjectBundle {
     pub project: Project,
@@ -71,9 +128,28 @@ pub fn compute_file_sha256(path: &Path) -> Result<String, IoError> {
     Ok(out)
 }
 
-/// Save a `ProjectBundle` into a `.havex/` folder with safe atomic writes.
+/// Inspect `dir` without modifying disk to classify how Havex should open it.
+pub fn detect_project_folder(dir: &Path) -> ProjectOpenKind {
+    if dir
+        .join(HAVEX_INTERNAL_DIR)
+        .join(PROJECT_MANIFEST_FILE)
+        .is_file()
+    {
+        ProjectOpenKind::HavexV2
+    } else if dir.join(PROJECT_MANIFEST_FILE).is_file() {
+        ProjectOpenKind::HavexV1Legacy
+    } else if dir.join(MINESCAPE_PROJECT_FILE).is_file() {
+        ProjectOpenKind::MinescapeSidecarNew
+    } else {
+        ProjectOpenKind::UninitializedFolder
+    }
+}
+
+/// Save a `ProjectBundle` into `<project_dir>/.havex/` (schema v2) with atomic writes.
 pub fn save_project(project_dir: &Path, bundle: &ProjectBundle) -> Result<(), IoError> {
-    if bundle.project.schema_version != Project::CURRENT_SCHEMA_VERSION {
+    if !(Project::MIN_SUPPORTED_SCHEMA_VERSION..=Project::CURRENT_SCHEMA_VERSION)
+        .contains(&bundle.project.schema_version)
+    {
         return Err(IoError::UnsupportedSchemaVersion {
             context: "project.json",
             found: bundle.project.schema_version,
@@ -82,6 +158,7 @@ pub fn save_project(project_dir: &Path, bundle: &ProjectBundle) -> Result<(), Io
     }
 
     let mut manifest = bundle.project.clone();
+    manifest.schema_version = Project::CURRENT_SCHEMA_VERSION;
     let mut seen_ids = BTreeSet::new();
 
     for layer in &mut manifest.layers {
@@ -98,6 +175,10 @@ pub fn save_project(project_dir: &Path, bundle: &ProjectBundle) -> Result<(), Io
         }
         validate_safe_relative_path(&layer.data_path)?;
 
+        if let Some(AssetOrigin::Internal { rel_path }) = &layer.source_origin {
+            validate_safe_relative_path(rel_path)?;
+        }
+
         let geom = bundle.geometries.get(&layer.id).ok_or_else(|| {
             IoError::InvalidProject(format!(
                 "missing geometry payload in bundle for layer '{}'",
@@ -107,14 +188,20 @@ pub fn save_project(project_dir: &Path, bundle: &ProjectBundle) -> Result<(), Io
         ensure_layer_geometry_compatible(&layer.id, layer.kind, geom.kind())?;
     }
 
-    fs::create_dir_all(project_dir)?;
-    fs::create_dir_all(project_dir.join(PROJECT_LAYERS_DIR))?;
+    for link in &manifest.external_links {
+        if let AssetOrigin::Internal { rel_path } = &link.origin {
+            validate_safe_relative_path(rel_path)?;
+        }
+    }
+
+    let internal_dir = project_dir.join(HAVEX_INTERNAL_DIR);
+    fs::create_dir_all(internal_dir.join(PROJECT_LAYERS_DIR))?;
 
     for layer in &manifest.layers {
         let geom = bundle.geometries.get(&layer.id).ok_or_else(|| {
             IoError::InvalidProject(format!("missing geometry for layer '{}'", layer.id))
         })?;
-        let target_path = project_dir.join(&layer.data_path);
+        let target_path = internal_dir.join(&layer.data_path);
         if let Some(parent) = target_path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -131,26 +218,67 @@ pub fn save_project(project_dir: &Path, bundle: &ProjectBundle) -> Result<(), Io
             }
         };
         validate_safe_relative_path(&rel_diag)?;
-        let diag_path = project_dir.join(&rel_diag);
+        let diag_path = internal_dir.join(&rel_diag);
         if let Some(parent) = diag_path.parent() {
             fs::create_dir_all(parent)?;
         }
         let diag_json = serde_json::to_vec_pretty(report).map_err(|e| {
             IoError::InvalidProject(format!("failed to serialize diagnostic report: {e}"))
         })?;
-        write_bytes_atomic(&diag_path, &diag_json)?;
+        write_bytes_atomic_sibling(&diag_path, &diag_json)?;
     }
 
     let manifest_json = serde_json::to_vec_pretty(&manifest)
         .map_err(|e| IoError::InvalidProject(format!("failed to serialize project.json: {e}")))?;
-    write_bytes_atomic(&project_dir.join(PROJECT_MANIFEST_FILE), &manifest_json)?;
+    write_bytes_atomic_sibling(&internal_dir.join(PROJECT_MANIFEST_FILE), &manifest_json)?;
 
     Ok(())
 }
 
-/// Load a `.havex/` project folder from disk with strict schema and layer validation.
+/// Load a Havex v2 project, legacy v1 `.havex/` project, or non-destructive MineScape sidecar
+/// folder from disk without mutating any files on disk.
 pub fn load_project(project_dir: &Path) -> Result<ProjectBundle, IoError> {
-    let manifest_path = project_dir.join(PROJECT_MANIFEST_FILE);
+    match detect_project_folder(project_dir) {
+        ProjectOpenKind::HavexV2 => load_manifest_dir(&project_dir.join(HAVEX_INTERNAL_DIR)),
+        ProjectOpenKind::HavexV1Legacy => load_manifest_dir(project_dir),
+        ProjectOpenKind::MinescapeSidecarNew => load_minescape_sidecar_readonly(project_dir),
+        ProjectOpenKind::UninitializedFolder => Err(IoError::InvalidProject(format!(
+            "no Havex or MineScape project found in '{}'",
+            project_dir.display()
+        ))),
+    }
+}
+
+fn load_minescape_sidecar_readonly(project_dir: &Path) -> Result<ProjectBundle, IoError> {
+    let mns_path = project_dir.join(MINESCAPE_PROJECT_FILE);
+    let mns = parse_mnsproject_file(&mns_path)?;
+
+    let name = project_dir
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "MineScape Project".to_string());
+
+    let mut project = Project::new(name, CrsInfo::default());
+    project.mode = ProjectMode::MinescapeSidecar;
+    project.project_origin = mns.origin;
+    project.minescape_description = mns.description;
+    if let Some(unit) = mns.dgn_unit.as_deref() {
+        let lower = unit.trim().to_ascii_lowercase();
+        if lower.contains("foot") || lower.contains("feet") || lower == "ft" {
+            project.settings.units.length = LengthUnit::Foot;
+        } else if lower.contains("millimet") || lower == "mm" {
+            project.settings.units.length = LengthUnit::Millimeter;
+        } else if lower.contains("metr") || lower.contains("meter") || lower == "m" {
+            project.settings.units.length = LengthUnit::Meter;
+        }
+    }
+
+    Ok(ProjectBundle::new(project))
+}
+
+fn load_manifest_dir(internal_dir: &Path) -> Result<ProjectBundle, IoError> {
+    let manifest_path = internal_dir.join(PROJECT_MANIFEST_FILE);
     let raw_manifest = fs::read_to_string(&manifest_path).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             IoError::InvalidProject(format!("missing manifest '{}'", manifest_path.display()))
@@ -173,7 +301,9 @@ pub fn load_project(project_dir: &Path) -> Result<ProjectBundle, IoError> {
             "project.json schema_version out of u32 range: {schema_version_u64}"
         ))
     })?;
-    if schema_version != Project::CURRENT_SCHEMA_VERSION {
+    if !(Project::MIN_SUPPORTED_SCHEMA_VERSION..=Project::CURRENT_SCHEMA_VERSION)
+        .contains(&schema_version)
+    {
         return Err(IoError::UnsupportedSchemaVersion {
             context: "project.json",
             found: schema_version,
@@ -204,7 +334,11 @@ pub fn load_project(project_dir: &Path) -> Result<ProjectBundle, IoError> {
         }
         validate_safe_relative_path(&layer.data_path)?;
 
-        let layer_path = project_dir.join(&layer.data_path);
+        if let Some(AssetOrigin::Internal { rel_path }) = &layer.source_origin {
+            validate_safe_relative_path(rel_path)?;
+        }
+
+        let layer_path = internal_dir.join(&layer.data_path);
         if !layer_path.exists() {
             return Err(IoError::MissingLayerFile {
                 layer_id: layer.id.clone(),
@@ -217,10 +351,16 @@ pub fn load_project(project_dir: &Path) -> Result<ProjectBundle, IoError> {
         geometries.insert(layer.id.clone(), bin.geometry);
     }
 
+    for link in &project.external_links {
+        if let AssetOrigin::Internal { rel_path } = &link.origin {
+            validate_safe_relative_path(rel_path)?;
+        }
+    }
+
     let last_import_report = match &project.last_import_report_path {
         Some(rel_path) if !rel_path.trim().is_empty() => {
             validate_safe_relative_path(rel_path)?;
-            let diag_path = project_dir.join(rel_path);
+            let diag_path = internal_dir.join(rel_path);
             let raw = fs::read_to_string(&diag_path).map_err(|e| {
                 IoError::InvalidProject(format!(
                     "failed to read diagnostic report '{}': {e}",
@@ -233,7 +373,7 @@ pub fn load_project(project_dir: &Path) -> Result<ProjectBundle, IoError> {
             Some(report)
         }
         _ => {
-            let default_path = project_dir.join(Project::DEFAULT_DIAGNOSTICS_PATH);
+            let default_path = internal_dir.join(Project::DEFAULT_DIAGNOSTICS_PATH);
             if default_path.exists() {
                 let raw = fs::read_to_string(&default_path)?;
                 let report: DiagnosticReport = serde_json::from_str(&raw).map_err(|e| {
@@ -253,6 +393,214 @@ pub fn load_project(project_dir: &Path) -> Result<ProjectBundle, IoError> {
     })
 }
 
+/// Resolve an `AssetOrigin` against `project_root`.
+///
+/// - `AssetOrigin::Internal`: strictly enforces path-traversal guards.
+/// - `AssetOrigin::External`: checks `abs_path`, then falls back to `rel_path_hint`;
+///   returns `ExternalLinkStatus::Missing` without error if absent on disk.
+pub fn resolve_asset_path(
+    project_root: &Path,
+    origin: &AssetOrigin,
+) -> Result<(PathBuf, ExternalLinkStatus), IoError> {
+    match origin {
+        AssetOrigin::Internal { rel_path } => {
+            validate_safe_relative_path(rel_path)?;
+            let resolved = project_root.join(rel_path);
+            let status = if resolved.exists() {
+                ExternalLinkStatus::Available
+            } else {
+                ExternalLinkStatus::Missing
+            };
+            Ok((resolved, status))
+        }
+        AssetOrigin::External {
+            abs_path,
+            rel_path_hint,
+            ..
+        } => {
+            if !abs_path.trim().is_empty() {
+                let abs = PathBuf::from(abs_path);
+                if abs.exists() {
+                    return Ok((abs, ExternalLinkStatus::Available));
+                }
+            }
+            if let Some(hint) = rel_path_hint {
+                if !hint.trim().is_empty() {
+                    let candidate = project_root.join(hint);
+                    if candidate.exists() {
+                        return Ok((candidate, ExternalLinkStatus::Available));
+                    }
+                }
+            }
+            Ok((PathBuf::from(abs_path), ExternalLinkStatus::Missing))
+        }
+    }
+}
+
+/// Adopt (copy) an external file into `designs/` or `imports/` (with optional subfolder)
+/// on-demand using an atomic write. Never modifies `source_path` and never overwrites an
+/// existing destination file silently.
+pub fn adopt_external_asset(
+    project_root: &Path,
+    source_path: &Path,
+    target_folder: AdoptTargetFolder,
+    subfolder: Option<&str>,
+    file_name_override: Option<&str>,
+) -> Result<AssetOrigin, IoError> {
+    if !source_path.is_file() {
+        return Err(IoError::InvalidProject(format!(
+            "source asset '{}' does not exist or is not a file",
+            source_path.display()
+        )));
+    }
+
+    let base_dir = match target_folder {
+        AdoptTargetFolder::Designs => PROJECT_DESIGNS_DIR,
+        AdoptTargetFolder::Imports => PROJECT_IMPORTS_DIR,
+    };
+
+    let mut rel_parts: Vec<String> = vec![base_dir.to_string()];
+
+    if let Some(sub) = subfolder {
+        let trimmed = sub.trim();
+        if !trimmed.is_empty() {
+            validate_safe_relative_path(trimmed)?;
+            for seg in trimmed.split(['/', '\\']) {
+                if !seg.is_empty() && seg != "." {
+                    rel_parts.push(seg.to_string());
+                }
+            }
+        }
+    }
+
+    let file_name = match file_name_override {
+        Some(name) if !name.trim().is_empty() => {
+            let trimmed = name.trim();
+            validate_single_file_name(trimmed)?;
+            trimmed.to_string()
+        }
+        _ => {
+            let raw = source_path
+                .file_name()
+                .ok_or_else(|| {
+                    IoError::InvalidProject(format!(
+                        "source asset '{}' has no filename",
+                        source_path.display()
+                    ))
+                })?
+                .to_string_lossy()
+                .into_owned();
+            validate_single_file_name(&raw)?;
+            raw
+        }
+    };
+
+    rel_parts.push(file_name);
+    let rel_path = rel_parts.join("/");
+    validate_safe_relative_path(&rel_path)?;
+
+    let dest_path = project_root.join(&rel_path);
+    if dest_path.exists() {
+        return Err(IoError::InvalidProject(format!(
+            "target asset '{rel_path}' already exists in project"
+        )));
+    }
+
+    let bytes = fs::read(source_path)?;
+    write_bytes_atomic_sibling(&dest_path, &bytes)?;
+
+    Ok(AssetOrigin::Internal { rel_path })
+}
+
+/// Ensure the on-demand export directory (`exports/` or `reports/`) exists and return its path.
+pub fn ensure_export_dir(
+    project_root: &Path,
+    category: ExportCategory,
+) -> Result<PathBuf, IoError> {
+    let sub = match category {
+        ExportCategory::CadDxf => PROJECT_EXPORTS_DIR,
+        ExportCategory::ReportCsvOrExcel => PROJECT_REPORTS_DIR,
+    };
+    let dir = project_root.join(sub);
+    fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+/// Scan the physical project workspace tree for Project Explorer, ignoring `.havex/`, `.git/`,
+/// hidden dot-entries, and temporary `*.tmp` files.
+pub fn list_project_workspace_entries(
+    project_root: &Path,
+    _mode: ProjectMode,
+) -> Result<Vec<ProjectFsEntry>, IoError> {
+    if !project_root.is_dir() {
+        return Err(IoError::InvalidProject(format!(
+            "project root '{}' is not a directory",
+            project_root.display()
+        )));
+    }
+    scan_dir_recursive(project_root, "")
+}
+
+fn scan_dir_recursive(dir: &Path, rel_prefix: &str) -> Result<Vec<ProjectFsEntry>, IoError> {
+    let mut entries = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if should_skip_workspace_entry(&name) {
+            continue;
+        }
+        let file_type = entry.file_type()?;
+        if file_type.is_symlink() {
+            continue;
+        }
+        let rel_path = if rel_prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{rel_prefix}/{name}")
+        };
+
+        if file_type.is_dir() {
+            let children = scan_dir_recursive(&entry.path(), &rel_path)?;
+            entries.push(ProjectFsEntry {
+                name,
+                rel_path,
+                is_dir: true,
+                size_bytes: None,
+                children,
+            });
+        } else if file_type.is_file() {
+            let size_bytes = entry.metadata().ok().map(|m| m.len());
+            entries.push(ProjectFsEntry {
+                name,
+                rel_path,
+                is_dir: false,
+                size_bytes,
+                children: Vec::new(),
+            });
+        }
+    }
+
+    entries.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| {
+                a.name
+                    .to_ascii_lowercase()
+                    .cmp(&b.name.to_ascii_lowercase())
+            })
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    Ok(entries)
+}
+
+fn should_skip_workspace_entry(name: &str) -> bool {
+    name == HAVEX_INTERNAL_DIR
+        || name == ".git"
+        || name == MINESCAPE_PROJECT_FILE
+        || name.starts_with('.')
+        || name.ends_with(".tmp")
+}
+
 fn validate_layer_id(id: &str) -> Result<(), IoError> {
     if id.trim().is_empty() {
         return Err(IoError::InvalidProject(
@@ -267,7 +615,44 @@ fn validate_layer_id(id: &str) -> Result<(), IoError> {
     Ok(())
 }
 
-fn validate_safe_relative_path(rel: &str) -> Result<(), IoError> {
+fn validate_single_file_name(name: &str) -> Result<(), IoError> {
+    if name.trim().is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+        || has_windows_drive_prefix(name)
+    {
+        return Err(IoError::InvalidProject(format!(
+            "invalid file name '{name}'"
+        )));
+    }
+    Ok(())
+}
+
+/// Strictly validate that `rel` is a safe relative path within the project root.
+/// Rejects empty paths, NUL bytes, leading `/` or `\`, Windows drive prefixes (`C:...`),
+/// and any `..` traversal component across both `/` and `\` separators.
+pub(crate) fn validate_safe_relative_path(rel: &str) -> Result<(), IoError> {
+    if rel.trim().is_empty() || rel.contains('\0') {
+        return Err(IoError::InvalidProject(format!(
+            "path '{rel}' must be a non-empty relative path"
+        )));
+    }
+    if rel.starts_with('/') || rel.starts_with('\\') || has_windows_drive_prefix(rel) {
+        return Err(IoError::InvalidProject(format!(
+            "path '{rel}' must be relative to project folder"
+        )));
+    }
+    for segment in rel.split(['/', '\\']) {
+        if segment == ".." {
+            return Err(IoError::InvalidProject(format!(
+                "path '{rel}' escapes project directory"
+            )));
+        }
+    }
+
     let p = Path::new(rel);
     if p.is_absolute() {
         return Err(IoError::InvalidProject(format!(
@@ -285,6 +670,11 @@ fn validate_safe_relative_path(rel: &str) -> Result<(), IoError> {
         }
     }
     Ok(())
+}
+
+fn has_windows_drive_prefix(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
 }
 
 fn ensure_layer_geometry_compatible(
@@ -306,32 +696,12 @@ fn ensure_layer_geometry_compatible(
     Ok(())
 }
 
-fn temp_sibling_path(target: &Path) -> PathBuf {
-    let mut tmp = target.as_os_str().to_os_string();
-    tmp.push(".tmp");
-    PathBuf::from(tmp)
-}
-
-fn write_bytes_atomic(target: &Path, bytes: &[u8]) -> Result<(), IoError> {
-    let tmp = temp_sibling_path(target);
-    {
-        let mut file = File::create(&tmp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-    }
-    if let Err(err) = fs::rename(&tmp, target) {
-        let _ = fs::remove_file(&tmp);
-        return Err(IoError::Io(err));
-    }
-    Ok(())
-}
-
 fn write_hvxbin_atomic(
     target: &Path,
     geometry: &HvxGeometry,
     origin_offset: Option<[f64; 3]>,
 ) -> Result<(), IoError> {
-    let tmp = temp_sibling_path(target);
+    let tmp = build_sibling_temp_path(target);
     let write_res = (|| -> Result<(), IoError> {
         let file = File::create(&tmp)?;
         let mut writer = BufWriter::new(file);

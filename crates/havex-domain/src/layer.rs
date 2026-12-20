@@ -1,3 +1,4 @@
+use crate::project::AssetOrigin;
 use crate::recipe::{LayerAuditRecipe, TinBuildRecipe};
 use havex_geom::Aabb3;
 use serde::{Deserialize, Serialize};
@@ -29,6 +30,12 @@ pub struct LayerMeta {
     /// Full transformation & audit recipe for derived layers (PRD 7.3).
     #[serde(default)]
     pub recipe: Option<LayerAuditRecipe>,
+    /// Optional source file or virtual group name for Layer Tree grouping.
+    #[serde(default)]
+    pub group_name: Option<String>,
+    /// Optional asset provenance distinguishing internal project assets from `[External]` links.
+    #[serde(default)]
+    pub source_origin: Option<AssetOrigin>,
 }
 
 impl LayerMeta {
@@ -44,6 +51,24 @@ impl LayerMeta {
             data_path,
             aabb: None,
             recipe: None,
+            group_name: None,
+            source_origin: None,
+        }
+    }
+
+    /// Returns `true` if this layer originates from an external file outside the project folder.
+    pub fn is_external(&self) -> bool {
+        matches!(self.source_origin, Some(AssetOrigin::External { .. }))
+    }
+
+    /// Returns `true` if this layer may be edited/saved in place.
+    /// Internal and unmanaged layers are writable; external layers are read-only until unlocked.
+    pub fn is_writable(&self) -> bool {
+        match &self.source_origin {
+            Some(AssetOrigin::External {
+                writable_unlocked, ..
+            }) => *writable_unlocked,
+            Some(AssetOrigin::Internal { .. }) | None => true,
         }
     }
 }

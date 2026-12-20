@@ -2,18 +2,25 @@ use crate::panels::batch_section::show_batch_section_panel;
 use crate::panels::cross_section::show_cross_section_panel;
 use crate::panels::diagnostics::show_diagnostics_panel;
 use crate::panels::layer_tree::{show_layer_tree, LayerTreeAction};
+use crate::panels::project_explorer::{show_project_explorer, ProjectExplorerAction};
+use crate::panels::project_settings::show_project_settings_modal;
 use crate::panels::viewport3d::{show_viewport3d, ViewportFrameOutput};
 use crate::panels::volume_panel::show_volume_panel;
 use crate::state::{AppState, GroupDialogMode, GroupDomain, InteractionMode};
+use crate::worker::ExternalTargetRef;
 use egui::{Color32, RichText, TextureId};
 use egui_dock::{DockArea, DockState, NodeIndex, Style, TabViewer};
-use havex_io::{ContourDxfMode, SectionDxfMode};
+use havex_io::{
+    AdoptTargetFolder, ContourDxfMode, ExportCategory, SectionDxfMode, PROJECT_DESIGNS_DIR,
+    PROJECT_IMPORTS_DIR,
+};
 use havex_render::{OffscreenRenderTarget, RenderPipelines};
 use std::time::Instant;
 
-/// Dockable panel tab identifiers for Havex v0.1.
+/// Dockable panel tab identifiers for Havex.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PanelTab {
+    ProjectExplorer,
     LayerTree,
     Viewport3D,
     CrossSection,
@@ -147,6 +154,7 @@ impl GpuViewportBridge {
 enum PendingImportDialog {
     CadGroupDgn,
     CadLayerIntoGroup(String),
+    RelinkExternal(ExternalTargetRef),
 }
 
 /// Main Havex desktop application (`eframe` + `egui_dock` + `havex-render`).
@@ -161,11 +169,17 @@ pub struct HavexApp {
 
 impl HavexApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        crate::theme::configure_typography(&cc.egui_ctx);
+
         let mut dock_state = DockState::new(vec![PanelTab::Viewport3D]);
         let [viewport_node, _left_node] = dock_state.main_surface_mut().split_left(
             NodeIndex::root(),
             0.25,
-            vec![PanelTab::LayerTree, PanelTab::VolumeSr],
+            vec![
+                PanelTab::LayerTree,
+                PanelTab::ProjectExplorer,
+                PanelTab::VolumeSr,
+            ],
         );
         let _ = dock_state.main_surface_mut().split_below(
             viewport_node,
@@ -195,28 +209,44 @@ impl HavexApp {
 
     fn trigger_open_project(&mut self) {
         if let Some(dir) = rfd::FileDialog::new()
-            .set_title("Open Havex Project Folder (.havex)")
+            .set_title("Open Project Folder (Havex / MineScape)")
             .pick_folder()
         {
-            self.state.dispatch_load_project(dir);
+            self.state.open_project_folder(dir);
         }
     }
 
     fn trigger_save_project(&mut self) {
-        if let Some(mut dir) = rfd::FileDialog::new()
-            .set_title("Save Havex Project Folder (.havex)")
-            .set_file_name(format!("{}.havex", self.state.project_name))
-            .save_file()
+        if !self.state.dispatch_save_current_project() {
+            self.trigger_save_project_as();
+        }
+    }
+
+    fn trigger_save_project_as(&mut self) {
+        if let Some(dir) = rfd::FileDialog::new()
+            .set_title("Save Project As (Select or Create Project Folder)")
+            .pick_folder()
         {
-            let needs_ext = dir
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_none_or(|e| !e.eq_ignore_ascii_case("havex"));
-            if needs_ext {
-                dir.set_extension("havex");
-            }
             self.state.dispatch_save_project(dir);
         }
+    }
+
+    fn export_save_file_dialog(
+        &self,
+        category: ExportCategory,
+        title: &str,
+        file_name: &str,
+        filter_name: &str,
+        exts: &[&str],
+    ) -> Option<std::path::PathBuf> {
+        let mut dialog = rfd::FileDialog::new()
+            .set_title(title)
+            .set_file_name(file_name)
+            .add_filter(filter_name, exts);
+        if let Some(dir) = self.state.resolve_export_directory(category) {
+            dialog = dialog.set_directory(dir);
+        }
+        dialog.save_file()
     }
 
     fn show_export_menu(&mut self, ui: &mut egui::Ui, busy: bool) {
@@ -251,12 +281,13 @@ impl HavexApp {
                     .clicked()
                 {
                     ui.close();
-                    if let Some(path) = rfd::FileDialog::new()
-                        .set_title("Export TIN to DXF R12 (3DFACE)")
-                        .set_file_name(format!("{surf_name}_tin.dxf"))
-                        .add_filter("DXF ASCII", &["dxf"])
-                        .save_file()
-                    {
+                    if let Some(path) = self.export_save_file_dialog(
+                        ExportCategory::CadDxf,
+                        "Export TIN to DXF R12 (3DFACE)",
+                        &format!("{surf_name}_tin.dxf"),
+                        "DXF ASCII",
+                        &["dxf"],
+                    ) {
                         if let Err(err) = self.state.dispatch_export_tin_dxf(&surf_id, path, true) {
                             self.state.last_error = Some(err.to_string());
                         }
@@ -270,12 +301,13 @@ impl HavexApp {
                     .clicked()
                 {
                     ui.close();
-                    if let Some(path) = rfd::FileDialog::new()
-                        .set_title("Export Contours to DXF (LWPOLYLINE)")
-                        .set_file_name(format!("{surf_name}_contours.dxf"))
-                        .add_filter("DXF ASCII", &["dxf"])
-                        .save_file()
-                    {
+                    if let Some(path) = self.export_save_file_dialog(
+                        ExportCategory::CadDxf,
+                        "Export Contours to DXF (LWPOLYLINE)",
+                        &format!("{surf_name}_contours.dxf"),
+                        "DXF ASCII",
+                        &["dxf"],
+                    ) {
                         if let Err(err) = self.state.dispatch_export_contours_dxf(
                             &surf_id,
                             path,
@@ -293,12 +325,13 @@ impl HavexApp {
                     .clicked()
                 {
                     ui.close();
-                    if let Some(path) = rfd::FileDialog::new()
-                        .set_title("Export Contours to DXF R12 (3D POLYLINE)")
-                        .set_file_name(format!("{surf_name}_contours_3d.dxf"))
-                        .add_filter("DXF ASCII", &["dxf"])
-                        .save_file()
-                    {
+                    if let Some(path) = self.export_save_file_dialog(
+                        ExportCategory::CadDxf,
+                        "Export Contours to DXF R12 (3D POLYLINE)",
+                        &format!("{surf_name}_contours_3d.dxf"),
+                        "DXF ASCII",
+                        &["dxf"],
+                    ) {
                         if let Err(err) = self.state.dispatch_export_contours_dxf(
                             &surf_id,
                             path,
@@ -320,12 +353,13 @@ impl HavexApp {
                 .clicked()
             {
                 ui.close();
-                if let Some(path) = rfd::FileDialog::new()
-                    .set_title("Export Cross-Section DXF (2D Sheet)")
-                    .set_file_name("cross_section_2d.dxf")
-                    .add_filter("DXF ASCII", &["dxf"])
-                    .save_file()
-                {
+                if let Some(path) = self.export_save_file_dialog(
+                    ExportCategory::CadDxf,
+                    "Export Cross-Section DXF (2D Sheet)",
+                    "cross_section_2d.dxf",
+                    "DXF ASCII",
+                    &["dxf"],
+                ) {
                     let mode = SectionDxfMode::Sheet2D {
                         vertical_exaggeration: self.state.section.view.effective_ve(),
                         row_spacing_m: 0.0,
@@ -345,12 +379,13 @@ impl HavexApp {
                 .clicked()
             {
                 ui.close();
-                if let Some(path) = rfd::FileDialog::new()
-                    .set_title("Export Cross-Section DXF (3D UTM)")
-                    .set_file_name("cross_section_3d.dxf")
-                    .add_filter("DXF ASCII", &["dxf"])
-                    .save_file()
-                {
+                if let Some(path) = self.export_save_file_dialog(
+                    ExportCategory::CadDxf,
+                    "Export Cross-Section DXF (3D UTM)",
+                    "cross_section_3d.dxf",
+                    "DXF ASCII",
+                    &["dxf"],
+                ) {
                     if let Err(err) = self
                         .state
                         .dispatch_export_single_section_dxf(path, SectionDxfMode::Utm3D)
@@ -367,12 +402,13 @@ impl HavexApp {
                 .clicked()
             {
                 ui.close();
-                if let Some(path) = rfd::FileDialog::new()
-                    .set_title("Export Batch Cross-Sections DXF (2D Sheet)")
-                    .set_file_name("batch_sections_2d.dxf")
-                    .add_filter("DXF ASCII", &["dxf"])
-                    .save_file()
-                {
+                if let Some(path) = self.export_save_file_dialog(
+                    ExportCategory::CadDxf,
+                    "Export Batch Cross-Sections DXF (2D Sheet)",
+                    "batch_sections_2d.dxf",
+                    "DXF ASCII",
+                    &["dxf"],
+                ) {
                     let mode = SectionDxfMode::Sheet2D {
                         vertical_exaggeration: self.state.section.view.effective_ve(),
                         row_spacing_m: 0.0,
@@ -392,12 +428,13 @@ impl HavexApp {
                 .clicked()
             {
                 ui.close();
-                if let Some(path) = rfd::FileDialog::new()
-                    .set_title("Export Batch Cross-Sections DXF (3D UTM)")
-                    .set_file_name("batch_sections_3d.dxf")
-                    .add_filter("DXF ASCII", &["dxf"])
-                    .save_file()
-                {
+                if let Some(path) = self.export_save_file_dialog(
+                    ExportCategory::CadDxf,
+                    "Export Batch Cross-Sections DXF (3D UTM)",
+                    "batch_sections_3d.dxf",
+                    "DXF ASCII",
+                    &["dxf"],
+                ) {
                     if let Err(err) = self
                         .state
                         .dispatch_export_batch_sections_dxf(path, SectionDxfMode::Utm3D)
@@ -418,12 +455,13 @@ impl HavexApp {
                 .clicked()
             {
                 ui.close();
-                if let Some(path) = rfd::FileDialog::new()
-                    .set_title("Export Cut/Fill Volume Report (CSV)")
-                    .set_file_name("volume_cut_fill.csv")
-                    .add_filter("CSV", &["csv"])
-                    .save_file()
-                {
+                if let Some(path) = self.export_save_file_dialog(
+                    ExportCategory::ReportCsvOrExcel,
+                    "Export Cut/Fill Volume Report (CSV)",
+                    "volume_cut_fill.csv",
+                    "CSV",
+                    &["csv"],
+                ) {
                     if let Err(err) = self.state.dispatch_export_cut_fill_csv(path) {
                         self.state.last_error = Some(err.to_string());
                     }
@@ -437,12 +475,13 @@ impl HavexApp {
                 .clicked()
             {
                 ui.close();
-                if let Some(path) = rfd::FileDialog::new()
-                    .set_title("Export Multi-Seam SR Report (CSV)")
-                    .set_file_name("multi_seam_sr.csv")
-                    .add_filter("CSV", &["csv"])
-                    .save_file()
-                {
+                if let Some(path) = self.export_save_file_dialog(
+                    ExportCategory::ReportCsvOrExcel,
+                    "Export Multi-Seam SR Report (CSV)",
+                    "multi_seam_sr.csv",
+                    "CSV",
+                    &["csv"],
+                ) {
                     if let Err(err) = self.state.dispatch_export_multi_seam_sr_csv(path) {
                         self.state.last_error = Some(err.to_string());
                     }
@@ -456,12 +495,13 @@ impl HavexApp {
                 .clicked()
             {
                 ui.close();
-                if let Some(path) = rfd::FileDialog::new()
-                    .set_title("Export Overdig/Underdig Report (CSV)")
-                    .set_file_name("overdig_underdig.csv")
-                    .add_filter("CSV", &["csv"])
-                    .save_file()
-                {
+                if let Some(path) = self.export_save_file_dialog(
+                    ExportCategory::ReportCsvOrExcel,
+                    "Export Overdig/Underdig Report (CSV)",
+                    "overdig_underdig.csv",
+                    "CSV",
+                    &["csv"],
+                ) {
                     if let Err(err) = self.state.dispatch_export_overdig_csv(path) {
                         self.state.last_error = Some(err.to_string());
                     }
@@ -475,12 +515,13 @@ impl HavexApp {
                 .clicked()
             {
                 ui.close();
-                if let Some(path) = rfd::FileDialog::new()
-                    .set_title("Export Cross-Section Points (CSV)")
-                    .set_file_name("cross_section.csv")
-                    .add_filter("CSV", &["csv"])
-                    .save_file()
-                {
+                if let Some(path) = self.export_save_file_dialog(
+                    ExportCategory::ReportCsvOrExcel,
+                    "Export Cross-Section Points (CSV)",
+                    "cross_section.csv",
+                    "CSV",
+                    &["csv"],
+                ) {
                     if let Err(err) = self.state.dispatch_export_single_section_csv(path) {
                         self.state.last_error = Some(err.to_string());
                     }
@@ -494,12 +535,13 @@ impl HavexApp {
                 .clicked()
             {
                 ui.close();
-                if let Some(path) = rfd::FileDialog::new()
-                    .set_title("Export Batch Cross-Sections (CSV)")
-                    .set_file_name("batch_sections.csv")
-                    .add_filter("CSV", &["csv"])
-                    .save_file()
-                {
+                if let Some(path) = self.export_save_file_dialog(
+                    ExportCategory::ReportCsvOrExcel,
+                    "Export Batch Cross-Sections (CSV)",
+                    "batch_sections.csv",
+                    "CSV",
+                    &["csv"],
+                ) {
                     if let Err(err) = self.state.dispatch_export_batch_sections_csv(path) {
                         self.state.last_error = Some(err.to_string());
                     }
@@ -572,6 +614,48 @@ impl HavexApp {
                     Some(PendingImportDialog::CadLayerIntoGroup(group_name));
             }
         }
+        if let Some(target) = action.relink_external_target {
+            self.pending_import_dialog = Some(PendingImportDialog::RelinkExternal(target));
+        }
+    }
+
+    fn trigger_relink_external(&mut self, target: ExternalTargetRef) {
+        if let Some(new_path) = rfd::FileDialog::new()
+            .set_title("Relink External File")
+            .add_filter("Spatial / CAD Files", &["dgn", "dxf", "dat", "csv"])
+            .pick_file()
+        {
+            if let Err(err) = self.state.relink_external_asset(target, new_path) {
+                self.state.last_error = Some(err.to_string());
+            }
+        }
+    }
+
+    fn handle_project_explorer_action(&mut self, action: ProjectExplorerAction) {
+        if action.open_project {
+            self.trigger_open_project();
+        }
+        if action.refresh_workspace && !self.state.worker.is_busy() {
+            self.state.dispatch_refresh_workspace();
+        }
+        if let Some(path) = action.open_file {
+            if let Err(err) = self.state.open_workspace_file(path) {
+                self.state.last_error = Some(err.to_string());
+            }
+        }
+        if let Some(target) = action.adopt_external_target {
+            if let Err(err) = self.state.open_adopt_asset_modal(target) {
+                self.state.last_error = Some(err.to_string());
+            }
+        }
+        if let Some(target) = action.toggle_unlock_external_target {
+            if let Err(err) = self.state.request_toggle_unlock_external(target) {
+                self.state.last_error = Some(err.to_string());
+            }
+        }
+        if let Some(target) = action.relink_external_target {
+            self.pending_import_dialog = Some(PendingImportDialog::RelinkExternal(target));
+        }
     }
 }
 
@@ -579,6 +663,7 @@ struct HavexTabViewer<'a> {
     state: &'a mut AppState,
     texture_id: Option<TextureId>,
     layer_action: LayerTreeAction,
+    project_explorer_action: ProjectExplorerAction,
     viewport_output: ViewportFrameOutput,
 }
 
@@ -587,6 +672,7 @@ impl TabViewer for HavexTabViewer<'_> {
 
     fn id(&mut self, tab: &mut Self::Tab) -> egui::Id {
         match tab {
+            PanelTab::ProjectExplorer => egui::Id::unique("havex_tab_project_explorer"),
             PanelTab::LayerTree => egui::Id::unique("havex_tab_layer_tree"),
             PanelTab::Viewport3D => egui::Id::unique("havex_tab_viewport_3d"),
             PanelTab::CrossSection => egui::Id::unique("havex_tab_cross_section"),
@@ -597,29 +683,34 @@ impl TabViewer for HavexTabViewer<'_> {
     }
 
     fn title(&mut self, tab: &mut Self::Tab) -> egui::WidgetText {
-        match tab {
-            PanelTab::LayerTree => "Layer Tree".into(),
-            PanelTab::Viewport3D => "Viewport 3D".into(),
-            PanelTab::CrossSection => "Cross-Section 2D".into(),
-            PanelTab::BatchSection => "Batch Section".into(),
-            PanelTab::VolumeSr => "Volume & SR".into(),
+        let label = match tab {
+            PanelTab::ProjectExplorer => "Project Explorer".to_owned(),
+            PanelTab::LayerTree => "Layer Tree".to_owned(),
+            PanelTab::Viewport3D => "Viewport 3D".to_owned(),
+            PanelTab::CrossSection => "Cross-Section 2D".to_owned(),
+            PanelTab::BatchSection => "Batch Section".to_owned(),
+            PanelTab::VolumeSr => "Volume & SR".to_owned(),
             PanelTab::Diagnostics => {
                 if let Some(ref rep) = self.state.last_import_report {
                     let hard = rep.hard_warning_count();
                     if hard > 0 {
-                        format!("Diagnostics ({hard} HARD)").into()
+                        format!("Diagnostics ({hard} HARD)")
                     } else {
-                        "Diagnostics".into()
+                        "Diagnostics".to_owned()
                     }
                 } else {
-                    "Diagnostics".into()
+                    "Diagnostics".to_owned()
                 }
             }
-        }
+        };
+        crate::theme::text_ui_medium(label, crate::theme::SIZE_UI).into()
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, tab: &mut Self::Tab) {
         match tab {
+            PanelTab::ProjectExplorer => {
+                self.project_explorer_action = show_project_explorer(ui, self.state);
+            }
             PanelTab::LayerTree => {
                 self.layer_action = show_layer_tree(ui, self.state);
             }
@@ -664,12 +755,27 @@ impl eframe::App for HavexApp {
         // Poll background worker channels non-blockingly every frame.
         self.state.poll_worker(self.viewport_output.aspect);
 
+        // Global Ctrl+S shortcut for Save Project (routes to Save Project As in Standalone mode).
+        if !self.state.worker.is_busy()
+            && ctx.input_mut(|i| {
+                i.consume_shortcut(&egui::KeyboardShortcut::new(
+                    egui::Modifiers::COMMAND,
+                    egui::Key::S,
+                ))
+            })
+        {
+            self.trigger_save_project();
+        }
+
         // Execute any deferred OS file-picker dialog after context menus have closed cleanly.
         if let Some(req) = self.pending_import_dialog.take() {
             match req {
                 PendingImportDialog::CadGroupDgn => self.trigger_import_cad_group_dgn(),
                 PendingImportDialog::CadLayerIntoGroup(group_name) => {
                     self.trigger_import_cad_layer_into_group(group_name);
+                }
+                PendingImportDialog::RelinkExternal(target) => {
+                    self.trigger_relink_external(target);
                 }
             }
         }
@@ -679,7 +785,7 @@ impl eframe::App for HavexApp {
             egui::MenuBar::new().ui(ui, |ui| {
                 let busy = self.state.worker.is_busy();
                 ui.menu_button("File", |ui| {
-                    ui.set_min_width(180.0);
+                    ui.set_min_width(200.0);
                     if ui
                         .add_enabled(!busy, egui::Button::new("Open Project..."))
                         .clicked()
@@ -687,12 +793,29 @@ impl eframe::App for HavexApp {
                         ui.close();
                         self.trigger_open_project();
                     }
+                    let save_label = if self.state.is_project_mode() {
+                        "Save Project (Ctrl+S)"
+                    } else {
+                        "Save Project... (Ctrl+S)"
+                    };
                     if ui
-                        .add_enabled(!busy, egui::Button::new("Save Project..."))
+                        .add_enabled(!busy, egui::Button::new(save_label))
                         .clicked()
                     {
                         ui.close();
                         self.trigger_save_project();
+                    }
+                    if ui
+                        .add_enabled(!busy, egui::Button::new("Save Project As..."))
+                        .clicked()
+                    {
+                        ui.close();
+                        self.trigger_save_project_as();
+                    }
+                    ui.separator();
+                    if ui.button("Project Settings...").clicked() {
+                        ui.close();
+                        self.state.open_project_settings_dialog();
                     }
                     ui.separator();
                     self.show_export_menu(ui, busy);
@@ -848,18 +971,22 @@ impl eframe::App for HavexApp {
                     .as_ref()
                     .or(self.state.last_click_pick.as_ref());
 
+                let units = &self.state.project_settings.units;
+                let (ax, ay, az) = units.axis_labels.labels();
                 if let Some(pick) = active_pick {
                     ui.monospace(format!(
-                        "E: {:.3} m | N: {:.3} m | Z: {:.3} m | Layer: {} | Tri #{} | Slope: {:.1}°",
-                        pick.point.x,
-                        pick.point.y,
-                        pick.point.z,
+                        "{ax}: {} | {ay}: {} | {az}: {} | Layer: {} | Tri #{} | Slope: {}",
+                        units.format_length(pick.point.x),
+                        units.format_length(pick.point.y),
+                        units.format_length(pick.point.z),
                         pick.layer_name,
                         pick.triangle_index,
-                        pick.slope_deg
+                        units.format_slope_deg(pick.slope_deg),
                     ));
                 } else {
-                    ui.monospace("E: --- | N: --- | Z: --- | Layer: --- | Tri: ---");
+                    ui.monospace(format!(
+                        "{ax}: --- | {ay}: --- | {az}: --- | Layer: --- | Tri: ---"
+                    ));
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -890,11 +1017,12 @@ impl eframe::App for HavexApp {
         }
         let tex_id = self.gpu.as_ref().and_then(|g| g.texture_id);
 
-        // Central Dockable Area (Layer Tree + Viewport 3D)
+        // Central Dockable Area (Layer Tree + Project Explorer + Viewport 3D)
         let mut viewer = HavexTabViewer {
             state: &mut self.state,
             texture_id: tex_id,
             layer_action: LayerTreeAction::default(),
+            project_explorer_action: ProjectExplorerAction::default(),
             viewport_output: self.viewport_output,
         };
 
@@ -907,13 +1035,21 @@ impl eframe::App for HavexApp {
             });
 
         let layer_action = viewer.layer_action;
+        let project_explorer_action = viewer.project_explorer_action;
         self.viewport_output = viewer.viewport_output;
         self.handle_layer_action(layer_action);
+        self.handle_project_explorer_action(project_explorer_action);
         self.handle_drag_and_drop(&ctx);
         self.show_dgn_import_modal(&ctx);
         self.show_dxf_import_group_modal(&ctx);
         self.show_group_dialog_modal(&ctx);
         self.show_build_tin_dialog_modal(&ctx);
+        self.show_init_project_modal(&ctx);
+        self.show_adopt_asset_modal(&ctx);
+        self.show_unlock_external_modal(&ctx);
+        self.show_readonly_save_modal(&ctx);
+        self.show_dgn_conflict_modal(&ctx);
+        show_project_settings_modal(&ctx, &mut self.state);
 
         ctx.request_repaint();
     }
@@ -1504,6 +1640,366 @@ impl HavexApp {
             }
         } else if close_modal {
             self.state.build_tin_dialog = None;
+        }
+    }
+
+    fn show_init_project_modal(&mut self, ctx: &egui::Context) {
+        let Some(folder) = self
+            .state
+            .init_project_modal
+            .as_ref()
+            .map(|m| m.folder.clone())
+        else {
+            return;
+        };
+
+        let mut confirm = false;
+        let mut cancel = false;
+        let mut open = true;
+        egui::Window::new("Initialize Havex Project")
+            .id(egui::Id::unique("havex_init_project_modal"))
+            .order(egui::Order::Foreground)
+            .default_pos(ctx.content_rect().center())
+            .pivot(egui::Align2::CENTER_CENTER)
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(400.0)
+            .show(ctx, |ui| {
+                ui.label("Folder ini belum merupakan proyek Havex. Inisialisasi sebagai proyek Havex?");
+                ui.add_space(4.0);
+                ui.label(
+                    crate::theme::text_mono(folder.display().to_string(), crate::theme::SIZE_MICRO)
+                        .color(crate::theme::TEXT_SECONDARY),
+                );
+                ui.add_space(4.0);
+                ui.small(
+                    "Jika Cancel, sesi tetap berada di mode Standalone tanpa membuat folder .havex/.",
+                );
+                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    cancel = true;
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("OK (Initialize)").clicked() {
+                        confirm = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+
+        if !open {
+            cancel = true;
+        }
+        if confirm {
+            self.state.confirm_initialize_project_folder();
+        } else if cancel {
+            self.state.cancel_initialize_project_folder();
+        }
+    }
+
+    fn show_adopt_asset_modal(&mut self, ctx: &egui::Context) {
+        let mut submit = false;
+        let mut close_modal = false;
+
+        if let Some(modal) = self.state.adopt_asset_modal.as_mut() {
+            let mut open = true;
+            egui::Window::new("Import / Save As into Project")
+                .id(egui::Id::unique("havex_adopt_asset_modal"))
+                .order(egui::Order::Foreground)
+                .default_pos(ctx.content_rect().center())
+                .pivot(egui::Align2::CENTER_CENTER)
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .default_width(420.0)
+                .show(ctx, |ui| {
+                    ui.small(format!("Source: {}", modal.source_path.display()));
+                    ui.add_space(6.0);
+
+                    ui.horizontal(|ui| {
+                        ui.label("Target folder:");
+                        ui.selectable_value(
+                            &mut modal.target_folder,
+                            AdoptTargetFolder::Designs,
+                            format!("{PROJECT_DESIGNS_DIR}/"),
+                        );
+                        ui.selectable_value(
+                            &mut modal.target_folder,
+                            AdoptTargetFolder::Imports,
+                            format!("{PROJECT_IMPORTS_DIR}/"),
+                        );
+                    });
+
+                    ui.add_space(4.0);
+                    ui.label("Optional subfolder (e.g. pit8/2026-12):");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut modal.subfolder)
+                            .desired_width(f32::INFINITY)
+                            .hint_text("(root of selected folder)"),
+                    );
+
+                    ui.add_space(4.0);
+                    ui.label("File name:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut modal.file_name)
+                            .desired_width(f32::INFINITY),
+                    );
+
+                    let base = match modal.target_folder {
+                        AdoptTargetFolder::Designs => PROJECT_DESIGNS_DIR,
+                        AdoptTargetFolder::Imports => PROJECT_IMPORTS_DIR,
+                    };
+                    let sub_clean = modal.subfolder.trim().trim_matches(['/', '\\']);
+                    let fname_clean = modal.file_name.trim();
+                    let preview = if sub_clean.is_empty() {
+                        format!("{base}/{fname_clean}")
+                    } else {
+                        format!("{base}/{sub_clean}/{fname_clean}")
+                    };
+                    ui.add_space(4.0);
+                    ui.label(
+                        crate::theme::text_mono(
+                            format!("Destination: {preview}"),
+                            crate::theme::SIZE_MICRO,
+                        )
+                        .color(crate::theme::TEXT_SECONDARY),
+                    );
+
+                    if let Some(ref err) = modal.error {
+                        ui.label(RichText::new(err).color(Color32::from_rgb(245, 110, 110)));
+                    }
+
+                    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        close_modal = true;
+                    }
+
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        let can_submit = !fname_clean.is_empty();
+                        if ui
+                            .add_enabled(can_submit, egui::Button::new("Import into Project"))
+                            .clicked()
+                        {
+                            submit = true;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            close_modal = true;
+                        }
+                    });
+                });
+
+            if !open {
+                close_modal = true;
+            }
+        }
+
+        if submit {
+            if let Err(err) = self.state.confirm_adopt_external_asset() {
+                if let Some(modal) = self.state.adopt_asset_modal.as_mut() {
+                    modal.error = Some(err.to_string());
+                } else {
+                    self.state.last_error = Some(err.to_string());
+                }
+            }
+        } else if close_modal {
+            self.state.adopt_asset_modal = None;
+        }
+    }
+
+    fn show_unlock_external_modal(&mut self, ctx: &egui::Context) {
+        let Some(modal) = self.state.unlock_external_modal.clone() else {
+            return;
+        };
+
+        let mut confirm = false;
+        let mut cancel = false;
+        let mut open = true;
+        egui::Window::new("Unlock External File for In-Place Edit")
+            .id(egui::Id::unique("havex_unlock_external_modal"))
+            .order(egui::Order::Foreground)
+            .default_pos(ctx.content_rect().center())
+            .pivot(egui::Align2::CENTER_CENTER)
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(420.0)
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "Unlocking '{}' allows Save operations to write directly to the external file outside this project:",
+                        modal.display_name
+                    ))
+                    .color(Color32::from_rgb(245, 190, 95)),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    crate::theme::text_mono(
+                        modal.abs_path.display().to_string(),
+                        crate::theme::SIZE_MICRO,
+                    )
+                    .color(crate::theme::TEXT_SECONDARY),
+                );
+                ui.add_space(4.0);
+                ui.small(
+                    "To keep the original file untouched, choose Cancel and use 'Import / Save As into Project...' instead.",
+                );
+                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    cancel = true;
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Unlock Edit In-Place").clicked() {
+                        confirm = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+
+        if !open {
+            cancel = true;
+        }
+        if confirm {
+            self.state.confirm_unlock_external_asset();
+        } else if cancel {
+            self.state.unlock_external_modal = None;
+        }
+    }
+
+    fn show_readonly_save_modal(&mut self, ctx: &egui::Context) {
+        let Some(modal) = self.state.readonly_save_modal.clone() else {
+            return;
+        };
+
+        let in_project = self.state.is_project_mode();
+        let mut do_import = false;
+        let mut do_unlock = false;
+        let mut cancel = false;
+        let mut open = true;
+
+        egui::Window::new("Read-Only External Asset")
+            .id(egui::Id::unique("havex_readonly_save_modal"))
+            .order(egui::Order::Foreground)
+            .default_pos(ctx.content_rect().center())
+            .pivot(egui::Align2::CENTER_CENTER)
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(440.0)
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(&modal.message).color(Color32::from_rgb(245, 165, 75)),
+                );
+                ui.add_space(4.0);
+                ui.small(
+                    "External files are Read-Only by default to prevent accidental overwrites. Choose to copy into the project or explicitly unlock in-place editing:",
+                );
+                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    cancel = true;
+                }
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add_enabled(in_project, egui::Button::new("Import into Project..."))
+                        .on_disabled_hover_text("Open or save a project folder first")
+                        .clicked()
+                    {
+                        do_import = true;
+                    }
+                    if ui.button("Unlock Edit In-Place...").clicked() {
+                        do_unlock = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+
+        if !open {
+            cancel = true;
+        }
+        if do_import {
+            if let Err(err) = self.state.resolve_readonly_save_import_into_project() {
+                self.state.last_error = Some(err.to_string());
+            }
+        } else if do_unlock {
+            if let Err(err) = self.state.resolve_readonly_save_unlock() {
+                self.state.last_error = Some(err.to_string());
+            }
+        } else if cancel {
+            self.state.readonly_save_modal = None;
+        }
+    }
+
+    fn show_dgn_conflict_modal(&mut self, ctx: &egui::Context) {
+        let Some(modal) = self.state.dgn_conflict_modal.clone() else {
+            return;
+        };
+
+        let mut choice_reload = false;
+        let mut choice_overwrite = false;
+        let mut choice_save_copy = false;
+        let mut cancel = false;
+        let mut open = true;
+
+        egui::Window::new("External Modification Conflict")
+            .id(egui::Id::unique("havex_dgn_conflict_modal"))
+            .order(egui::Order::Foreground)
+            .default_pos(ctx.content_rect().center())
+            .pivot(egui::Align2::CENTER_CENTER)
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(480.0)
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(&modal.message).color(Color32::from_rgb(245, 115, 95)),
+                );
+                ui.add_space(4.0);
+                ui.small(
+                    "This file was modified outside Havex since it was last loaded. Choose how to proceed:",
+                );
+                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    cancel = true;
+                }
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Reload from Disk").clicked() {
+                        choice_reload = true;
+                    }
+                    if ui.button("Overwrite (Create Backup First)").clicked() {
+                        choice_overwrite = true;
+                    }
+                    if ui.button("Save As Copy to designs/").clicked() {
+                        choice_save_copy = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+
+        if !open {
+            cancel = true;
+        }
+        if choice_reload {
+            if let Err(err) = self.state.resolve_dgn_conflict_reload() {
+                self.state.last_error = Some(err.to_string());
+            }
+        } else if choice_overwrite {
+            if let Err(err) = self.state.resolve_dgn_conflict_overwrite_with_backup() {
+                self.state.last_error = Some(err.to_string());
+            }
+        } else if choice_save_copy {
+            if let Err(err) = self.state.resolve_dgn_conflict_save_copy_to_designs() {
+                self.state.last_error = Some(err.to_string());
+            }
+        } else if cancel {
+            self.state.dgn_conflict_modal = None;
         }
     }
 }
