@@ -1,10 +1,11 @@
-use crate::state::{AppState, ProjectSettingsTab};
+use crate::state::{AppState, GpsCalibrationUiState, GpsInputMode, ProjectSettingsTab};
 use egui::{Color32, RichText};
 use havex_domain::{
     AreaUnit, AxisLabelConvention, CrsInfo, CsvDelimiter, DefaultContourDxfMode,
     DefaultSectionDxfMode, LengthUnit, MassUnit, ProjectSettings, SlopeFormat, UnitSettings,
     VolumeUnit, COMMON_UTM_PRESETS,
 };
+use havex_geom::{utm_epsg, BenchmarkPoint};
 
 struct SettingsSubmit {
     name: String,
@@ -19,6 +20,7 @@ pub fn show_project_settings_modal(ctx: &egui::Context, state: &mut AppState) {
     let mut submit: Option<SettingsSubmit> = None;
     let mut close_modal = false;
 
+    let gps_cal = &mut state.gps_calibration;
     if let Some(dialog) = state.project_settings_dialog.as_mut() {
         let mut open = true;
         egui::Window::new("Project Settings")
@@ -29,11 +31,11 @@ pub fn show_project_settings_modal(ctx: &egui::Context, state: &mut AppState) {
             .open(&mut open)
             .collapsible(false)
             .resizable(true)
-            .default_width(520.0)
-            .min_width(460.0)
+            .default_width(580.0)
+            .min_width(480.0)
             .show(ctx, |ui| {
                 // Tab bar
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.selectable_value(
                         &mut dialog.active_tab,
                         ProjectSettingsTab::ProjectInfo,
@@ -54,16 +56,24 @@ pub fn show_project_settings_modal(ctx: &egui::Context, state: &mut AppState) {
                         ProjectSettingsTab::Export,
                         "Export",
                     );
+                    ui.selectable_value(
+                        &mut dialog.active_tab,
+                        ProjectSettingsTab::GpsCalibration,
+                        "GPS Calibration (Havvr)",
+                    );
                 });
                 ui.separator();
 
                 egui::ScrollArea::vertical()
-                    .max_height(360.0)
+                    .max_height(380.0)
                     .show(ui, |ui| match dialog.active_tab {
                         ProjectSettingsTab::ProjectInfo => show_project_info_tab(ui, dialog),
                         ProjectSettingsTab::Units => show_units_tab(ui, dialog),
                         ProjectSettingsTab::MiningDefaults => show_mining_defaults_tab(ui, dialog),
                         ProjectSettingsTab::Export => show_export_tab(ui, dialog),
+                        ProjectSettingsTab::GpsCalibration => {
+                            show_gps_calibration_tab(ui, gps_cal);
+                        }
                     });
 
                 if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -565,4 +575,228 @@ fn show_export_tab(ui: &mut egui::Ui, dialog: &mut crate::state::ProjectSettings
             ui.add(egui::DragValue::new(&mut export.dxf_decimals).range(6..=9));
             ui.end_row();
         });
+}
+
+fn show_gps_calibration_tab(ui: &mut egui::Ui, gps: &mut GpsCalibrationUiState) {
+    ui.strong("GPS Calibration (Havvr Android Viewer)");
+    ui.small(
+        "Preset kalibrasi disimpan lokal di mesin ini (%LOCALAPPDATA%\\Havex\\gps_presets.json) dan TIDAK pernah ditulis ke project.json / folder .havex/.",
+    );
+    ui.small(format!("Lokasi file lokal: {}", gps.presets_path.display()));
+    ui.add_space(6.0);
+
+    // Preset selector + Save / Delete controls
+    let preset_names: Vec<String> = gps.presets.presets.iter().map(|p| p.name.clone()).collect();
+    let selected_label = gps
+        .presets
+        .active_preset
+        .as_deref()
+        .unwrap_or("(Belum ada preset aktif)");
+
+    let mut select_preset: Option<String> = None;
+    let mut delete_active = false;
+    let mut save_preset = false;
+
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Preset Tersimpan:");
+        egui::ComboBox::from_id_salt("gps_cal_preset_combo")
+            .width(180.0)
+            .selected_text(selected_label)
+            .show_ui(ui, |ui| {
+                for name in &preset_names {
+                    let active = gps.presets.active_preset.as_deref() == Some(name.as_str());
+                    if ui.selectable_label(active, name).clicked() {
+                        select_preset = Some(name.clone());
+                    }
+                }
+            });
+        if ui
+            .add_enabled(
+                gps.presets.active_preset.is_some(),
+                egui::Button::new("Hapus Preset"),
+            )
+            .clicked()
+        {
+            delete_active = true;
+        }
+    });
+
+    if let Some(name) = select_preset {
+        gps.presets.active_preset = Some(name.clone());
+        gps.load_preset_into_editor(&name);
+    }
+    if delete_active {
+        if let Some(active) = gps.presets.active_preset.clone() {
+            if let Err(err) = gps.delete_preset(&active) {
+                gps.status_msg = Some(format!("Gagal hapus preset: {err}"));
+            }
+        }
+    }
+
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Nama Preset:");
+        ui.add(
+            egui::TextEdit::singleline(&mut gps.editing_name)
+                .desired_width(180.0)
+                .hint_text("mis. Site_P8_50S"),
+        );
+        if ui.button("Simpan Preset").clicked() {
+            save_preset = true;
+        }
+    });
+
+    ui.add_space(6.0);
+    // UTM Zone & Hemisphere
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Zona UTM:");
+        ui.add(egui::DragValue::new(&mut gps.utm_zone).range(1..=60));
+        ui.label("Belahan:");
+        ui.selectable_value(&mut gps.hemisphere, 'S', "S (Selatan)");
+        ui.selectable_value(&mut gps.hemisphere, 'N', "N (Utara)");
+        if let Ok(epsg) = utm_epsg(gps.utm_zone, gps.hemisphere) {
+            ui.monospace(format!("EPSG:{epsg}"));
+        }
+    });
+
+    ui.add_space(6.0);
+    ui.separator();
+
+    // Mode toggle
+    ui.horizontal(|ui| {
+        ui.selectable_value(
+            &mut gps.input_mode,
+            GpsInputMode::DirectTranslation,
+            "Translasi Langsung (dx, dy)",
+        );
+        ui.selectable_value(
+            &mut gps.input_mode,
+            GpsInputMode::BenchmarkFit,
+            "Fit Titik Kontrol Benchmark",
+        );
+    });
+    ui.add_space(4.0);
+
+    match gps.input_mode {
+        GpsInputMode::DirectTranslation => {
+            ui.small("E_peta = E_UTM(lat, lon) + dx,   N_peta = N_UTM(lat, lon) + dy");
+            egui::Grid::new("gps_direct_grid")
+                .num_columns(2)
+                .spacing([12.0, 6.0])
+                .show(ui, |ui| {
+                    ui.label("dx (Easting offset):");
+                    ui.add(
+                        egui::DragValue::new(&mut gps.dx_m)
+                            .speed(0.1)
+                            .fixed_decimals(4)
+                            .suffix(" m"),
+                    );
+                    ui.end_row();
+
+                    ui.label("dy (Northing offset):");
+                    ui.add(
+                        egui::DragValue::new(&mut gps.dy_m)
+                            .speed(0.1)
+                            .fixed_decimals(4)
+                            .suffix(" m"),
+                    );
+                    ui.end_row();
+                });
+        }
+        GpsInputMode::BenchmarkFit => {
+            ui.small(
+                "Masukkan minimal 1 titik kontrol (disarankan 2–4 titik): koordinat peta lokal (E_peta, N_peta) dan GPS WGS84 (Lat, Lon).",
+            );
+            let mut remove_row: Option<usize> = None;
+            egui::Grid::new("gps_benchmark_grid")
+                .num_columns(5)
+                .striped(true)
+                .spacing([6.0, 4.0])
+                .show(ui, |ui| {
+                    ui.strong("E_peta (m)");
+                    ui.strong("N_peta (m)");
+                    ui.strong("Lat (°)");
+                    ui.strong("Lon (°)");
+                    ui.label("");
+                    ui.end_row();
+
+                    for (idx, row) in gps.benchmark_rows.iter_mut().enumerate() {
+                        ui.add(
+                            egui::DragValue::new(&mut row.e_map)
+                                .speed(1.0)
+                                .fixed_decimals(3),
+                        );
+                        ui.add(
+                            egui::DragValue::new(&mut row.n_map)
+                                .speed(1.0)
+                                .fixed_decimals(3),
+                        );
+                        ui.add(
+                            egui::DragValue::new(&mut row.lat)
+                                .speed(0.0001)
+                                .range(-80.0..=84.0)
+                                .fixed_decimals(6),
+                        );
+                        ui.add(
+                            egui::DragValue::new(&mut row.lon)
+                                .speed(0.0001)
+                                .range(-180.0..=180.0)
+                                .fixed_decimals(6),
+                        );
+                        if ui.small_button("×").clicked() {
+                            remove_row = Some(idx);
+                        }
+                        ui.end_row();
+                    }
+                });
+            if let Some(i) = remove_row {
+                if i < gps.benchmark_rows.len() {
+                    gps.benchmark_rows.remove(i);
+                }
+            }
+
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if ui.button("+ Tambah Titik").clicked() {
+                    gps.benchmark_rows.push(BenchmarkPoint {
+                        e_map: 500_000.0,
+                        n_map: 9_800_000.0,
+                        lat: -1.8,
+                        lon: 117.0,
+                    });
+                }
+                if ui
+                    .add_enabled(
+                        !gps.benchmark_rows.is_empty(),
+                        egui::Button::new("Hitung Fit"),
+                    )
+                    .clicked()
+                {
+                    if let Err(err) = gps.fit_benchmarks() {
+                        gps.status_msg = Some(format!("Fit gagal: {err}"));
+                    }
+                }
+            });
+
+            ui.add_space(4.0);
+            ui.monospace(format!(
+                "Hasil: dx = {:.4} m | dy = {:.4} m",
+                gps.dx_m, gps.dy_m
+            ));
+            if let Some(res) = gps.last_fit_residual_m {
+                ui.monospace(format!("Residu Maks (m): {res:.4} m"));
+            }
+        }
+    }
+
+    if save_preset {
+        if let Err(err) = gps.save_current_preset() {
+            gps.status_msg = Some(format!("Gagal simpan preset: {err}"));
+        }
+    }
+
+    if let Some(ref msg) = gps.status_msg {
+        ui.add_space(6.0);
+        ui.small(RichText::new(msg).color(Color32::from_rgb(130, 210, 160)));
+    }
 }

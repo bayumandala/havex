@@ -505,6 +505,7 @@ fn unload_surface_boundary_and_unload_all_clean_state_and_managers() {
             boundary_layer_id: b1.clone(),
             feature_id: 1,
             name: "Block 1".to_string(),
+            custom_polygon: None,
         });
     state.section.topo_layer_id = Some(s1.clone());
 

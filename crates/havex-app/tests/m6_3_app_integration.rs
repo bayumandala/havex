@@ -324,6 +324,7 @@ fn save_load_havex_project_and_exports_via_worker_with_cancel() {
             boundary_layer_id: bnd_id.clone(),
             feature_id: 1,
             name: "Pit Block 1".to_string(),
+            custom_polygon: None,
         });
     state.compute_cut_fill_sync().unwrap();
 
@@ -338,6 +339,7 @@ fn save_load_havex_project_and_exports_via_worker_with_cancel() {
             boundary_layer_id: bnd_id.clone(),
             feature_id: 1,
             name: "Pit Block 1".to_string(),
+            custom_polygon: None,
         });
     state.volume.sr_seams.push(SrSeamRowState {
         name: "Seam 1".to_string(),

@@ -7,36 +7,38 @@ use crate::worker::{
     OwnedSeamSrInput, OwnedSurfaceSectionInput, WorkerManager,
 };
 use havex_domain::{
-    AssetOrigin, BoundarySelection, CrsInfo, ExternalLinkMeta, ExternalLinkStatus,
-    LayerAuditRecipe, LayerKind, LayerMeta, MultiSeamConfig, MultiSeamSrBlockReport,
-    MultiSeamSrRecipe, MultiSeamSrReport, OverdigConfig, OverdigRecipe, OverdigReport,
-    OverdigRowReport, Project, ProjectMode, ProjectSettings, SanitizeConfig, SanitizeRecipe,
+    AssetOrigin, BoundarySelection, CrsInfo, CustomOverlaySpec, ExternalLinkMeta,
+    ExternalLinkStatus, GeoRefCalibration, GpsPresetStore, LayerAuditRecipe, LayerKind, LayerMeta,
+    MultiSeamConfig, MultiSeamSrBlockReport, MultiSeamSrRecipe, MultiSeamSrReport, OverdigConfig,
+    OverdigRecipe, OverdigReport, OverdigRowReport, OverlayDashStyle, PlanReviewSummaryReport,
+    PlanReviewZoneMetrics, Project, ProjectMode, ProjectSettings, SanitizeConfig, SanitizeRecipe,
     SeamSpec, SectionLineConfig, VolumeConfig, VolumeRecipe, VolumeReport, VolumeRowReport,
 };
 use havex_geom::{
     build_cdt, compute_multi_seam_sr, compute_overdig_underdig, compute_tin_volume,
-    extract_contours, pick_boundary_nearest_2d, pick_vertical, raycast_nearest_multi,
-    slice_multi_seam_section, slice_surface_with_bvh, Aabb3, BatchSectionConfig, BatchSectionItem,
-    BoundaryFeature, ContourOptions, FlatBvh, GeomError, LocalFrame, MultiSeamGeomResult,
-    MultiSeamSectionResult, OverdigGeomResult, SeamInput, SeamSectionSpec, SectionPolyline,
-    SurfaceSectionProfile, TextAnnotation, TinMesh, TinVolumeResult, Vec2, Vec3,
+    extract_contours, fit_translation_from_benchmarks, pick_boundary_nearest_2d, pick_vertical,
+    raycast_nearest_multi, slice_multi_seam_section, slice_surface_with_bvh, Aabb3,
+    BatchSectionConfig, BatchSectionItem, BenchmarkPoint, BoundaryFeature, BoundaryPolygon,
+    ContourOptions, FlatBvh, GeomError, LocalFrame, MultiSeamGeomResult, MultiSeamSectionResult,
+    OverdigGeomResult, PlanReviewGeomResult, PlanReviewMode, SeamInput, SeamSectionSpec,
+    SectionPolyline, SurfaceSectionProfile, TextAnnotation, TinMesh, TinVolumeResult, Vec2, Vec3,
 };
 use havex_io::{
-    compute_file_fingerprint, compute_file_sha256, delete_surface_from_hvxsfc,
-    detect_project_folder, ensure_export_dir, extract_boundary_features_with_mode, index_dgn_file,
-    inspect_dgn_file, inspect_dxf_layers, inspect_hvxgrp_file, inspect_hvxsfc_file,
-    lineweight_mm_to_px, list_project_workspace_entries, partition_raw_import_for_hvxgrp,
-    read_dgn_file, read_dgn_layer_from_index, read_hvxgrp_layer_by_name,
-    read_hvxsfc_surface_by_name, rename_surface_in_hvxsfc, resolve_asset_path,
-    resolve_project_dir_from_path, sanitize_raw_data, upsert_layers_into_hvxgrp, AdoptTargetFolder,
-    BoundaryHoleMode, ContourDxfMode, DgnFileIndex, DgnFileSummary, DgnLayerIndex, DgnLayerSummary,
-    DgnReadOptions, DgnRecordSlice, DiagnosticReport, DxfLayerSummary, DxfReadOptions,
-    ExportCategory, FileFingerprint, HvxGeometry, HvxGrpIndex, HvxGrpLayerEntry, HvxGrpLayerInput,
-    HvxSfcIndex, HvxSfcSurfaceEntry, IoError, LayerConflictPolicy, LineTypePattern, ProjectBundle,
-    ProjectFsEntry, ProjectOpenKind, RawImportData, SafeWriteOptions, SectionDxfMode,
-    SectionDxfOptions, Severity as DiagSeverity, SurfaceConflictPolicy, DEFAULT_MAX_BACKUPS,
-    HAVEX_INTERNAL_DIR, HAVEX_LAUNCHER_EXT, PROJECT_BACKUPS_DIR, PROJECT_GROUP_DIR,
-    PROJECT_SURFACE_DIR,
+    compute_file_fingerprint, compute_file_sha256, default_gps_presets_path,
+    delete_surface_from_hvxsfc, detect_project_folder, ensure_export_dir,
+    extract_boundary_features_with_mode, index_dgn_file, inspect_dgn_file, inspect_dxf_layers,
+    inspect_hvxgrp_file, inspect_hvxsfc_file, lineweight_mm_to_px, list_project_workspace_entries,
+    load_gps_presets, partition_raw_import_for_hvxgrp, read_dgn_file, read_dgn_layer_from_index,
+    read_hvxgrp_layer_by_name, read_hvxsfc_surface_by_name, rename_surface_in_hvxsfc,
+    resolve_asset_path, resolve_project_dir_from_path, sanitize_raw_data, save_gps_presets,
+    upsert_layers_into_hvxgrp, AdoptTargetFolder, BoundaryHoleMode, ContourDxfMode, DgnFileIndex,
+    DgnFileSummary, DgnLayerIndex, DgnLayerSummary, DgnReadOptions, DgnRecordSlice,
+    DiagnosticReport, DxfLayerSummary, DxfReadOptions, ExportCategory, FileFingerprint,
+    HvxGeometry, HvxGrpIndex, HvxGrpLayerEntry, HvxGrpLayerInput, HvxSfcIndex, HvxSfcSurfaceEntry,
+    IoError, LayerConflictPolicy, LineTypePattern, ProjectBundle, ProjectFsEntry, ProjectOpenKind,
+    RawImportData, SafeWriteOptions, SectionDxfMode, SectionDxfOptions, Severity as DiagSeverity,
+    SurfaceConflictPolicy, DEFAULT_MAX_BACKUPS, HAVEX_INTERNAL_DIR, HAVEX_LAUNCHER_EXT,
+    PROJECT_BACKUPS_DIR, PROJECT_GROUP_DIR, PROJECT_SURFACE_DIR,
 };
 use havex_render::{
     build_boundary_lines, build_breakline_lines, build_contour_lines, build_spatial_chunks,
@@ -134,6 +136,9 @@ pub enum InteractionMode {
     PickVolumeBoundary {
         tab: VolumeCalcTab,
         selected: Vec<(String, u32)>,
+    },
+    DrawVolumeBoundaryBox {
+        tab: VolumeCalcTab,
     },
     PickSurfaceCropBoundary {
         selected: Vec<(String, u32)>,
@@ -323,6 +328,7 @@ pub enum VolumeCalcTab {
     CutFill,
     MultiSeamSr,
     Overdig,
+    PlanReview,
 }
 
 /// Editable coal seam configuration row inside the Multi-Seam SR panel.
@@ -336,17 +342,22 @@ pub struct SrSeamRowState {
     pub cot_m: f64,
 }
 
-/// Manually selected boundary polygon entry for per-polygon volume calculations.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Synthetic layer ID used for viewport-drawn rectangular calculation boundaries.
+pub const DRAWN_BOX_BOUNDARY_LAYER_ID: &str = "__drawn_box__";
+
+/// Manually selected or drawn boundary polygon entry for per-polygon volume calculations.
+#[derive(Debug, Clone, PartialEq)]
 pub struct VolumeBoundaryEntry {
     pub boundary_layer_id: String,
     pub feature_id: u32,
     /// User-editable display name for this polygon in results and CSV exports.
     pub name: String,
+    /// Custom geometry for viewport-drawn boxes (`None` = resolved from `boundary_layer_id`/`feature_id`).
+    pub custom_polygon: Option<BoundaryPolygon>,
 }
 
 /// Manual boundary polygon list for a volume calculation tab.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct VolumeBoundaryConfig {
     pub enabled: bool,
     pub entries: Vec<VolumeBoundaryEntry>,
@@ -385,7 +396,211 @@ pub struct OverdigDisplayResult {
     pub elapsed_ms: f64,
 }
 
-/// State for the Volume / Multi-Seam SR / Overdig panel (`panels/volume_panel.rs`).
+/// Tracks a CAD/boundary layer attached as a 2D custom overlay for Plan Review export.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanReviewOverlaySelection {
+    pub boundary_layer_id: String,
+    pub enabled: bool,
+    pub color_hex: String,
+    pub dash: OverlayDashStyle,
+}
+
+/// Tracks an additional TIN surface attached for Havvr Viewer cross-section display.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanReviewExtraSurfaceSelection {
+    pub surface_layer_id: String,
+    pub enabled: bool,
+    pub color_hex: String,
+    pub dash: OverlayDashStyle,
+}
+
+/// UI state for the 4th tab `Plan Review` inside `panels/volume_panel.rs`.
+#[derive(Debug, Clone)]
+pub struct PlanReviewUiState {
+    pub mode: PlanReviewMode,
+    pub topo_prev_id: Option<String>,
+    pub design_id: Option<String>,
+    pub topo_actual_id: Option<String>,
+    pub master_block_layer_id: Option<String>,
+    pub week_label: String,
+    pub tolerance_m: f64,
+    pub dz_interval_m: f64,
+    pub dz_min_m: f64,
+    pub dz_max_m: f64,
+    pub show_topo_contours: bool,
+    pub overlays: Vec<PlanReviewOverlaySelection>,
+    pub extra_surfaces: Vec<PlanReviewExtraSurfaceSelection>,
+    pub include_gps: bool,
+    pub selected_gps_preset: Option<String>,
+    pub preview_3d_rainbow: bool,
+    pub last_result: Option<PlanReviewGeomResult>,
+    pub last_summary: Option<PlanReviewSummaryReport>,
+    pub last_export_info: Option<String>,
+    saved_actual_style: Option<(String, SurfaceColorChoice, f64, f64)>,
+}
+
+impl Default for PlanReviewUiState {
+    fn default() -> Self {
+        Self {
+            mode: PlanReviewMode::Cut,
+            topo_prev_id: None,
+            design_id: None,
+            topo_actual_id: None,
+            master_block_layer_id: None,
+            week_label: "Review Penggalian".to_string(),
+            tolerance_m: 2.5,
+            dz_interval_m: 2.0,
+            dz_min_m: -20.0,
+            dz_max_m: 20.0,
+            show_topo_contours: true,
+            overlays: Vec::new(),
+            extra_surfaces: Vec::new(),
+            include_gps: false,
+            selected_gps_preset: None,
+            preview_3d_rainbow: false,
+            last_result: None,
+            last_summary: None,
+            last_export_info: None,
+            saved_actual_style: None,
+        }
+    }
+}
+
+/// Input mode for the `GPS Calibration (Havvr)` editor in `Project Settings`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GpsInputMode {
+    #[default]
+    DirectTranslation,
+    BenchmarkFit,
+}
+
+/// Per-machine GPS calibration preset editor state (loaded from `%LOCALAPPDATA%\Havex\gps_presets.json`,
+/// NEVER written to `.havex/project.json`).
+#[derive(Debug, Clone)]
+pub struct GpsCalibrationUiState {
+    pub presets: GpsPresetStore,
+    pub presets_path: PathBuf,
+    pub editing_name: String,
+    pub input_mode: GpsInputMode,
+    pub utm_zone: u8,
+    pub hemisphere: char,
+    pub dx_m: f64,
+    pub dy_m: f64,
+    pub benchmark_rows: Vec<BenchmarkPoint>,
+    pub last_fit_residual_m: Option<f64>,
+    pub status_msg: Option<String>,
+}
+
+impl GpsCalibrationUiState {
+    /// Load GPS presets from an explicit path (isolated path for tests, or `default_gps_presets_path()`).
+    pub fn load_from_path(presets_path: PathBuf) -> Self {
+        let presets = load_gps_presets(&presets_path).unwrap_or_default();
+        let mut state = Self {
+            presets,
+            presets_path,
+            editing_name: String::new(),
+            input_mode: GpsInputMode::DirectTranslation,
+            utm_zone: 50,
+            hemisphere: 'S',
+            dx_m: 0.0,
+            dy_m: 0.0,
+            benchmark_rows: Vec::new(),
+            last_fit_residual_m: None,
+            status_msg: None,
+        };
+        if let Some(active_name) = state.presets.active_preset.clone() {
+            state.load_preset_into_editor(&active_name);
+        }
+        state
+    }
+
+    /// Load presets from the machine-local default path (`%LOCALAPPDATA%\Havex\gps_presets.json`).
+    pub fn load_default() -> Self {
+        Self::load_from_path(default_gps_presets_path())
+    }
+
+    /// Populate editor fields from an existing named preset in `self.presets`.
+    pub fn load_preset_into_editor(&mut self, name: &str) {
+        if let Some(entry) = self.presets.get(name).cloned() {
+            self.editing_name = entry.name;
+            self.utm_zone = entry.calibration.utm_zone;
+            self.hemisphere = entry.calibration.hemisphere;
+            self.dx_m = entry.calibration.dx_m;
+            self.dy_m = entry.calibration.dy_m;
+            self.last_fit_residual_m = if entry.calibration.control_points_count > 0 {
+                Some(entry.calibration.max_residual_m)
+            } else {
+                None
+            };
+        }
+    }
+
+    /// Fit `(dx_m, dy_m)` from `self.benchmark_rows` in WGS84 UTM `f64`.
+    pub fn fit_benchmarks(&mut self) -> Result<f64, AppError> {
+        let fit =
+            fit_translation_from_benchmarks(&self.benchmark_rows, self.utm_zone, self.hemisphere)?;
+        self.dx_m = fit.dx_m;
+        self.dy_m = fit.dy_m;
+        self.last_fit_residual_m = Some(fit.max_residual_m);
+        self.status_msg = Some(format!(
+            "Fit {} titik selesai: dx={:.4} m, dy={:.4} m, residu maks={:.4} m",
+            fit.control_points_count, fit.dx_m, fit.dy_m, fit.max_residual_m
+        ));
+        Ok(fit.max_residual_m)
+    }
+
+    /// Validate and atomically save the current editor state as a named preset to `self.presets_path`.
+    pub fn save_current_preset(&mut self) -> Result<(), AppError> {
+        let name = self.editing_name.trim().to_string();
+        if name.is_empty() {
+            return Err(AppError::InvalidParameter(
+                "Nama preset GPS tidak boleh kosong.".to_string(),
+            ));
+        }
+        let (method, residual, count) = match self.input_mode {
+            GpsInputMode::DirectTranslation => ("manual_offset".to_string(), 0.0, 0),
+            GpsInputMode::BenchmarkFit => (
+                "benchmark_translation".to_string(),
+                self.last_fit_residual_m.unwrap_or(0.0),
+                self.benchmark_rows.len(),
+            ),
+        };
+        let cal = GeoRefCalibration {
+            utm_zone: self.utm_zone,
+            hemisphere: self.hemisphere.to_ascii_uppercase(),
+            dx_m: self.dx_m,
+            dy_m: self.dy_m,
+            calibration_method: method,
+            max_residual_m: residual,
+            control_points_count: count,
+        };
+        self.presets
+            .upsert(name.clone(), cal)
+            .map_err(AppError::InvalidParameter)?;
+        self.presets.active_preset = Some(name.clone());
+        save_gps_presets(&self.presets_path, &self.presets)?;
+        self.status_msg = Some(format!(
+            "Preset '{name}' tersimpan lokal di {}",
+            self.presets_path.display()
+        ));
+        Ok(())
+    }
+
+    /// Delete a named preset and persist the updated store to `self.presets_path`.
+    pub fn delete_preset(&mut self, name: &str) -> Result<bool, AppError> {
+        let removed = self.presets.remove(name);
+        if removed {
+            save_gps_presets(&self.presets_path, &self.presets)?;
+            if self.editing_name == name {
+                self.editing_name.clear();
+            }
+            self.status_msg = Some(format!("Preset '{name}' dihapus."));
+        }
+        Ok(removed)
+    }
+}
+
+/// State for the Volume / Multi-Seam SR / Overdig / Plan Review panel (`panels/volume_panel.rs`).
 #[derive(Debug, Clone)]
 pub struct VolumePanelState {
     pub active_tab: VolumeCalcTab,
@@ -406,6 +621,9 @@ pub struct VolumePanelState {
     pub overdig_boundaries: VolumeBoundaryConfig,
     pub overdig_tolerance_m: f64,
     pub last_overdig: Option<OverdigDisplayResult>,
+    // Plan Review (Cut-Only / Fill-Only + Havvr Export)
+    pub plan_review_boundaries: VolumeBoundaryConfig,
+    pub plan_review: PlanReviewUiState,
 }
 
 impl VolumePanelState {
@@ -414,6 +632,7 @@ impl VolumePanelState {
             VolumeCalcTab::CutFill => &self.cut_fill_boundaries,
             VolumeCalcTab::MultiSeamSr => &self.sr_boundaries,
             VolumeCalcTab::Overdig => &self.overdig_boundaries,
+            VolumeCalcTab::PlanReview => &self.plan_review_boundaries,
         }
     }
 
@@ -422,6 +641,7 @@ impl VolumePanelState {
             VolumeCalcTab::CutFill => &mut self.cut_fill_boundaries,
             VolumeCalcTab::MultiSeamSr => &mut self.sr_boundaries,
             VolumeCalcTab::Overdig => &mut self.overdig_boundaries,
+            VolumeCalcTab::PlanReview => &mut self.plan_review_boundaries,
         }
     }
 }
@@ -444,6 +664,8 @@ impl Default for VolumePanelState {
             overdig_boundaries: VolumeBoundaryConfig::default(),
             overdig_tolerance_m: 0.15,
             last_overdig: None,
+            plan_review_boundaries: VolumeBoundaryConfig::default(),
+            plan_review: PlanReviewUiState::default(),
         }
     }
 }
@@ -1477,6 +1699,7 @@ pub enum ProjectSettingsTab {
     Units,
     MiningDefaults,
     Export,
+    GpsCalibration,
 }
 
 /// Modal dialog state for editing project-level settings (`File → Project Settings...`).
@@ -1589,6 +1812,8 @@ pub struct AppState {
     pub is_orbiting: bool,
     /// Viewport-local drag start `[x, y]` while dragging a `W` Zoom Window rectangle.
     pub zoom_window_start: Option<[f32; 2]>,
+    /// Viewport-local drag start `[x, y]` while drawing a rectangular calculation boundary box.
+    pub draw_box_start: Option<[f32; 2]>,
     /// Active Shift+drag (add) / Ctrl+drag (remove) marquee state during polygon picking.
     pub pick_box_drag: Option<PickBoxDrag>,
     pub hover_pick: Option<PickResult>,
@@ -1599,6 +1824,7 @@ pub struct AppState {
     pub section: SectionUiState,
     pub batch_section: BatchSectionUiState,
     pub volume: VolumePanelState,
+    pub gps_calibration: GpsCalibrationUiState,
     pub last_import_report: Option<DiagnosticReport>,
     pub diagnostics: DiagnosticsUiState,
     pub dgn_import_modal: Option<DgnImportModalState>,
@@ -1682,6 +1908,7 @@ impl AppState {
             show_annotations: false,
             is_orbiting: false,
             zoom_window_start: None,
+            draw_box_start: None,
             pick_box_drag: None,
             hover_pick: None,
             last_click_pick: None,
@@ -1691,6 +1918,7 @@ impl AppState {
             section: SectionUiState::default(),
             batch_section: BatchSectionUiState::default(),
             volume: VolumePanelState::default(),
+            gps_calibration: GpsCalibrationUiState::load_default(),
             last_import_report: None,
             diagnostics: DiagnosticsUiState::default(),
             dgn_import_modal: None,
@@ -4344,6 +4572,7 @@ impl AppState {
         self.show_pivot_axis = false;
         self.is_orbiting = false;
         self.zoom_window_start = None;
+        self.draw_box_start = None;
         self.pick_box_drag = None;
         self.hover_pick = None;
         self.last_click_pick = None;
@@ -5149,6 +5378,7 @@ impl AppState {
             .boundaries_for_tab(tab)
             .entries
             .iter()
+            .filter(|e| e.custom_polygon.is_none())
             .map(|e| (e.boundary_layer_id.clone(), e.feature_id))
             .collect();
         let count = selected.len();
@@ -5157,6 +5387,160 @@ impl AppState {
             "Pick volume boundaries ({count} selected): click polygon(s) in viewport to toggle, press Enter to confirm, Esc to cancel."
         );
         Ok(())
+    }
+
+    /// Enter interactive viewport box-drawing mode for a Volume / Plan Review calculation tab.
+    pub fn begin_draw_volume_boundary_box(&mut self, tab: VolumeCalcTab) {
+        self.volume.boundaries_for_tab_mut(tab).enabled = true;
+        self.draw_box_start = None;
+        self.pick_box_drag = None;
+        self.interaction_mode = InteractionMode::DrawVolumeBoundaryBox { tab };
+        self.status_message =
+            "Draw boundary box: click-drag a rectangle in viewport (Esc to cancel).".to_string();
+    }
+
+    /// Cancel [`InteractionMode::DrawVolumeBoundaryBox`] without adding a box (`Esc` key).
+    pub fn cancel_draw_volume_boundary_box(&mut self) {
+        if matches!(
+            self.interaction_mode,
+            InteractionMode::DrawVolumeBoundaryBox { .. }
+        ) {
+            self.draw_box_start = None;
+            self.interaction_mode = InteractionMode::Navigate;
+            self.status_message = "Cancelled boundary box drawing.".to_string();
+        }
+    }
+
+    /// Project a screen-space rectangle `(x0, y0) -> (x1, y1)` onto a horizontal reference plane
+    /// in full `f64` UTM coordinates and append it as a custom [`VolumeBoundaryEntry`].
+    pub fn commit_draw_volume_boundary_box_screen_f64(
+        &mut self,
+        x0: f64,
+        y0: f64,
+        x1: f64,
+        y1: f64,
+        viewport_w: f64,
+        viewport_h: f64,
+    ) -> Result<bool, AppError> {
+        let tab = match self.interaction_mode {
+            InteractionMode::DrawVolumeBoundaryBox { tab } => tab,
+            _ => return Ok(false),
+        };
+        self.draw_box_start = None;
+
+        if viewport_w <= 0.0 || viewport_h <= 0.0 {
+            self.interaction_mode = InteractionMode::Navigate;
+            return Ok(false);
+        }
+        if (x1 - x0).abs() < 4.0 || (y1 - y0).abs() < 4.0 {
+            self.interaction_mode = InteractionMode::Navigate;
+            self.status_message =
+                "Boundary box too small — drag a wider rectangle to define a boundary.".to_string();
+            return Ok(false);
+        }
+
+        let plane_z = self.reference_draw_plane_z();
+        let min_x = x0.min(x1);
+        let max_x = x0.max(x1);
+        let min_y = y0.min(y1);
+        let max_y = y0.max(y1);
+        let screen_corners = [
+            (min_x, min_y),
+            (max_x, min_y),
+            (max_x, max_y),
+            (min_x, max_y),
+        ];
+
+        let mut world_corners = Vec::with_capacity(4);
+        for (sx, sy) in screen_corners {
+            let ray = self
+                .camera
+                .screen_to_world_ray(sx, sy, viewport_w, viewport_h)?;
+            if ray.direction.z.abs() <= 1e-9 {
+                self.interaction_mode = InteractionMode::Navigate;
+                return Err(AppError::InvalidParameter(
+                    "camera ray is parallel to XY plane; tilt camera down or press T (Top view) to draw a box"
+                        .to_string(),
+                ));
+            }
+            let t = (plane_z - ray.origin.z) / ray.direction.z;
+            if !t.is_finite() || t <= 0.0 {
+                self.interaction_mode = InteractionMode::Navigate;
+                return Err(AppError::InvalidParameter(
+                    "drawn box extends above the horizon; tilt camera down or press T (Top view)"
+                        .to_string(),
+                ));
+            }
+            world_corners.push(Vec2::new(
+                ray.origin.x + ray.direction.x * t,
+                ray.origin.y + ray.direction.y * t,
+            ));
+        }
+
+        // Ensure counter-clockwise winding for consistent polygon orientation.
+        let mut signed_area2 = 0.0_f64;
+        for i in 0..world_corners.len() {
+            let a = world_corners[i];
+            let b = world_corners[(i + 1) % world_corners.len()];
+            signed_area2 += (a.x - world_corners[0].x) * (b.y - world_corners[0].y)
+                - (b.x - world_corners[0].x) * (a.y - world_corners[0].y);
+        }
+        if signed_area2 < 0.0 {
+            world_corners.reverse();
+        }
+
+        let polygon = BoundaryPolygon {
+            exterior: world_corners,
+            holes: Vec::new(),
+        };
+        let area_m2 = polygon.area_2d();
+        if !area_m2.is_finite() || area_m2 <= 1e-4 {
+            self.interaction_mode = InteractionMode::Navigate;
+            return Err(AppError::InvalidParameter(
+                "drawn boundary box has zero area".to_string(),
+            ));
+        }
+
+        let cfg = self.volume.boundaries_for_tab_mut(tab);
+        let next_id = cfg
+            .entries
+            .iter()
+            .filter(|e| e.custom_polygon.is_some())
+            .map(|e| e.feature_id)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+        let name = format!("Box #{next_id}");
+        cfg.enabled = true;
+        cfg.entries.push(VolumeBoundaryEntry {
+            boundary_layer_id: DRAWN_BOX_BOUNDARY_LAYER_ID.to_string(),
+            feature_id: next_id,
+            name: name.clone(),
+            custom_polygon: Some(polygon),
+        });
+        self.interaction_mode = InteractionMode::Navigate;
+        self.status_message = format!(
+            "Added boundary '{name}' ({:.1} m² / {:.3} ha).",
+            area_m2,
+            area_m2 / 10_000.0
+        );
+        Ok(true)
+    }
+
+    /// Reference horizontal plane Z used for projecting drawn boxes and 2D overlays.
+    pub fn reference_draw_plane_z(&self) -> f64 {
+        self.surfaces
+            .iter()
+            .find(|s| s.visible)
+            .and_then(|s| s.bounds_aabb())
+            .map(|aabb| aabb.center().z)
+            .or_else(|| {
+                self.boundaries
+                    .iter()
+                    .find(|b| b.visible)
+                    .map(|b| b.elevation_z)
+            })
+            .unwrap_or(0.0)
     }
 
     /// Project screen coordinates `(screen_x, screen_y)` onto the 2D XY plane for polygon picking.
@@ -5418,12 +5802,17 @@ impl AppState {
         };
 
         let existing = self.volume.boundaries_for_tab(tab).entries.clone();
-        let mut new_entries = Vec::with_capacity(selected.len());
+        let mut new_entries: Vec<VolumeBoundaryEntry> = existing
+            .iter()
+            .filter(|e| e.custom_polygon.is_some())
+            .cloned()
+            .collect();
         for (bnd_id, feat_id) in &selected {
-            if let Some(prev) = existing
-                .iter()
-                .find(|e| e.boundary_layer_id == *bnd_id && e.feature_id == *feat_id)
-            {
+            if let Some(prev) = existing.iter().find(|e| {
+                e.custom_polygon.is_none()
+                    && e.boundary_layer_id == *bnd_id
+                    && e.feature_id == *feat_id
+            }) {
                 new_entries.push(prev.clone());
             } else {
                 let default_name = self
@@ -5443,6 +5832,7 @@ impl AppState {
                     boundary_layer_id: bnd_id.clone(),
                     feature_id: *feat_id,
                     name: default_name,
+                    custom_polygon: None,
                 });
             }
         }
@@ -6045,6 +6435,19 @@ impl AppState {
         }
         let mut out = Vec::with_capacity(cfg.entries.len());
         for entry in &cfg.entries {
+            if let Some(ref poly) = entry.custom_polygon {
+                let name = if entry.name.trim().is_empty() {
+                    format!("Box #{}", entry.feature_id)
+                } else {
+                    entry.name.trim().to_string()
+                };
+                out.push(NamedBoundaryInput {
+                    feature_id: entry.feature_id,
+                    name,
+                    polygon: poly.clone(),
+                });
+                continue;
+            }
             let bnd = self
                 .boundaries
                 .iter()
@@ -6080,6 +6483,9 @@ impl AppState {
     ) -> (Option<String>, BoundarySelection, bool) {
         if !cfg.enabled || cfg.entries.is_empty() {
             return (None, BoundarySelection::None, false);
+        }
+        if cfg.entries.iter().any(|e| e.custom_polygon.is_some()) {
+            return (None, BoundarySelection::None, true);
         }
         let first_layer = cfg.entries[0].boundary_layer_id.clone();
         let same_layer = cfg
@@ -6124,6 +6530,7 @@ impl AppState {
                             } else {
                                 feat.label.clone()
                             },
+                            custom_polygon: None,
                         })
                     })
                     .collect::<Vec<_>>();
@@ -6148,6 +6555,7 @@ impl AppState {
                                 } else {
                                     f.label.clone()
                                 },
+                                custom_polygon: None,
                             })
                             .collect::<Vec<_>>()
                     })
@@ -6174,6 +6582,7 @@ impl AppState {
                                     } else {
                                         f.label.clone()
                                     },
+                                    custom_polygon: None,
                                 })
                                 .collect::<Vec<_>>()
                         })
@@ -6725,6 +7134,540 @@ impl AppState {
         );
         self.active_job = Some(status);
         Ok(())
+    }
+
+    // -------------------------------------------------------------------------
+    // Plan Review (Cut-Only / Fill-Only + 2D Overlays + 3D Rainbow + Havvr Export)
+    // -------------------------------------------------------------------------
+
+    /// Keep `self.volume.plan_review.overlays` synchronized with current CAD/boundary layers.
+    pub fn sync_plan_review_overlays(&mut self) {
+        let existing_ids: Vec<String> = self.boundaries.iter().map(|b| b.id.clone()).collect();
+        self.volume
+            .plan_review
+            .overlays
+            .retain(|ov| existing_ids.iter().any(|id| id == &ov.boundary_layer_id));
+
+        for bnd in &self.boundaries {
+            if !self
+                .volume
+                .plan_review
+                .overlays
+                .iter()
+                .any(|ov| ov.boundary_layer_id == bnd.id)
+            {
+                self.volume
+                    .plan_review
+                    .overlays
+                    .push(PlanReviewOverlaySelection {
+                        boundary_layer_id: bnd.id.clone(),
+                        enabled: false,
+                        color_hex: rgba_to_hex(bnd.color),
+                        dash: OverlayDashStyle::Solid,
+                    });
+            }
+        }
+    }
+
+    /// Extract 2D vector paths for all checked `PlanReviewOverlaySelection` layers.
+    pub fn extract_custom_overlays_for_plan_review(&mut self) -> Vec<CustomOverlaySpec> {
+        self.sync_plan_review_overlays();
+        let selections: Vec<PlanReviewOverlaySelection> = self
+            .volume
+            .plan_review
+            .overlays
+            .iter()
+            .filter(|ov| ov.enabled)
+            .cloned()
+            .collect();
+
+        let mut out = Vec::new();
+        for sel in selections {
+            let needs_hydrate = self
+                .boundaries
+                .iter()
+                .find(|b| b.id == sel.boundary_layer_id)
+                .is_some_and(|b| {
+                    b.raw_data.is_none()
+                        && (b.cold_source.is_some() || b.hvxgrp_cold_source.is_some())
+                });
+            if needs_hydrate {
+                let _ = self.hydrate_cad_layer(&sel.boundary_layer_id);
+            }
+
+            let Some(bnd) = self
+                .boundaries
+                .iter()
+                .find(|b| b.id == sel.boundary_layer_id)
+            else {
+                continue;
+            };
+
+            let mut paths: Vec<Vec<[f64; 2]>> = Vec::new();
+            if let Some(ref raw) = bnd.raw_data {
+                for poly in &raw.strings.polylines {
+                    if poly.vertices.len() < 2 {
+                        continue;
+                    }
+                    let mut pts: Vec<[f64; 2]> = poly
+                        .vertices
+                        .iter()
+                        .filter(|v| v.x.is_finite() && v.y.is_finite())
+                        .map(|v| [v.x, v.y])
+                        .collect();
+                    if poly.closed && pts.len() >= 3 {
+                        if let (Some(&first), Some(&last)) = (pts.first(), pts.last()) {
+                            if (first[0] - last[0]).abs() > 1e-9
+                                || (first[1] - last[1]).abs() > 1e-9
+                            {
+                                pts.push(first);
+                            }
+                        }
+                    }
+                    if pts.len() >= 2 {
+                        paths.push(pts);
+                    }
+                }
+            }
+            if paths.is_empty() {
+                for feat in &bnd.features {
+                    if feat.polygon.exterior.len() >= 3 {
+                        let mut ring: Vec<[f64; 2]> =
+                            feat.polygon.exterior.iter().map(|p| [p.x, p.y]).collect();
+                        if let Some(&first) = ring.first() {
+                            ring.push(first);
+                        }
+                        paths.push(ring);
+                    }
+                    for hole in &feat.polygon.holes {
+                        if hole.len() >= 3 {
+                            let mut ring: Vec<[f64; 2]> = hole.iter().map(|p| [p.x, p.y]).collect();
+                            if let Some(&first) = ring.first() {
+                                ring.push(first);
+                            }
+                            paths.push(ring);
+                        }
+                    }
+                }
+            }
+
+            if !paths.is_empty() {
+                out.push(CustomOverlaySpec {
+                    name: bnd.name.clone(),
+                    color_hex: sel.color_hex.clone(),
+                    dash: sel.dash,
+                    paths,
+                });
+            }
+        }
+        out
+    }
+
+    /// Keep `self.volume.plan_review.extra_surfaces` synchronized with current TIN surface layers.
+    pub fn sync_plan_review_extra_surfaces(&mut self) {
+        let existing_ids: Vec<String> = self.surfaces.iter().map(|s| s.id.clone()).collect();
+        self.volume
+            .plan_review
+            .extra_surfaces
+            .retain(|sel| existing_ids.iter().any(|id| id == &sel.surface_layer_id));
+
+        for surf in &self.surfaces {
+            if !self
+                .volume
+                .plan_review
+                .extra_surfaces
+                .iter()
+                .any(|sel| sel.surface_layer_id == surf.id)
+            {
+                self.volume
+                    .plan_review
+                    .extra_surfaces
+                    .push(PlanReviewExtraSurfaceSelection {
+                        surface_layer_id: surf.id.clone(),
+                        enabled: false,
+                        color_hex: rgba_to_hex(surf.solid_color),
+                        dash: OverlayDashStyle::Solid,
+                    });
+            }
+        }
+    }
+
+    /// Hydrate and collect all checked extra section surfaces for Havvr Viewer export,
+    /// skipping the 3 core Plan Review surfaces already included in `arrays`/`tin`.
+    pub fn extract_extra_surfaces_for_plan_review(
+        &mut self,
+        core_ids: [&str; 3],
+    ) -> Result<Vec<crate::worker::ExtraSectionSurfacePayload>, AppError> {
+        self.sync_plan_review_extra_surfaces();
+        let selections: Vec<PlanReviewExtraSurfaceSelection> = self
+            .volume
+            .plan_review
+            .extra_surfaces
+            .iter()
+            .filter(|sel| sel.enabled && !core_ids.contains(&sel.surface_layer_id.as_str()))
+            .cloned()
+            .collect();
+
+        let mut out = Vec::with_capacity(selections.len());
+        for sel in selections {
+            let (name, tin, _) = self.hydrated_surface_tin_bvh(&sel.surface_layer_id)?;
+            out.push((name, sel.color_hex, sel.dash, tin));
+        }
+        Ok(out)
+    }
+
+    /// Resolve the active GPS calibration for Plan Review Havvr export when `include_gps` is enabled.
+    pub fn resolved_plan_review_gps(&self) -> Option<GeoRefCalibration> {
+        if !self.volume.plan_review.include_gps {
+            return None;
+        }
+        if let Some(ref name) = self.volume.plan_review.selected_gps_preset {
+            if let Some(entry) = self.gps_calibration.presets.get(name) {
+                return Some(entry.calibration.clone());
+            }
+        }
+        self.gps_calibration.presets.active_calibration().cloned()
+    }
+
+    /// Dispatch Exact 3-Surface TIN-to-TIN Plan Review calculation onto the background worker.
+    pub fn dispatch_plan_review(&mut self) -> Result<(), AppError> {
+        let prev_id = self
+            .volume
+            .plan_review
+            .topo_prev_id
+            .clone()
+            .ok_or_else(|| AppError::InvalidParameter("pilih surface Topo Awal".to_string()))?;
+        let design_id = self
+            .volume
+            .plan_review
+            .design_id
+            .clone()
+            .ok_or_else(|| AppError::InvalidParameter("pilih surface Desain".to_string()))?;
+        let actual_id = self
+            .volume
+            .plan_review
+            .topo_actual_id
+            .clone()
+            .ok_or_else(|| AppError::InvalidParameter("pilih surface Topo Akhir".to_string()))?;
+
+        let (_, topo_prev, _) = self.hydrated_surface_tin_bvh(&prev_id)?;
+        let (_, design, _) = self.hydrated_surface_tin_bvh(&design_id)?;
+        let (_, topo_actual, _) = self.hydrated_surface_tin_bvh(&actual_id)?;
+
+        let eval_boundaries =
+            self.resolve_volume_boundary_inputs(&self.volume.plan_review_boundaries)?;
+        let eval_boundary = eval_boundaries.into_iter().next().map(|b| b.polygon);
+
+        let blocks =
+            if let Some(block_layer_id) = self.volume.plan_review.master_block_layer_id.clone() {
+                let needs_hydrate = self
+                    .boundaries
+                    .iter()
+                    .find(|b| b.id == block_layer_id)
+                    .is_some_and(|b| {
+                        b.features.is_empty()
+                            && b.raw_data.is_none()
+                            && (b.cold_source.is_some() || b.hvxgrp_cold_source.is_some())
+                    });
+                if needs_hydrate {
+                    let _ = self.hydrate_cad_layer(&block_layer_id);
+                }
+                self.boundaries
+                    .iter()
+                    .find(|b| b.id == block_layer_id)
+                    .map(|b| b.features.clone())
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+
+        let pr = &self.volume.plan_review;
+        let period_label = if pr.week_label.trim().is_empty() {
+            match pr.mode {
+                PlanReviewMode::Cut => "Review Penggalian".to_string(),
+                PlanReviewMode::Fill => "Review Penimbunan".to_string(),
+            }
+        } else {
+            pr.week_label.trim().to_string()
+        };
+
+        let status = self.worker.submit(
+            "Plan Review",
+            JobRequest::RunPlanReview {
+                mode: pr.mode,
+                period_label,
+                topo_prev,
+                design,
+                topo_actual,
+                tolerance_m: pr.tolerance_m,
+                dz_interval_m: pr.dz_interval_m,
+                dz_min_m: pr.dz_min_m,
+                dz_max_m: pr.dz_max_m,
+                eval_boundary,
+                blocks,
+            },
+        );
+        self.active_job = Some(status);
+        Ok(())
+    }
+
+    /// Dispatch exporting the latest Plan Review result as a 4-file Report ZIP or 5-file Havvr Viewer ZIP.
+    pub fn dispatch_export_plan_review_zip(
+        &mut self,
+        out_zip: PathBuf,
+        include_viewer: bool,
+    ) -> Result<(), AppError> {
+        let report = self
+            .volume
+            .plan_review
+            .last_summary
+            .clone()
+            .ok_or_else(|| {
+                AppError::InvalidParameter(
+                    "jalankan Run Plan Review terlebih dahulu sebelum export".to_string(),
+                )
+            })?;
+
+        let prev_id = self
+            .volume
+            .plan_review
+            .topo_prev_id
+            .clone()
+            .ok_or_else(|| AppError::InvalidParameter("pilih surface Topo Awal".to_string()))?;
+        let design_id = self
+            .volume
+            .plan_review
+            .design_id
+            .clone()
+            .ok_or_else(|| AppError::InvalidParameter("pilih surface Desain".to_string()))?;
+        let actual_id = self
+            .volume
+            .plan_review
+            .topo_actual_id
+            .clone()
+            .ok_or_else(|| AppError::InvalidParameter("pilih surface Topo Akhir".to_string()))?;
+
+        let (prev_name, topo_prev, _) = self.hydrated_surface_tin_bvh(&prev_id)?;
+        let (design_name, design, _) = self.hydrated_surface_tin_bvh(&design_id)?;
+        let (actual_name, topo_actual, _) = self.hydrated_surface_tin_bvh(&actual_id)?;
+
+        let eval_boundaries =
+            self.resolve_volume_boundary_inputs(&self.volume.plan_review_boundaries)?;
+        let eval_boundary = eval_boundaries.into_iter().next().map(|b| b.polygon);
+
+        let master_blocks =
+            if let Some(ref block_layer_id) = self.volume.plan_review.master_block_layer_id {
+                self.boundaries
+                    .iter()
+                    .find(|b| b.id == *block_layer_id)
+                    .map(|b| b.features.clone())
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+
+        let custom_overlays = self.extract_custom_overlays_for_plan_review();
+        let extra_section_surfaces = if include_viewer {
+            self.extract_extra_surfaces_for_plan_review([
+                prev_id.as_str(),
+                design_id.as_str(),
+                actual_id.as_str(),
+            ])?
+        } else {
+            Vec::new()
+        };
+        let geo_ref = if include_viewer && self.volume.plan_review.include_gps {
+            let cal = self.resolved_plan_review_gps().ok_or_else(|| {
+                AppError::InvalidParameter(
+                    "Kalibrasi GPS dicentang tetapi belum ada preset GPS yang dipilih/tersimpan."
+                        .to_string(),
+                )
+            })?;
+            Some(cal)
+        } else {
+            None
+        };
+
+        let mut input_filenames = BTreeMap::new();
+        input_filenames.insert("topo_prev".to_string(), prev_name);
+        input_filenames.insert("design".to_string(), design_name);
+        input_filenames.insert("topo_actual".to_string(), actual_name);
+
+        let pr = &self.volume.plan_review;
+        let md = &self.project_settings.mining_defaults;
+        let label = if include_viewer {
+            "Export Havvr Viewer (.zip)"
+        } else {
+            "Export Laporan Plan Review (.zip)"
+        };
+
+        let status = self.worker.submit(
+            label,
+            JobRequest::ExportPlanReviewZip {
+                out_zip,
+                report: Box::new(report),
+                topo_prev,
+                design,
+                topo_actual,
+                dz_interval_m: pr.dz_interval_m,
+                dz_min_m: pr.dz_min_m,
+                dz_max_m: pr.dz_max_m,
+                show_topo_contours: pr.show_topo_contours,
+                contour_minor_interval_m: md.contour_minor_interval_m,
+                contour_major_interval_m: md.contour_major_interval_m,
+                eval_boundary,
+                master_blocks,
+                custom_overlays,
+                extra_section_surfaces,
+                input_filenames,
+                include_viewer,
+                geo_ref,
+            },
+        );
+        self.active_job = Some(status);
+        Ok(())
+    }
+
+    /// Toggle 3D Rainbow ΔZ preview on `topo_actual` in Viewport 3D using `FlatBvh` + `OverdigDeviation`.
+    pub fn set_plan_review_rainbow_preview(&mut self, enabled: bool) -> Result<(), AppError> {
+        self.volume.plan_review.preview_3d_rainbow = enabled;
+
+        if !enabled {
+            if let Some((surf_id, prev_choice, prev_tol, prev_max)) =
+                self.volume.plan_review.saved_actual_style.take()
+            {
+                if let Some(surf) = self.surfaces.iter_mut().find(|s| s.id == surf_id) {
+                    surf.color_choice = prev_choice;
+                    surf.overdig_tolerance_m = prev_tol;
+                    surf.overdig_max_abs_dev_m = prev_max;
+                    surf.overdig_computed_for = None;
+                }
+                let _ = self.sync_surface_layer(&surf_id);
+            }
+            return Ok(());
+        }
+
+        let prev_id = self
+            .volume
+            .plan_review
+            .topo_prev_id
+            .clone()
+            .ok_or_else(|| AppError::InvalidParameter("pilih surface Topo Awal".to_string()))?;
+        let design_id = self
+            .volume
+            .plan_review
+            .design_id
+            .clone()
+            .ok_or_else(|| AppError::InvalidParameter("pilih surface Desain".to_string()))?;
+        let actual_id = self
+            .volume
+            .plan_review
+            .topo_actual_id
+            .clone()
+            .ok_or_else(|| AppError::InvalidParameter("pilih surface Topo Akhir".to_string()))?;
+
+        let (_, prev_tin, prev_bvh) = self.hydrated_surface_tin_bvh(&prev_id)?;
+        let (_, design_tin, design_bvh) = self.hydrated_surface_tin_bvh(&design_id)?;
+        let (_, actual_tin, _) = self.hydrated_surface_tin_bvh(&actual_id)?;
+
+        let mode = self.volume.plan_review.mode;
+        let tol = self.volume.plan_review.tolerance_m.max(0.0);
+        let max_dev = self
+            .volume
+            .plan_review
+            .dz_max_m
+            .abs()
+            .max(self.volume.plan_review.dz_min_m.abs())
+            .max(tol + 1.0);
+
+        let mut deviations = Vec::with_capacity(actual_tin.vertices.len());
+        for &[e, n, z_actual] in &actual_tin.vertices {
+            let z_prev = pick_vertical(&prev_tin, &prev_bvh, e, n)?.map(|h| h.point.z);
+            let z_design = pick_vertical(&design_tin, &design_bvh, e, n)?.map(|h| h.point.z);
+            let dz = match (z_prev, z_design) {
+                (Some(zp), Some(zd)) => match mode {
+                    PlanReviewMode::Cut => {
+                        let z_target = zp.min(zd);
+                        z_actual - z_target
+                    }
+                    PlanReviewMode::Fill => {
+                        let z_target = zp.max(zd);
+                        let z_act_fill = z_actual.max(zp);
+                        z_target - z_act_fill
+                    }
+                },
+                (Some(zp), None) => match mode {
+                    PlanReviewMode::Cut => z_actual - zp,
+                    PlanReviewMode::Fill => zp - z_actual.max(zp),
+                },
+                _ => 0.0,
+            };
+            deviations.push(dz);
+        }
+
+        let origin = self.project_origin.unwrap_or([0.0, 0.0, 0.0]);
+        let chunks = build_spatial_chunks(
+            &actual_tin,
+            Some(&deviations),
+            &ChunkBuildOptions::new(origin),
+        )?;
+
+        if let Some(surf) = self.surfaces.iter_mut().find(|s| s.id == actual_id) {
+            if self.volume.plan_review.saved_actual_style.is_none() {
+                self.volume.plan_review.saved_actual_style = Some((
+                    actual_id.clone(),
+                    surf.color_choice,
+                    surf.overdig_tolerance_m,
+                    surf.overdig_max_abs_dev_m,
+                ));
+            }
+            surf.visible = true;
+            surf.display_visible = true;
+            surf.color_choice = SurfaceColorChoice::OverdigDeviation;
+            surf.overdig_tolerance_m = tol;
+            surf.overdig_max_abs_dev_m = max_dev;
+            surf.overdig_computed_for = Some(format!("__plan_review__{design_id}"));
+            let color_mode = surf.resolved_color_mode();
+            self.mesh_manager.upsert_layer(
+                surf.id.clone(),
+                chunks,
+                origin[2],
+                surf.show_mesh,
+                color_mode,
+                surf.shading_mode,
+            );
+        }
+
+        self.status_message = format!(
+            "Preview Rainbow 3D aktif pada Topo Akhir (±{tol:.2} m, rentang ±{max_dev:.1} m)."
+        );
+        Ok(())
+    }
+
+    /// Focus `Camera64` in RTC `f64` on a Plan Review hotspot `(easting_m, northing_m)` at `z_actual`.
+    pub fn zoom_to_plan_review_hotspot(
+        &mut self,
+        easting_m: f64,
+        northing_m: f64,
+    ) -> Result<(), AppError> {
+        if !easting_m.is_finite() || !northing_m.is_finite() {
+            return Err(AppError::InvalidParameter(
+                "hotspot coordinate must be finite".to_string(),
+            ));
+        }
+
+        let mut z_actual: Option<f64> = None;
+        if let Some(actual_id) = self.volume.plan_review.topo_actual_id.clone() {
+            if let Ok((_, tin, bvh)) = self.hydrated_surface_tin_bvh(&actual_id) {
+                if let Ok(Some(hit)) = pick_vertical(&tin, &bvh, easting_m, northing_m) {
+                    z_actual = Some(hit.point.z);
+                } else if !tin.vertices.is_empty() {
+                    z_actual = Some(0.5 * (tin.aabb.min.z + tin.aabb.max.z));
+                }
+            }
+        }
+        let z = z_actual.unwrap_or_else(|| self.project_origin.map_or(0.0, |o| o[2]));
+        self.focus_camera_on_point(Vec3::new(easting_m, northing_m, z), 25.0)
     }
 
     /// Dispatch a surface file import (DXF / CSV / `.dat`) onto the background worker.
@@ -8488,6 +9431,51 @@ impl AppState {
                         }
                     }
                 }
+                JobResult::PlanReviewDone {
+                    geom,
+                    summary,
+                    elapsed_ms,
+                } => {
+                    let compliance_pct = match summary.totals {
+                        PlanReviewZoneMetrics::Cut { in_design, .. } => in_design.compliance_pct,
+                        PlanReviewZoneMetrics::Fill { in_design, .. } => in_design.compliance_pct,
+                    };
+                    let mode_name = match summary.mode {
+                        PlanReviewMode::Cut => "Cut",
+                        PlanReviewMode::Fill => "Fill",
+                    };
+                    self.volume.plan_review.last_result = Some(*geom);
+                    self.volume.plan_review.last_summary = Some(*summary);
+                    self.status_message = format!(
+                        "Plan Review ({mode_name}) selesai dalam {elapsed_ms:.0} ms | Compliance {compliance_pct:.1}%."
+                    );
+                    self.last_error = None;
+                    if self.volume.plan_review.preview_3d_rainbow {
+                        if let Err(err) = self.set_plan_review_rainbow_preview(true) {
+                            self.last_error = Some(err.to_string());
+                        }
+                    }
+                }
+                JobResult::PlanReviewExportDone { result, elapsed_ms } => {
+                    let kb = result.zip_size_bytes as f64 / 1024.0;
+                    let kind = if result.included_viewer {
+                        if result.included_gps {
+                            "Havvr Viewer + GPS (5-file)"
+                        } else {
+                            "Havvr Viewer (5-file)"
+                        }
+                    } else {
+                        "Laporan (4-file)"
+                    };
+                    let info = format!(
+                        "Exported {kind}: {} ({kb:.1} KB, ds={:.2} m) in {elapsed_ms:.0} ms",
+                        result.zip_path.display(),
+                        result.effective_grid_spacing_m,
+                    );
+                    self.volume.plan_review.last_export_info = Some(info.clone());
+                    self.status_message = info;
+                    self.last_error = None;
+                }
             },
             JobOutcome::Cancelled { stage, .. } => {
                 self.status_message = format!("Background job cancelled at stage '{stage}'.");
@@ -9569,8 +10557,13 @@ impl AppState {
 
     /// Open the `File → Project Settings...` modal dialog pre-populated with current project state.
     pub fn open_project_settings_dialog(&mut self) {
+        self.open_project_settings_at_tab(ProjectSettingsTab::ProjectInfo);
+    }
+
+    /// Open the `File → Project Settings...` modal dialog directly on `tab`.
+    pub fn open_project_settings_at_tab(&mut self, tab: ProjectSettingsTab) {
         self.project_settings_dialog = Some(ProjectSettingsDialogState {
-            active_tab: ProjectSettingsTab::ProjectInfo,
+            active_tab: tab,
             draft_name: self.project_name.clone(),
             draft_crs: self.project_crs.clone(),
             draft_epsg_text: self
@@ -11617,4 +12610,27 @@ fn collect_group_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) {
             out.push(p);
         }
     }
+}
+
+/// Format an `[f32; 4]` RGBA color as uppercase `#RRGGBB` hex.
+pub fn rgba_to_hex(rgba: [f32; 4]) -> String {
+    let r = (rgba[0].clamp(0.0, 1.0) * 255.0).round() as u8;
+    let g = (rgba[1].clamp(0.0, 1.0) * 255.0).round() as u8;
+    let b = (rgba[2].clamp(0.0, 1.0) * 255.0).round() as u8;
+    format!("#{r:02X}{g:02X}{b:02X}")
+}
+
+/// Parse a `#RRGGBB` hex string into `[u8; 3]` sRGB (falling back to dark slate on invalid input).
+pub fn hex_to_srgb_u8(hex: &str) -> [u8; 3] {
+    let trimmed = hex.trim().trim_start_matches('#');
+    if trimmed.len() == 6 {
+        if let (Ok(r), Ok(g), Ok(b)) = (
+            u8::from_str_radix(&trimmed[0..2], 16),
+            u8::from_str_radix(&trimmed[2..4], 16),
+            u8::from_str_radix(&trimmed[4..6], 16),
+        ) {
+            return [r, g, b];
+        }
+    }
+    [0x11, 0x18, 0x27]
 }

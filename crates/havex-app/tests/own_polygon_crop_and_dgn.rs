@@ -510,6 +510,7 @@ fn dgn_option_b_auto_cold_on_demand_hydration_lru_eviction_and_annotations_off()
             boundary_layer_id: id0.clone(),
             feature_id: 1,
             name: "Pinned L_00".to_string(),
+            custom_polygon: None,
         });
 
     state.cad_warm_cache_budget_bytes = 1;

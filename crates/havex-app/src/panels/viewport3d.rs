@@ -52,12 +52,17 @@ pub fn show_viewport3d(
         InteractionMode::PickVolumeBoundary { .. }
             | InteractionMode::PickSurfaceCropBoundary { .. }
     );
+    let is_draw_box_mode = matches!(
+        state.interaction_mode,
+        InteractionMode::DrawVolumeBoundaryBox { .. }
+    );
     let (mod_shift, mod_ctrl) =
         ui.input(|i| (i.modifiers.shift, i.modifiers.ctrl || i.modifiers.command));
     let is_pick_box_gesture =
         is_pick_mode && (mod_shift || mod_ctrl || state.pick_box_drag.is_some());
     let can_primary_pan = is_navigate
         || (state.interaction_mode != InteractionMode::ZoomWindow
+            && !is_draw_box_mode
             && !is_pick_box_gesture
             && !ui.input(|i| i.pointer.could_any_button_be_click()));
 
@@ -170,6 +175,41 @@ pub fn show_viewport3d(
         state.zoom_window_start = None;
     }
 
+    // 2c-bis. Draw Volume Boundary Box drag interaction: primary drag draws a rectangular calculation boundary.
+    if is_draw_box_mode {
+        if response.drag_started_by(egui::PointerButton::Primary) {
+            let start_pos = ui
+                .input(|i| i.pointer.press_origin())
+                .or_else(|| response.interact_pointer_pos());
+            if let Some(pos) = start_pos {
+                state.draw_box_start = Some([
+                    (pos.x - rect.min.x).clamp(0.0, rect.width()),
+                    (pos.y - rect.min.y).clamp(0.0, rect.height()),
+                ]);
+            }
+        }
+        if response.drag_stopped_by(egui::PointerButton::Primary) {
+            if let (Some([x0, y0]), Some(end_pos)) =
+                (state.draw_box_start.take(), response.interact_pointer_pos())
+            {
+                let x1 = (end_pos.x - rect.min.x).clamp(0.0, rect.width());
+                let y1 = (end_pos.y - rect.min.y).clamp(0.0, rect.height());
+                if let Err(err) = state.commit_draw_volume_boundary_box_screen_f64(
+                    f64::from(x0),
+                    f64::from(y0),
+                    f64::from(x1),
+                    f64::from(y1),
+                    f64::from(rect.width()),
+                    f64::from(rect.height()),
+                ) {
+                    state.last_error = Some(err.to_string());
+                }
+            }
+        }
+    } else {
+        state.draw_box_start = None;
+    }
+
     // 2d. Shift+Drag (box select / add) and Ctrl+Drag (box deselect / remove) during polygon picking.
     if is_pick_mode {
         if response.drag_started_by(egui::PointerButton::Primary) && (mod_shift || mod_ctrl) {
@@ -250,6 +290,7 @@ pub fn show_viewport3d(
                                     state.record_measure_point(pick.point);
                                 }
                                 InteractionMode::PickVolumeBoundary { .. }
+                                | InteractionMode::DrawVolumeBoundaryBox { .. }
                                 | InteractionMode::PickSurfaceCropBoundary { .. } => {}
                                 InteractionMode::DrawSectionLine
                                 | InteractionMode::DrawSectionPolyline => {
@@ -307,6 +348,9 @@ pub fn show_viewport3d(
             InteractionMode::PickVolumeBoundary { .. } => {
                 state.cancel_pick_volume_boundary();
             }
+            InteractionMode::DrawVolumeBoundaryBox { .. } => {
+                state.cancel_draw_volume_boundary_box();
+            }
             InteractionMode::PickSurfaceCropBoundary { .. } => {
                 state.cancel_pick_surface_crop_boundary();
             }
@@ -321,6 +365,7 @@ pub fn show_viewport3d(
     draw_measure_overlay(ui, state, rect);
     draw_section_overlay(ui, state, rect);
     draw_zoom_window_overlay(ui, state, rect, response.interact_pointer_pos());
+    draw_volume_boundary_box_overlay(ui, state, rect, response.interact_pointer_pos());
     draw_pick_box_overlay(ui, state, rect, response.interact_pointer_pos());
 
     // 5. Draw compact top-left performance & telemetry HUD.
@@ -550,6 +595,7 @@ fn draw_stats_hud(ui: &egui::Ui, state: &AppState, rect: Rect) {
         InteractionMode::Navigate => "Navigate",
         InteractionMode::Measure3D => "Measure 3D",
         InteractionMode::PickVolumeBoundary { .. } => "Pick Volume Boundary",
+        InteractionMode::DrawVolumeBoundaryBox { .. } => "Draw Boundary Box",
         InteractionMode::PickSurfaceCropBoundary { .. } => "Pick Surface Crop",
         InteractionMode::DrawSectionLine => "Section Line",
         InteractionMode::DrawSectionPolyline => "Section Polyline",
@@ -769,6 +815,126 @@ fn draw_zoom_window_overlay(
     );
 }
 
+fn draw_volume_boundary_box_overlay(
+    ui: &egui::Ui,
+    state: &AppState,
+    rect: Rect,
+    pointer_pos: Option<Pos2>,
+) {
+    let painter = ui.painter_at(rect);
+    let accent = Color32::from_rgb(255, 200, 64);
+
+    // 1. Render committed custom drawn boxes for the active Volume/Plan Review tab.
+    let active_tab = match state.interaction_mode {
+        InteractionMode::DrawVolumeBoundaryBox { tab } => tab,
+        _ => state.volume.active_tab,
+    };
+    let bnd_cfg = state.volume.boundaries_for_tab(active_tab);
+    if bnd_cfg.enabled {
+        let vw = f64::from(rect.width());
+        let vh = f64::from(rect.height());
+        let z = state.reference_draw_plane_z();
+        for entry in &bnd_cfg.entries {
+            let Some(ref poly) = entry.custom_polygon else {
+                continue;
+            };
+            if poly.exterior.len() < 3 {
+                continue;
+            }
+            let mut pts: Vec<Pos2> = Vec::with_capacity(poly.exterior.len() + 1);
+            let mut sum_x = 0.0_f32;
+            let mut sum_y = 0.0_f32;
+            for &p in &poly.exterior {
+                let world = havex_geom::Vec3::new(p.x, p.y, z);
+                if let Some((sx, sy)) = state.project_world_to_screen(world, vw, vh) {
+                    let pt = Pos2::new(rect.min.x + sx, rect.min.y + sy);
+                    sum_x += pt.x;
+                    sum_y += pt.y;
+                    pts.push(pt);
+                }
+            }
+            let n = pts.len();
+            if n >= 3 {
+                let center = Pos2::new(sum_x / n as f32, sum_y / n as f32);
+                if let Some(&first) = pts.first() {
+                    pts.push(first);
+                }
+                painter.add(egui::Shape::line(pts, Stroke::new(2.2, accent)));
+                let label = if entry.name.trim().is_empty() {
+                    format!("Box #{}", entry.feature_id)
+                } else {
+                    entry.name.clone()
+                };
+                let galley = painter.layout_no_wrap(
+                    label,
+                    theme::font_mono(theme::SIZE_MICRO),
+                    Color32::from_rgb(12, 16, 22),
+                );
+                let pill = Rect::from_center_size(center, galley.size() + egui::vec2(8.0, 4.0));
+                painter.rect_filled(pill, 3.0, accent);
+                painter.galley(
+                    Pos2::new(
+                        center.x - galley.size().x * 0.5,
+                        center.y - galley.size().y * 0.5,
+                    ),
+                    galley,
+                    Color32::from_rgb(12, 16, 22),
+                );
+            }
+        }
+    }
+
+    // 2. Render live banner and drag rectangle while actively drawing a box.
+    if !matches!(
+        state.interaction_mode,
+        InteractionMode::DrawVolumeBoundaryBox { .. }
+    ) {
+        return;
+    }
+
+    let banner = "DRAW BOUNDARY BOX: drag a rectangle in viewport  |  Esc: cancel";
+    let pos = Pos2::new(rect.center().x, rect.min.y + 18.0);
+    let galley = painter.layout_no_wrap(banner.to_string(), theme::font_ui_medium(13.0), accent);
+    let bg_rect = Rect::from_center_size(pos, galley.size() + egui::vec2(16.0, 8.0));
+    painter.rect_filled(
+        bg_rect,
+        4.0,
+        Color32::from_rgba_unmultiplied(18, 20, 26, 225),
+    );
+    painter.rect_stroke(
+        bg_rect,
+        4.0,
+        Stroke::new(1.2, accent),
+        egui::StrokeKind::Inside,
+    );
+    painter.galley(
+        Pos2::new(pos.x - galley.size().x * 0.5, pos.y - galley.size().y * 0.5),
+        galley,
+        accent,
+    );
+
+    let (Some([sx, sy]), Some(cur)) = (state.draw_box_start, pointer_pos) else {
+        return;
+    };
+    let p0 = Pos2::new(rect.min.x + sx, rect.min.y + sy);
+    let p1 = Pos2::new(
+        cur.x.clamp(rect.min.x, rect.max.x),
+        cur.y.clamp(rect.min.y, rect.max.y),
+    );
+    let box_rect = Rect::from_two_pos(p0, p1);
+    painter.rect_filled(
+        box_rect,
+        0.0,
+        Color32::from_rgba_unmultiplied(255, 200, 64, 38),
+    );
+    painter.rect_stroke(
+        box_rect,
+        0.0,
+        Stroke::new(1.8, accent),
+        egui::StrokeKind::Middle,
+    );
+}
+
 fn draw_pick_box_overlay(ui: &egui::Ui, state: &AppState, rect: Rect, pointer_pos: Option<Pos2>) {
     let Some(drag) = state.pick_box_drag else {
         return;
@@ -972,5 +1138,65 @@ mod tests {
             moved < 1e-9,
             "expected no pan during ZoomWindow drag, moved={moved}"
         );
+    }
+
+    #[test]
+    fn primary_drag_draws_volume_boundary_box_without_panning() {
+        let ctx = egui::Context::default();
+        let mut state = AppState::new();
+        state.set_top_view_north_up();
+        state.begin_draw_volume_boundary_box(crate::state::VolumeCalcTab::PlanReview);
+        let initial_target = state.camera.target_world();
+
+        step_viewport(&ctx, &mut state, 0.0, vec![]);
+        step_viewport(
+            &ctx,
+            &mut state,
+            0.05,
+            vec![
+                egui::Event::PointerMoved(Pos2::new(200.0, 180.0)),
+                egui::Event::PointerButton {
+                    pos: Pos2::new(200.0, 180.0),
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        step_viewport(
+            &ctx,
+            &mut state,
+            0.10,
+            vec![egui::Event::PointerMoved(Pos2::new(420.0, 360.0))],
+        );
+        step_viewport(
+            &ctx,
+            &mut state,
+            0.15,
+            vec![egui::Event::PointerButton {
+                pos: Pos2::new(420.0, 360.0),
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+
+        let moved = state.camera.target_world().distance_3d(initial_target);
+        assert!(
+            moved < 1e-9,
+            "expected no pan during DrawVolumeBoundaryBox drag, moved={moved}"
+        );
+        assert_eq!(state.interaction_mode, InteractionMode::Navigate);
+        let cfg = state
+            .volume
+            .boundaries_for_tab(crate::state::VolumeCalcTab::PlanReview);
+        assert!(cfg.enabled);
+        assert_eq!(cfg.entries.len(), 1);
+        assert_eq!(cfg.entries[0].name, "Box #1");
+        let Some(poly) = cfg.entries[0].custom_polygon.as_ref() else {
+            panic!("custom_polygon should be populated");
+        };
+        assert_eq!(poly.exterior.len(), 4);
+        assert!(poly.area_2d() > 1.0);
     }
 }

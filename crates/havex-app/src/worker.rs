@@ -6,39 +6,45 @@
 //! 3D viewport stays responsive at 60 FPS and jobs can be cancelled cleanly without panic or deadlock.
 
 use havex_domain::{
-    AssetOrigin, ExportConventions, ExternalLinkStatus, LayerAuditRecipe, MultiSeamSrReport,
-    OverdigReport, ProjectMode, SanitizeConfig, SanitizeRecipe, UnitSettings, VolumeReport,
+    AssetOrigin, CustomOverlaySpec, ExportConventions, ExternalLinkStatus, GeoRefCalibration,
+    LayerAuditRecipe, MultiSeamSrReport, OverdigReport, OverlayDashStyle, PlanReviewSummaryReport,
+    ProjectMode, SanitizeConfig, SanitizeRecipe, UnitSettings, VolumeReport,
 };
 use havex_geom::{
     boundary_polygons_overlap_2d, build_cdt, clip_tin_to_boundaries, compute_multi_seam_sr,
-    compute_overdig_underdig, compute_tin_volume, extract_contours, filter_max_edge_length_scoped,
-    generate_batch_section_lines, slice_multi_seam_section, slice_surface_with_bvh,
-    BatchSectionConfig, BatchSectionItem, BoundaryFeature, BoundaryPolygon, ContourOptions,
-    EdgeLengthMode, EdgeTrimScope, FlatBvh, MultiSeamGeomResult, MultiSeamSectionResult,
-    OverdigGeomResult, SeamGeomResult, SeamInput, SeamSectionProfile, SeamSectionSpec,
+    compute_overdig_underdig, compute_plan_review, compute_tin_volume, extract_contours,
+    filter_max_edge_length_scoped, generate_batch_section_lines, slice_multi_seam_section,
+    slice_surface_with_bvh, BatchSectionConfig, BatchSectionItem, BoundaryFeature, BoundaryPolygon,
+    ContourOptions, EdgeLengthMode, EdgeTrimScope, FlatBvh, MultiSeamGeomResult,
+    MultiSeamSectionResult, OverdigGeomResult, PlanReviewGeomResult, PlanReviewMode,
+    PlanReviewOptions, SeamGeomResult, SeamInput, SeamSectionProfile, SeamSectionSpec,
     SectionPolyline, SurfaceSectionProfile, TextAnnotation, TinMesh, TinVolumeResult,
     SR_MIN_COAL_TON,
 };
 use havex_io::{
-    adopt_dgn_as_hvxgrp, adopt_external_asset, compute_file_fingerprint, compute_file_sha256,
-    convert_dgn_file_to_hvxgrp, detect_project_folder, extract_boundary_features_with_mode,
-    index_dgn_file, inspect_hvxgrp_file, list_project_workspace_entries, load_project,
-    read_ascii_file, read_dgn_file, read_dxf_file, resolve_asset_path,
-    safe_write_bytes_with_backup, sanitize_raw_data, save_project, upsert_surfaces_into_hvxsfc,
-    write_batch_sections_csv_with_options, write_batch_sections_dxf, write_contours_dxf_with_mode,
-    write_multi_seam_sr_csv_with_options, write_overdig_report_csv_with_options,
-    write_section_csv_with_options, write_section_dxf, write_tin_dxf_3dface_with_breaklines,
-    write_volume_report_csv_with_options, AdoptTargetFolder, AsciiFormatConfig, BoundaryHoleMode,
-    ContourDxfMode, DgnReadOptions, DiagnosticReport, DxfReadOptions, FileFingerprint, HvxGrpIndex,
-    HvxSfcIndex, HvxSfcSurfaceEntry, HvxSfcSurfaceInput, IoError, ProjectBundle, ProjectFsEntry,
-    ProjectOpenKind, RawImportData, SafeWriteOptions, SectionDxfOptions, SurfaceConflictPolicy,
-    DEFAULT_MAX_BACKUPS,
+    adopt_dgn_as_hvxgrp, adopt_external_asset, apply_gps_zip_suffix, compute_file_fingerprint,
+    compute_file_sha256, convert_dgn_file_to_hvxgrp, detect_project_folder, export_plan_review_zip,
+    extract_boundary_features_with_mode, index_dgn_file, inspect_hvxgrp_file,
+    list_project_workspace_entries, load_project, read_ascii_file, read_dgn_file, read_dxf_file,
+    resolve_asset_path, safe_write_bytes_with_backup, sanitize_raw_data, save_project,
+    upsert_surfaces_into_hvxsfc, write_batch_sections_csv_with_options, write_batch_sections_dxf,
+    write_contours_dxf_with_mode, write_multi_seam_sr_csv_with_options,
+    write_overdig_report_csv_with_options, write_section_csv_with_options, write_section_dxf,
+    write_tin_dxf_3dface_with_breaklines, write_volume_report_csv_with_options, AdoptTargetFolder,
+    AsciiFormatConfig, BoundaryHoleMode, ContourDxfMode, DgnReadOptions, DiagnosticReport,
+    DxfReadOptions, ExtraSectionSurfaceInput, FileFingerprint, HvxGrpIndex, HvxSfcIndex,
+    HvxSfcSurfaceEntry, HvxSfcSurfaceInput, IoError, PlanReviewExportInput, PlanReviewExportResult,
+    ProjectBundle, ProjectFsEntry, ProjectOpenKind, RawImportData, SafeWriteOptions,
+    SectionDxfOptions, SurfaceConflictPolicy, DEFAULT_MAX_BACKUPS,
 };
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::Instant;
+
+/// Payload tuple for an extra TIN surface exported into Havvr Viewer's cross-section (`(name, color_hex, dash, tin)`).
+pub type ExtraSectionSurfacePayload = (String, String, OverlayDashStyle, Arc<TinMesh>);
 
 /// Identifies an external asset target for Import into Project, Unlock/Lock, or Relink actions.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -609,6 +615,41 @@ pub enum JobRequest {
         project_mode: ProjectMode,
         backup_dir: Option<PathBuf>,
     },
+    /// Run Exact 3-Surface TIN-to-TIN Plan Review (Cut-Only or Fill-Only).
+    RunPlanReview {
+        mode: PlanReviewMode,
+        period_label: String,
+        topo_prev: Arc<TinMesh>,
+        design: Arc<TinMesh>,
+        topo_actual: Arc<TinMesh>,
+        tolerance_m: f64,
+        dz_interval_m: f64,
+        dz_min_m: f64,
+        dz_max_m: f64,
+        eval_boundary: Option<BoundaryPolygon>,
+        blocks: Vec<BoundaryFeature>,
+    },
+    /// Export Plan Review 4-file Report ZIP or 5-file Havvr Viewer (`rc-viewer/2`) ZIP.
+    ExportPlanReviewZip {
+        out_zip: PathBuf,
+        report: Box<PlanReviewSummaryReport>,
+        topo_prev: Arc<TinMesh>,
+        design: Arc<TinMesh>,
+        topo_actual: Arc<TinMesh>,
+        dz_interval_m: f64,
+        dz_min_m: f64,
+        dz_max_m: f64,
+        show_topo_contours: bool,
+        contour_minor_interval_m: f64,
+        contour_major_interval_m: f64,
+        eval_boundary: Option<BoundaryPolygon>,
+        master_blocks: Vec<BoundaryFeature>,
+        custom_overlays: Vec<CustomOverlaySpec>,
+        extra_section_surfaces: Vec<ExtraSectionSurfacePayload>,
+        input_filenames: BTreeMap<String, String>,
+        include_viewer: bool,
+        geo_ref: Option<GeoRefCalibration>,
+    },
 }
 
 /// Source input payload for [`JobRequest::BuildAndSaveSurface`].
@@ -784,6 +825,15 @@ pub enum JobResult {
         warnings: usize,
         hard_warnings: usize,
         workspace_entries: Option<Vec<ProjectFsEntry>>,
+        elapsed_ms: f64,
+    },
+    PlanReviewDone {
+        geom: Box<PlanReviewGeomResult>,
+        summary: Box<PlanReviewSummaryReport>,
+        elapsed_ms: f64,
+    },
+    PlanReviewExportDone {
+        result: PlanReviewExportResult,
         elapsed_ms: f64,
     },
 }
@@ -2492,6 +2542,203 @@ fn execute_job(
                     warnings: baked.warnings,
                     hard_warnings: baked.hard_warnings,
                     workspace_entries,
+                    elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+                }),
+            }
+        }
+
+        JobRequest::RunPlanReview {
+            mode,
+            period_label,
+            topo_prev,
+            design,
+            topo_actual,
+            tolerance_m,
+            dz_interval_m,
+            dz_min_m,
+            dz_max_m,
+            eval_boundary,
+            blocks,
+        } => {
+            if is_cancelled(cancel) {
+                return JobOutcome::Cancelled {
+                    job_id,
+                    stage: "Plan Review".to_string(),
+                };
+            }
+            let mode_label = match mode {
+                PlanReviewMode::Cut => "Penggalian (Cut)",
+                PlanReviewMode::Fill => "Penimbunan (Fill)",
+            };
+            send_progress(
+                progress_tx,
+                job_id,
+                0.20,
+                "Exact TIN-to-TIN",
+                format!("Computing 3-surface {mode_label} review..."),
+            );
+            let opts = PlanReviewOptions {
+                mode,
+                tolerance_m,
+                dz_interval_m,
+                dz_min_m,
+                dz_max_m,
+                max_hotspots_per_kind: 5,
+                hotspot_min_sep_m: 15.0,
+                eval_boundary: eval_boundary.as_ref(),
+                blocks: &blocks,
+            };
+            let geom = match compute_plan_review(&topo_prev, &design, &topo_actual, &opts) {
+                Ok(v) => v,
+                Err(e) => {
+                    return JobOutcome::Failed {
+                        job_id,
+                        error: e.to_string(),
+                    };
+                }
+            };
+            if is_cancelled(cancel) {
+                return JobOutcome::Cancelled {
+                    job_id,
+                    stage: "Plan Review summary".to_string(),
+                };
+            }
+            send_progress(
+                progress_tx,
+                job_id,
+                0.85,
+                "Building summary",
+                "Compiling Plan Review KPIs & hotspots...",
+            );
+            let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+            let summary =
+                PlanReviewSummaryReport::from_geom_result(period_label, geom.clone(), elapsed_ms);
+            send_progress(
+                progress_tx,
+                job_id,
+                1.0,
+                "Complete",
+                "Plan Review completed.",
+            );
+            JobOutcome::Completed {
+                job_id,
+                result: Box::new(JobResult::PlanReviewDone {
+                    geom: Box::new(geom),
+                    summary: Box::new(summary),
+                    elapsed_ms,
+                }),
+            }
+        }
+
+        JobRequest::ExportPlanReviewZip {
+            out_zip,
+            report,
+            topo_prev,
+            design,
+            topo_actual,
+            dz_interval_m,
+            dz_min_m,
+            dz_max_m,
+            show_topo_contours,
+            contour_minor_interval_m,
+            contour_major_interval_m,
+            eval_boundary,
+            master_blocks,
+            custom_overlays,
+            extra_section_surfaces,
+            input_filenames,
+            include_viewer,
+            geo_ref,
+        } => {
+            if is_cancelled(cancel) {
+                return JobOutcome::Cancelled {
+                    job_id,
+                    stage: "Plan Review export".to_string(),
+                };
+            }
+            let effective_geo = if include_viewer {
+                geo_ref.as_ref()
+            } else {
+                None
+            };
+            let final_zip = apply_gps_zip_suffix(&out_zip, effective_geo.is_some());
+            send_progress(
+                progress_tx,
+                job_id,
+                0.20,
+                "Rendering & packing ZIP",
+                format!(
+                    "Building {} bundle to {}...",
+                    if include_viewer {
+                        "Havvr Viewer (5-file)"
+                    } else {
+                        "Report (4-file)"
+                    },
+                    final_zip.display()
+                ),
+            );
+            let extra_inputs: Vec<ExtraSectionSurfaceInput<'_>> = extra_section_surfaces
+                .iter()
+                .map(|(name, color_hex, dash, tin)| ExtraSectionSurfaceInput {
+                    name: name.clone(),
+                    color_hex: color_hex.clone(),
+                    dash: *dash,
+                    tin: tin.as_ref(),
+                })
+                .collect();
+            let export_input = PlanReviewExportInput {
+                report: &report,
+                topo_prev: &topo_prev,
+                design: &design,
+                topo_actual: &topo_actual,
+                dz_interval_m,
+                dz_min_m,
+                dz_max_m,
+                show_topo_contours,
+                contour_minor_interval_m,
+                contour_major_interval_m,
+                show_design_boundary: true,
+                show_design_lines: true,
+                show_blocks: !master_blocks.is_empty(),
+                show_block_labels: !master_blocks.is_empty(),
+                show_kpi_box: true,
+                design_boundary_rings: &[],
+                design_lines: &[],
+                eval_boundary: eval_boundary.as_ref(),
+                master_blocks: &master_blocks,
+                custom_overlays: &custom_overlays,
+                extra_section_surfaces: &extra_inputs,
+                input_filenames,
+                include_viewer,
+                geo_ref: effective_geo,
+                target_zip_bytes: None,
+            };
+            let res = match export_plan_review_zip(&export_input, &final_zip) {
+                Ok(r) => r,
+                Err(e) => {
+                    return JobOutcome::Failed {
+                        job_id,
+                        error: e.to_string(),
+                    };
+                }
+            };
+            if is_cancelled(cancel) {
+                return JobOutcome::Cancelled {
+                    job_id,
+                    stage: "Plan Review export".to_string(),
+                };
+            }
+            send_progress(
+                progress_tx,
+                job_id,
+                1.0,
+                "Complete",
+                "Plan Review ZIP exported.",
+            );
+            JobOutcome::Completed {
+                job_id,
+                result: Box::new(JobResult::PlanReviewExportDone {
+                    result: res,
                     elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
                 }),
             }
