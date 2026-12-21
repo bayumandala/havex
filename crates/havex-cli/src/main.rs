@@ -2,6 +2,7 @@ mod cmd_benchmark;
 mod cmd_contour;
 mod cmd_export;
 mod cmd_inspect;
+mod cmd_plan_review;
 mod cmd_section;
 mod cmd_tin;
 mod cmd_volume;
@@ -11,6 +12,7 @@ use cmd_benchmark::{run_verify_benchmark, VerifyBenchmarkArgs};
 use cmd_contour::{run_contour, run_pick, ContourArgs, PickArgs};
 use cmd_export::{run_export, ExportArgs};
 use cmd_inspect::{run_inspect, run_sanitize, InspectArgs, SanitizeArgs};
+use cmd_plan_review::{run_plan_review, PlanReviewArgs};
 use cmd_section::{run_section, SectionArgs};
 use cmd_tin::{run_build_tin, BuildTinArgs};
 use cmd_volume::{run_overdig, run_sr, run_volume, OverdigArgs, SrArgs, VolumeArgs};
@@ -51,6 +53,8 @@ enum Commands {
     Section(Box<SectionArgs>),
     /// Export TIN (`3DFACE`), contours, or cross-sections (DXF 2D/3D & CSV) from files or `.havex/` projects.
     Export(Box<ExportArgs>),
+    /// Run Exact TIN-to-TIN 3-surface Plan Review (Cut/Fill) and export Report or Havvr Viewer (`rc-viewer/2`) ZIP.
+    PlanReview(Box<PlanReviewArgs>),
 }
 
 fn main() -> ExitCode {
@@ -67,6 +71,7 @@ fn main() -> ExitCode {
         Commands::Pick(args) => run_pick(args).map(|()| true),
         Commands::Section(args) => run_section(args).map(|()| true),
         Commands::Export(args) => run_export(args).map(|()| true),
+        Commands::PlanReview(args) => run_plan_review(args).map(|()| true),
     };
     match result {
         Ok(true) => ExitCode::SUCCESS,
