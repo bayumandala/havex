@@ -11,6 +11,12 @@ serde_json.workspace = true
 thiserror.workspace = true
 zstd.workspace = true
 sha2.workspace = true
+flate2.workspace = true
+base64.workspace = true
+zip.workspace = true
+tiny-skia.workspace = true
+png.workspace = true
+ab_glyph.workspace = true
 
 [lints]
 workspace = true

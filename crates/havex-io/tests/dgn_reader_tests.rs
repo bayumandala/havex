@@ -2,7 +2,7 @@
 
 use havex_io::{
     inspect_dgn_bytes, mincom_dgn_color_to_rgba, read_dgn_bytes, DgnReadOptions, IoError,
-    MINCOM_DGN_SIGNATURE,
+    MINCOM_DGN_SIGNATURE, MINESCAPE_EXTENDED_DGN_SIGNATURE,
 };
 
 fn build_synthetic_dgn(origin: [f64; 3]) -> Vec<u8> {
@@ -519,4 +519,129 @@ fn inspect_and_read_relocated_directory_beyond_64k_and_past_midpoint() {
             Err(IoError::InvalidDgn(_))
         ));
     }
+}
+
+#[test]
+fn inspect_and_read_minescape_extended_dgn_utm() {
+    let page_size: usize = 2048;
+    let idx_block_off: usize = page_size * 2;
+    let mut buf = vec![0u8; page_size * 3];
+
+    // Header with MINESCAPE EXTENDED DGN signature
+    buf[0x00..0x04].copy_from_slice(&0x0004_53f9_u32.to_le_bytes());
+    buf[0x10..0x14].copy_from_slice(&1u32.to_le_bytes());
+    buf[0x14..0x18].copy_from_slice(&(page_size as u32).to_le_bytes());
+    buf[0x3c..0x3c + MINESCAPE_EXTENDED_DGN_SIGNATURE.len()]
+        .copy_from_slice(MINESCAPE_EXTENDED_DGN_SIGNATURE);
+    buf[page_size..page_size + 4].copy_from_slice(&(idx_block_off as u32).to_le_bytes());
+
+    let origin = [422_857.0_f64, 9_693_835.0, 0.0];
+    let mut records: Vec<(usize, usize)> = Vec::new();
+    let mut push_rec = |data: &[u8], buf: &mut Vec<u8>| {
+        let off = buf.len();
+        buf.extend_from_slice(data);
+        records.push((off, data.len()));
+    };
+
+    // Origin record (0x81)
+    let mut origin_rec = vec![0u8; 0x5f + 24];
+    origin_rec[0] = 0x81;
+    origin_rec[0x5f..0x67].copy_from_slice(&origin[0].to_le_bytes());
+    origin_rec[0x67..0x6f].copy_from_slice(&origin[1].to_le_bytes());
+    origin_rec[0x6f..0x77].copy_from_slice(&origin[2].to_le_bytes());
+    push_rec(&origin_rec, &mut buf);
+
+    // Layer 0: 1_BLOCK_P814
+    let mut lrec = vec![b' '; 75];
+    lrec[0] = 0x86;
+    lrec[1..3].copy_from_slice(&0u16.to_le_bytes());
+    lrec[3..15].copy_from_slice(b"1_BLOCK_P814");
+    push_rec(&lrec, &mut buf);
+
+    // Extended polygon record: ext_attr_len = 300, u4 = 324, mask_off = 316, mask = 0x00200890
+    // (bits 4, 7, 11 = 6B + bit 21 bbox = 24B => xyz_off = 316 + 4 + 30 = 350),
+    // followed by 5 * 12B SoA XYZ + 5 * 28B trailing per-vertex attributes (total len = 550).
+    let pts: &[(f32, f32, f32)] = &[
+        (-100.0, -200.0, 12.5),
+        (0.0, -200.0, 12.5),
+        (0.0, -75.0, 12.5),
+        (-100.0, -75.0, 12.5),
+        (-100.0, -200.0, 12.5),
+    ];
+    let ext_attr_len: usize = 300;
+    let u4: usize = 24 + ext_attr_len; // 324
+    let mask_off: usize = u4 - 8; // 316
+    let xyz_off: usize = mask_off + 4 + 30; // 350
+    let mut ext_poly = vec![0u8; xyz_off + pts.len() * 40];
+    ext_poly[0..2].copy_from_slice(&3u16.to_le_bytes()); // ETYPE_POLYGON
+    ext_poly[2..4].copy_from_slice(&0u16.to_le_bytes()); // layer 0
+    ext_poly[4..6].copy_from_slice(&(u4 as u16).to_le_bytes());
+    ext_poly[20..22].copy_from_slice(&(pts.len() as u16).to_le_bytes());
+    ext_poly[22..24].copy_from_slice(&(ext_attr_len as u16).to_le_bytes());
+    ext_poly[24..32].copy_from_slice(b"P814_B25");
+    ext_poly[32..56].fill(b' ');
+    ext_poly[mask_off..mask_off + 4].copy_from_slice(&0x0020_0890_u32.to_le_bytes());
+    // bit 4 (line color) = color index 3
+    ext_poly[mask_off + 4..mask_off + 6].copy_from_slice(&3u16.to_le_bytes());
+    for (i, &(x, y, z)) in pts.iter().enumerate() {
+        ext_poly[xyz_off + i * 4..xyz_off + (i + 1) * 4].copy_from_slice(&x.to_le_bytes());
+        ext_poly[xyz_off + (pts.len() + i) * 4..xyz_off + (pts.len() + i + 1) * 4]
+            .copy_from_slice(&y.to_le_bytes());
+        ext_poly[xyz_off + (pts.len() * 2 + i) * 4..xyz_off + (pts.len() * 2 + i + 1) * 4]
+            .copy_from_slice(&z.to_le_bytes());
+    }
+    push_rec(&ext_poly, &mut buf);
+
+    // Non-extended line record inside the same MINESCAPE EXTENDED DGN file (u22 = 0, u4 = 32)
+    let line_pts: &[(f32, f32, f32)] = &[(10.0, 20.0, 5.0), (30.0, 40.0, 6.0)];
+    let mut std_line = vec![0u8; 60 + line_pts.len() * 12];
+    std_line[0..2].copy_from_slice(&2u16.to_le_bytes()); // ETYPE_LINES
+    std_line[2..4].copy_from_slice(&0u16.to_le_bytes());
+    std_line[4..6].copy_from_slice(&32u16.to_le_bytes());
+    std_line[20..24].copy_from_slice(&(line_pts.len() as u32).to_le_bytes());
+    for (i, &(x, y, z)) in line_pts.iter().enumerate() {
+        std_line[60 + i * 4..60 + (i + 1) * 4].copy_from_slice(&x.to_le_bytes());
+        std_line[60 + (line_pts.len() + i) * 4..60 + (line_pts.len() + i + 1) * 4]
+            .copy_from_slice(&y.to_le_bytes());
+        std_line[60 + (line_pts.len() * 2 + i) * 4..60 + (line_pts.len() * 2 + i + 1) * 4]
+            .copy_from_slice(&z.to_le_bytes());
+    }
+    push_rec(&std_line, &mut buf);
+
+    // Populate index block
+    buf[idx_block_off..idx_block_off + 4].copy_from_slice(&(records.len() as u32).to_le_bytes());
+    for (i, &(off, len)) in records.iter().enumerate() {
+        let e = idx_block_off + 8 + i * 16;
+        buf[e..e + 4].copy_from_slice(&(off as u32).to_le_bytes());
+        buf[e + 4..e + 8].copy_from_slice(&(len as u32).to_le_bytes());
+    }
+
+    let summary = inspect_dgn_bytes(&buf).unwrap();
+    assert_eq!(summary.origin, origin);
+    assert_eq!(summary.layers.len(), 1);
+    assert_eq!(summary.layers[0].name, "1_BLOCK_P814");
+    assert_eq!(summary.layers[0].polygon_count, 1);
+    assert_eq!(summary.layers[0].line_count, 1);
+
+    let (raw, report) = read_dgn_bytes(&buf, "blocks.dgn", &DgnReadOptions::default()).unwrap();
+    assert_eq!(report.malformed_rows, 0);
+    assert_eq!(raw.strings.polylines.len(), 2);
+
+    let poly = &raw.strings.polylines[0];
+    assert!(poly.closed);
+    assert_eq!(poly.string_id.as_deref(), Some("P814_B25"));
+    assert_eq!(poly.vertices.len(), 5);
+    assert!((poly.vertices[0].x - (origin[0] - 100.0)).abs() < 1e-6);
+    assert!((poly.vertices[0].y - (origin[1] - 200.0)).abs() < 1e-6);
+    assert!((poly.vertices[0].z - 12.5).abs() < 1e-6);
+    assert_eq!(
+        raw.polyline_styles[0].as_ref().and_then(|s| s.color),
+        mincom_dgn_color_to_rgba(3)
+    );
+
+    let line = &raw.strings.polylines[1];
+    assert!(!line.closed);
+    assert_eq!(line.string_id, None);
+    assert!((line.vertices[0].x - (origin[0] + 10.0)).abs() < 1e-6);
+    assert!((line.vertices[1].z - 6.0).abs() < 1e-6);
 }

@@ -7,10 +7,12 @@ pub mod clip;
 pub mod contour;
 pub mod convex_clip;
 pub mod error;
+pub mod geo_utm;
 pub mod grid_check;
 pub mod math;
 pub mod multi_seam;
 pub mod overdig;
+pub mod plan_review;
 pub mod predicates;
 pub mod primitives;
 pub mod raycast;
@@ -32,6 +34,10 @@ pub use convex_clip::{
     STACK_POLY_CAP,
 };
 pub use error::GeomError;
+pub use geo_utm::{
+    fit_translation_from_benchmarks, latlon_to_utm, normalize_utm_hemisphere, utm_epsg,
+    BenchmarkFitResult, BenchmarkPoint,
+};
 pub use grid_check::{evaluate_grid_diff, GridDiffResult};
 pub use math::{triangle_area_2d_local, triangle_area_3d_local, LocalFrame, Vec2, Vec3};
 pub use multi_seam::{
@@ -39,6 +45,14 @@ pub use multi_seam::{
     SeamWarningSeverity, SEAM_ANOMALY_EPS, SR_MIN_COAL_TON,
 };
 pub use overdig::{compute_overdig_underdig, OverdigGeomResult};
+pub use plan_review::{
+    build_dz_bins, compute_auto_grid_extent, compute_plan_review, initial_auto_spacing,
+    sample_plan_review_grid, sample_tin_on_grid, CutInDesignGeomMetrics, CutOutOfDesignGeomMetrics,
+    DzBinCategory, DzBinSpec, DzClassGeomResult, FillInDesignGeomMetrics,
+    FillOutOfDesignGeomMetrics, HotspotGeomResult, HotspotKind, PlanReviewBlockGeomResult,
+    PlanReviewGeomResult, PlanReviewGrid, PlanReviewMode, PlanReviewOptions,
+    PlanReviewZoneGeomMetrics, AUTO_GRID_SPACINGS, VIEWER_MAX_CELLS,
+};
 pub use predicates::{
     barycentric_z, incircle_local, is_ccw_2d, orient2d_local, point_in_triangle_2d,
     segment_intersects_strict_2d,

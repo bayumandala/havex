@@ -9,10 +9,14 @@ pub mod diagnostics;
 pub mod dxf_reader;
 pub mod dxf_writer;
 pub mod error;
+pub mod gps_presets_io;
+pub mod havvr_payload;
 pub mod hvxbin;
 pub mod hvxgrp;
 pub mod hvxsfc;
 pub mod mnsproject;
+pub mod plan_map_render;
+pub mod plan_review_writer;
 pub mod project_io;
 pub mod safe_write;
 pub mod sanitize;
@@ -45,6 +49,7 @@ pub use dgn_reader::{
     index_dgn_bytes, index_dgn_file, inspect_dgn_bytes, inspect_dgn_file, read_dgn_bytes,
     read_dgn_file, read_dgn_layer_from_index, DgnFileIndex, DgnFileSummary, DgnLayerIndex,
     DgnLayerSummary, DgnReadOptions, DgnRecordSlice, MINCOM_DGN_SIGNATURE,
+    MINESCAPE_EXTENDED_DGN_SIGNATURE,
 };
 pub use diagnostics::{
     DiagnosticIssue, DiagnosticReport, LayerStats, QuarantinedPoint, Severity,
@@ -63,6 +68,12 @@ pub use dxf_writer::{
     SectionDxfOptions,
 };
 pub use error::IoError;
+pub use gps_presets_io::{default_gps_presets_path, load_gps_presets, save_gps_presets};
+pub use havvr_payload::{
+    build_viewer_payload, decode_mask_zlib, decode_q16_zlib, decode_tin_u16_zlib, encode_mask_zlib,
+    encode_q16_zlib, encode_tin_u16_zlib, slugify_label, ExtraSectionSurfaceInput, Q16ZlibArray,
+    TinU16ZlibSurface, ViewerPayloadInput, Q16_DEFAULT_SCALE_M, Q16_MAX_INT, Q16_NAN_SENTINEL,
+};
 pub use hvxbin::{
     read_hvxbin_file, read_hvxbin_reader, write_hvxbin_file, write_hvxbin_file_with_options,
     write_hvxbin_writer, HvxBinData, HvxBinHeader, HvxGeometry, HvxGeometryKind,
@@ -84,6 +95,17 @@ pub use hvxsfc::{
     HVXSFC_FLAG_ZSTD, HVXSFC_HEADER_SIZE, HVXSFC_MAGIC, HVXSFC_SCHEMA_VERSION,
 };
 pub use mnsproject::{parse_mnsproject_file, parse_mnsproject_str, MnsProjectMeta};
+pub use plan_map_render::{
+    compute_grid_step, fmt_bcm, fmt_ha, fmt_id_dec, fmt_id_int, fmt_pct, rainbow_bin_colors,
+    rainbow_bin_hex_colors, render_plan_map_png, render_presentation_map_png, PlanMapRenderOptions,
+    PRESENTATION_MAP_HEIGHT_PX, PRESENTATION_MAP_WIDTH_PX, VIEWER_PLAN_PNG_MAX_PX,
+};
+pub use plan_review_writer::{
+    apply_gps_zip_suffix, build_block_summary_csv, build_review_summary_json,
+    build_review_summary_markdown, export_plan_review_zip, suggest_plan_review_zip_filename,
+    PlanReviewExportInput, PlanReviewExportResult, ZIP_BUDGET_HARD_MAX_BYTES,
+    ZIP_BUDGET_TARGET_BYTES,
+};
 pub use project_io::{
     adopt_dgn_as_hvxgrp, adopt_external_asset, compute_bytes_sha256, compute_file_sha256,
     detect_project_folder, ensure_export_dir, list_project_workspace_entries, load_project,

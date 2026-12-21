@@ -17,8 +17,11 @@ use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
-/// ASCII signature embedded in Mincom Design File headers at offset `0x3c`.
+/// ASCII signature embedded in classic Mincom Design File headers at offset `0x3c`.
 pub const MINCOM_DGN_SIGNATURE: &[u8] = b"MINCOM DESIGN FILE";
+
+/// ASCII signature embedded in MineScape Extended Design File headers at offset `0x3c`.
+pub const MINESCAPE_EXTENDED_DGN_SIGNATURE: &[u8] = b"MINESCAPE EXTENDED DGN";
 
 const HEADER_SIGNATURE_OFFSET: usize = 0x3c;
 const HEADER_DIR_SECTORS_OFFSET: usize = 0x10;
@@ -120,15 +123,21 @@ fn read_f64_le(buf: &[u8], offset: usize) -> Option<f64> {
 }
 
 fn parse_directory(data: &[u8]) -> Result<Vec<RecordSlice>, IoError> {
-    let sig_end = HEADER_SIGNATURE_OFFSET + MINCOM_DGN_SIGNATURE.len();
-    let Some(sig) = data.get(HEADER_SIGNATURE_OFFSET..sig_end) else {
+    let Some(sig_tail) = data.get(HEADER_SIGNATURE_OFFSET..) else {
         return Err(IoError::InvalidDgn(
-            "file too small to contain Mincom Design File header".to_string(),
+            "file too small to contain Mincom/MineScape Design File header".to_string(),
         ));
     };
-    if sig != MINCOM_DGN_SIGNATURE {
+    if sig_tail.len() < MINCOM_DGN_SIGNATURE.len() {
         return Err(IoError::InvalidDgn(
-            "missing 'MINCOM DESIGN FILE' signature (MicroStation DGN is not supported; only MineScape/Mincom .dgn)".to_string(),
+            "file too small to contain Mincom/MineScape Design File header".to_string(),
+        ));
+    }
+    let has_valid_sig = sig_tail.starts_with(MINCOM_DGN_SIGNATURE)
+        || sig_tail.starts_with(MINESCAPE_EXTENDED_DGN_SIGNATURE);
+    if !has_valid_sig {
+        return Err(IoError::InvalidDgn(
+            "missing 'MINCOM DESIGN FILE' or 'MINESCAPE EXTENDED DGN' signature (MicroStation DGN is not supported; only MineScape/Mincom .dgn)".to_string(),
         ));
     }
 
@@ -269,16 +278,61 @@ fn extract_origin_and_layers(
     Ok((origin, layers))
 }
 
-/// Field sizes (bytes) for Mincom `.dgn` sparse attribute bitmask bits `0..10` (offset 28).
+/// Field sizes (bytes) for Mincom/MineScape `.dgn` sparse attribute bitmask bits `0..10`.
 /// Bit 0 = point color (`u16`), bit 4 = line/outline color (`u16`), bit 9 = polygon fill color (`u16`).
 const ATTR_BIT_SIZES: [usize; 10] = [2, 2, 4, 4, 2, 2, 2, 2, 4, 2];
 
-fn decode_entity_color(rec: &[u8], etype: u16, xyz_off: usize) -> Option<[f32; 4]> {
-    if xyz_off < 28 {
+/// Known sparse attribute bitmask field sizes (bytes) for bits `0..24` in extended `.dgn` records.
+/// Bit 21 = 24-byte `f32` bounding box; bits 22..23 = post-bbox header fields.
+const EXTENDED_ATTR_BIT_SIZES: [Option<usize>; 24] = [
+    Some(2),  // 0: point color
+    Some(2),  // 1
+    Some(4),  // 2
+    Some(4),  // 3
+    Some(2),  // 4: line/outline color
+    Some(2),  // 5
+    Some(2),  // 6
+    Some(2),  // 7
+    Some(4),  // 8
+    Some(2),  // 9: fill color
+    Some(2),  // 10
+    Some(2),  // 11
+    Some(4),  // 12
+    Some(4),  // 13
+    None,     // 14
+    None,     // 15
+    None,     // 16
+    Some(2),  // 17
+    Some(30), // 18
+    Some(2),  // 19
+    Some(4),  // 20
+    Some(24), // 21: 6 x f32 bbox
+    Some(2),  // 22: post-bbox field
+    Some(26), // 23: post-bbox field
+];
+
+/// Extended `.dgn` records with per-vertex trailing attributes use 12 (XYZ) + 28 (attrs) = 40 bytes/vertex.
+const EXTENDED_VERTEX_STRIDE_BYTES: usize = 40;
+
+struct DecodedSoaGeometry {
+    pts: Vec<Vec3>,
+    mask_off: usize,
+    xyz_off: usize,
+    string_id: Option<String>,
+}
+
+fn decode_entity_color(
+    rec: &[u8],
+    etype: u16,
+    mask_off: usize,
+    xyz_off: usize,
+) -> Option<[f32; 4]> {
+    let attr_start = mask_off.checked_add(4)?;
+    if xyz_off < attr_start {
         return None;
     }
-    let mask = read_u32_le(rec, 24)?;
-    let mut pos = 28usize;
+    let mask = read_u32_le(rec, mask_off)?;
+    let mut pos = attr_start;
     let mut point_color: Option<u16> = None;
     let mut line_color: Option<u16> = None;
     let mut fill_color: Option<u16> = None;
@@ -308,20 +362,29 @@ fn decode_entity_color(rec: &[u8], etype: u16, xyz_off: usize) -> Option<[f32; 4
     mincom_dgn_color_to_rgba(color_idx)
 }
 
-fn decode_soa_vertices(rec: &[u8], origin: [f64; 3]) -> Option<(Vec<Vec3>, usize)> {
-    if rec.len() < 28 {
+fn sparse_attr_payload_bytes(mask: u32) -> Option<usize> {
+    if (mask >> 24) != 0 {
         return None;
     }
-    let n_pts = read_u32_le(rec, 20)? as usize;
-    if n_pts == 0 {
-        return None;
+    let mut total = 0usize;
+    for (bit, size_opt) in EXTENDED_ATTR_BIT_SIZES.iter().enumerate() {
+        if (mask & (1u32 << bit)) != 0 {
+            total = total.checked_add((*size_opt)?)?;
+        }
     }
-    let coord_bytes = n_pts.checked_mul(12)?;
-    let xyz_off = rec.len().checked_sub(coord_bytes)?;
-    if xyz_off < 24 {
-        return None;
-    }
+    Some(total)
+}
 
+fn read_soa_points_at(
+    rec: &[u8],
+    xyz_off: usize,
+    n_pts: usize,
+    origin: [f64; 3],
+) -> Option<Vec<Vec3>> {
+    let coord_bytes = n_pts.checked_mul(12)?;
+    if xyz_off.checked_add(coord_bytes)? > rec.len() {
+        return None;
+    }
     let y_off = xyz_off + n_pts * 4;
     let z_off = xyz_off + n_pts * 8;
     let mut pts = Vec::with_capacity(n_pts);
@@ -334,7 +397,90 @@ fn decode_soa_vertices(rec: &[u8], origin: [f64; 3]) -> Option<(Vec<Vec3>, usize
         }
         pts.push(Vec3::new(origin[0] + rx, origin[1] + ry, origin[2] + rz));
     }
-    Some((pts, xyz_off))
+    Some(pts)
+}
+
+fn extract_extended_element_name(rec: &[u8], ext_attr_len: usize) -> Option<String> {
+    let end = 24usize.checked_add(ext_attr_len.min(32))?;
+    let slice = rec.get(24..end)?;
+    let raw = slice.split(|&b| b == 0).next().unwrap_or(slice);
+    if raw.iter().any(|&b| !b.is_ascii() || b.is_ascii_control()) {
+        return None;
+    }
+    let trimmed = std::str::from_utf8(raw).ok()?.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn decode_soa_vertices(rec: &[u8], origin: [f64; 3]) -> Option<DecodedSoaGeometry> {
+    if rec.len() < 28 {
+        return None;
+    }
+
+    let u4 = usize::from(read_u16_le(rec, 4)?);
+    let n_pts_u16 = usize::from(read_u16_le(rec, 20)?);
+    let ext_attr_len = usize::from(read_u16_le(rec, 22)?);
+
+    // Extended MineScape DGN records with embedded element attributes store `ext_attr_len` at
+    // offset 22, set `u4 == 24 + ext_attr_len`, place the sparse attribute bitmask at `u4 - 8`,
+    // and may append per-vertex attribute data after the SoA XYZ block.
+    if ext_attr_len > 0 && u4 == 24usize.saturating_add(ext_attr_len) && u4 <= rec.len() {
+        let n_pts = n_pts_u16;
+        if n_pts == 0 {
+            return None;
+        }
+        let mask_off = u4.checked_sub(8)?;
+        let mask = read_u32_le(rec, mask_off)?;
+        let string_id = extract_extended_element_name(rec, ext_attr_len);
+
+        let xyz_off = sparse_attr_payload_bytes(mask)
+            .and_then(|attr_bytes| mask_off.checked_add(4)?.checked_add(attr_bytes))
+            .filter(|&off| {
+                n_pts
+                    .checked_mul(12)
+                    .and_then(|cb| off.checked_add(cb))
+                    .is_some_and(|end| end <= rec.len())
+            })
+            .or_else(|| {
+                rec.len()
+                    .checked_sub(n_pts.checked_mul(EXTENDED_VERTEX_STRIDE_BYTES)?)
+                    .filter(|&off| off >= mask_off + 4)
+            })
+            .or_else(|| {
+                rec.len()
+                    .checked_sub(n_pts.checked_mul(12)?)
+                    .filter(|&off| off >= mask_off + 4)
+            })?;
+
+        let pts = read_soa_points_at(rec, xyz_off, n_pts, origin)?;
+        return Some(DecodedSoaGeometry {
+            pts,
+            mask_off,
+            xyz_off,
+            string_id,
+        });
+    }
+
+    // Standard classic Mincom / non-extended record: XYZ SoA sits at the end of the record.
+    let n_pts = read_u32_le(rec, 20)? as usize;
+    if n_pts == 0 {
+        return None;
+    }
+    let coord_bytes = n_pts.checked_mul(12)?;
+    let xyz_off = rec.len().checked_sub(coord_bytes)?;
+    if xyz_off < 24 {
+        return None;
+    }
+    let pts = read_soa_points_at(rec, xyz_off, n_pts, origin)?;
+    Some(DecodedSoaGeometry {
+        pts,
+        mask_off: 24,
+        xyz_off,
+        string_id: None,
+    })
 }
 
 fn decode_text_record(rec: &[u8], origin: [f64; 3], layer: String) -> Option<TextAnnotation> {
@@ -533,10 +679,10 @@ fn decode_geometry_record(
 ) {
     match etype {
         ETYPE_POINTS => {
-            if let Some((pts, xyz_off)) = decode_soa_vertices(rec, origin) {
-                let color = decode_entity_color(rec, etype, xyz_off);
-                let count = pts.len();
-                for p in pts {
+            if let Some(decoded) = decode_soa_vertices(rec, origin) {
+                let color = decode_entity_color(rec, etype, decoded.mask_off, decoded.xyz_off);
+                let count = decoded.pts.len();
+                for p in decoded.pts {
                     raw.points.push(p, layer_name.to_string());
                     raw.point_colors.push(color);
                 }
@@ -551,14 +697,14 @@ fn decode_geometry_record(
             }
         }
         ETYPE_LINES => {
-            if let Some((pts, xyz_off)) = decode_soa_vertices(rec, origin) {
-                let color = decode_entity_color(rec, etype, xyz_off);
-                if pts.len() >= 2 {
+            if let Some(decoded) = decode_soa_vertices(rec, origin) {
+                let color = decode_entity_color(rec, etype, decoded.mask_off, decoded.xyz_off);
+                if decoded.pts.len() >= 2 {
                     raw.strings.polylines.push(Polyline3D {
-                        vertices: pts,
+                        vertices: decoded.pts,
                         closed: false,
                         layer: layer_name.to_string(),
-                        string_id: None,
+                        string_id: decoded.string_id,
                     });
                     raw.polyline_styles.push(color.map(|c| CadEntityStyle {
                         color: Some(c),
@@ -570,7 +716,7 @@ fn decode_geometry_record(
                         .entry(layer_name.to_string())
                         .or_default()
                         .polylines += 1;
-                } else if let Some(p) = pts.into_iter().next() {
+                } else if let Some(p) = decoded.pts.into_iter().next() {
                     raw.points.push(p, layer_name.to_string());
                     raw.point_colors.push(color);
                     report.total_points_in += 1;
@@ -585,14 +731,14 @@ fn decode_geometry_record(
             }
         }
         ETYPE_POLYGON => {
-            if let Some((pts, xyz_off)) = decode_soa_vertices(rec, origin) {
-                if pts.len() >= 3 {
-                    let color = decode_entity_color(rec, etype, xyz_off);
+            if let Some(decoded) = decode_soa_vertices(rec, origin) {
+                if decoded.pts.len() >= 3 {
+                    let color = decode_entity_color(rec, etype, decoded.mask_off, decoded.xyz_off);
                     raw.strings.polylines.push(Polyline3D {
-                        vertices: pts,
+                        vertices: decoded.pts,
                         closed: true,
                         layer: layer_name.to_string(),
-                        string_id: None,
+                        string_id: decoded.string_id,
                     });
                     raw.polyline_styles.push(color.map(|c| CadEntityStyle {
                         color: Some(c),

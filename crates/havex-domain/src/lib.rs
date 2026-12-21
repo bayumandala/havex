@@ -1,8 +1,10 @@
 //! Domain models, project metadata, module-boundary traits, reports, and audit recipes for Havex.
 
 pub mod benchmark;
+pub mod gps_calibration;
 pub mod layer;
 pub mod multi_seam;
+pub mod plan_review;
 pub mod project;
 pub mod recipe;
 pub mod reports;
@@ -15,8 +17,16 @@ pub use benchmark::{
     BoundaryInputSpec, CaseStatus, ExpectedBenchmarkMetrics, ExpectedOptionalMetric,
     MetricComparison, NaSentinel, SurfaceInputSpec, REL_TOL_ZERO_EPS,
 };
+pub use gps_calibration::{
+    GeoRefCalibration, GpsPresetEntry, GpsPresetStore, GPS_PRESET_STORE_SCHEMA_VERSION,
+};
 pub use layer::{BoundaryLayer, LayerKind, LayerMeta, SurfaceLayer};
 pub use multi_seam::{MultiSeamConfig, OverdigConfig, SeamSpec};
+pub use plan_review::{
+    CustomOverlaySpec, DzClassMetrics, FillInDesignMetrics, FillOutOfDesignMetrics, HotspotRecord,
+    InDesignMetrics, OutOfDesignMetrics, OverlayDashStyle, PlanReviewBlockReport, PlanReviewConfig,
+    PlanReviewSummaryReport, PlanReviewZoneMetrics,
+};
 pub use project::{
     AssetOrigin, CrsInfo, ExternalLinkMeta, ExternalLinkStatus, Project, ProjectMode,
 };
