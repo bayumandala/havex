@@ -8,8 +8,8 @@ use crate::panels::project_settings::show_project_settings_modal;
 use crate::panels::viewport3d::{show_viewport3d, ViewportFrameOutput};
 use crate::panels::volume_panel::show_volume_panel;
 use crate::state::{
-    AppState, BuildSurfaceCropMode, BuildSurfaceDialogSource, DgnGroupConflictMode,
-    GroupDialogMode, GroupDomain, InteractionMode,
+    AppState, BuildSurfaceCropMode, BuildSurfaceDialogSource, DeleteConfirmTarget,
+    DgnGroupConflictMode, GroupDialogMode, GroupDomain, InteractionMode,
 };
 use crate::worker::ExternalTargetRef;
 use egui::{Color32, RichText, TextureId};
@@ -1174,6 +1174,7 @@ impl eframe::App for HavexApp {
         self.show_convert_dgn_modal(&ctx);
         self.show_readonly_save_modal(&ctx);
         self.show_dgn_conflict_modal(&ctx);
+        self.show_delete_confirm_modal(&ctx);
         show_project_settings_modal(&ctx, &mut self.state);
 
         ctx.request_repaint();
@@ -2682,6 +2683,114 @@ impl HavexApp {
             }
         } else if cancel {
             self.state.dgn_conflict_modal = None;
+        }
+    }
+
+    fn show_delete_confirm_modal(&mut self, ctx: &egui::Context) {
+        let Some(modal) = self.state.delete_confirm_modal.clone() else {
+            return;
+        };
+
+        let (title, summary, detail_path, confirm_label) = match &modal.target {
+            DeleteConfirmTarget::CadGroup {
+                group_name,
+                file_path,
+                layer_count,
+            } => (
+                "Delete CAD Group",
+                format!(
+                    "Permanently delete CAD group '{group_name}' ({layer_count} layer(s)) and its .hvxgrp file from disk?"
+                ),
+                file_path
+                    .as_ref()
+                    .map(|p| format!("File: {}", p.display())),
+                "Delete Group",
+            ),
+            DeleteConfirmTarget::CadLayer {
+                layer_name,
+                file_path,
+                ..
+            } => (
+                "Delete CAD Layer",
+                format!("Permanently delete CAD layer '{layer_name}' from its .hvxgrp container?"),
+                Some(format!("Container: {}", file_path.display())),
+                "Delete Layer",
+            ),
+            DeleteConfirmTarget::SurfaceGroup {
+                group_name,
+                file_path,
+                surface_count,
+            } => (
+                "Delete Surface Group",
+                format!(
+                    "Permanently delete surface group '{group_name}' ({surface_count} surface(s)) and its .hvxsfc file from disk?"
+                ),
+                file_path
+                    .as_ref()
+                    .map(|p| format!("File: {}", p.display())),
+                "Delete Group",
+            ),
+            DeleteConfirmTarget::Surface {
+                surface_name,
+                file_path,
+                ..
+            } => (
+                "Delete Surface",
+                format!("Permanently delete surface '{surface_name}' from its .hvxsfc container?"),
+                Some(format!("Container: {}", file_path.display())),
+                "Delete Surface",
+            ),
+        };
+
+        let mut confirm = false;
+        let mut cancel = false;
+        let mut open = true;
+        egui::Window::new(title)
+            .id(egui::Id::unique("havex_delete_confirm_modal"))
+            .order(egui::Order::Foreground)
+            .default_pos(ctx.content_rect().center())
+            .pivot(egui::Align2::CENTER_CENTER)
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(440.0)
+            .show(ctx, |ui| {
+                ui.label(RichText::new(&summary).color(Color32::from_rgb(245, 115, 95)));
+                if let Some(ref path_line) = detail_path {
+                    ui.add_space(4.0);
+                    ui.label(
+                        crate::theme::text_mono(path_line, crate::theme::SIZE_MICRO)
+                            .color(crate::theme::TEXT_SECONDARY),
+                    );
+                }
+                ui.add_space(4.0);
+                ui.small("This action modifies or removes internal project data on disk.");
+                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    cancel = true;
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .button(RichText::new(confirm_label).color(Color32::from_rgb(245, 115, 95)))
+                        .clicked()
+                    {
+                        confirm = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+
+        if !open {
+            cancel = true;
+        }
+        if confirm {
+            if let Err(err) = self.state.confirm_delete_modal() {
+                self.state.last_error = Some(err.to_string());
+            }
+        } else if cancel {
+            self.state.delete_confirm_modal = None;
         }
     }
 }
