@@ -926,6 +926,7 @@ pub fn delete_layer_from_hvxgrp(
         let compressed = read_raw_chunk_from_file(&mut file, &entry)?;
         kept.push((entry, compressed));
     }
+    drop(file);
     if !removed {
         return Err(IoError::InvalidHvxGrp(format!(
             "layer '{layer_name}' not found in '{}'",
@@ -973,6 +974,7 @@ pub fn rename_layer_in_hvxgrp(
         }
         chunks.push((entry, compressed));
     }
+    drop(file);
     if !renamed {
         return Err(IoError::InvalidHvxGrp(format!(
             "layer '{old_name}' not found in '{}'",
