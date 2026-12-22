@@ -1781,7 +1781,26 @@ struct BuildTinPreviewKey {
     crop_picked_polygons: Vec<(String, u32)>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BuildTinCropCacheKey {
+    crop_enabled: bool,
+    crop_mode: BuildSurfaceCropMode,
+    crop_boundary_layer_id: Option<String>,
+    crop_feature_id: Option<u32>,
+    crop_picked_polygons: Vec<(String, u32)>,
+}
+
 impl BuildTinPreviewKey {
+    fn crop_cache_key(&self) -> BuildTinCropCacheKey {
+        BuildTinCropCacheKey {
+            crop_enabled: self.crop_enabled,
+            crop_mode: self.crop_mode,
+            crop_boundary_layer_id: self.crop_boundary_layer_id.clone(),
+            crop_feature_id: self.crop_feature_id,
+            crop_picked_polygons: self.crop_picked_polygons.clone(),
+        }
+    }
+
     fn from_dialog(dialog: &BuildTinDialogState) -> Self {
         let (trim_len_bits, trim_preserve, trim_boundary_only) = if dialog.trim_max_edge_enabled {
             (
@@ -1842,6 +1861,7 @@ struct BuildTinPreviewReadyPayload {
 struct BuildTinPreviewJobOutput {
     generation: u64,
     base_tin: Option<Arc<TinMesh>>,
+    base_crop_key: Option<BuildTinCropCacheKey>,
     base_triangle_count: usize,
     result: Result<BuildTinPreviewReadyPayload, String>,
     elapsed_ms: f64,
@@ -1851,6 +1871,7 @@ struct BuildTinPreviewJobOutput {
 #[derive(Default)]
 pub struct BuildTinPreviewState {
     base_tin: Option<Arc<TinMesh>>,
+    base_crop_key: Option<BuildTinCropCacheKey>,
     base_triangle_count: usize,
     last_key: Option<BuildTinPreviewKey>,
     pending_key: Option<BuildTinPreviewKey>,
@@ -3683,6 +3704,7 @@ impl AppState {
     pub fn clear_build_tin_preview(&mut self) {
         self.build_tin_preview.generation = self.build_tin_preview.generation.wrapping_add(1);
         self.build_tin_preview.base_tin = None;
+        self.build_tin_preview.base_crop_key = None;
         self.build_tin_preview.base_triangle_count = 0;
         self.build_tin_preview.last_key = None;
         self.build_tin_preview.pending_key = None;
@@ -3820,6 +3842,7 @@ impl AppState {
         dialog: &BuildTinDialogState,
         key: BuildTinPreviewKey,
     ) {
+        let crop_cache_key = key.crop_cache_key();
         self.build_tin_preview.last_key = Some(key);
         self.build_tin_preview.pending_key = None;
         self.build_tin_preview.pending_since = None;
@@ -3847,7 +3870,12 @@ impl AppState {
             }
         };
 
-        let cached_base = self.build_tin_preview.base_tin.clone();
+        let cached_base = if self.build_tin_preview.base_crop_key.as_ref() == Some(&crop_cache_key)
+        {
+            self.build_tin_preview.base_tin.clone()
+        } else {
+            None
+        };
         let source_payload = if cached_base.is_none() {
             match self.collect_dialog_source_payload(&dialog.source) {
                 Ok(src) => Some(src),
@@ -3879,25 +3907,28 @@ impl AppState {
 
         rayon::spawn(move || {
             let started = Instant::now();
-            let (base_arc, newly_built_base) = match cached_base {
-                Some(b) => (b, None),
+            let (base_arc, newly_built_base, newly_built_crop_key) = match cached_base {
+                Some(b) => (b, None, None),
                 None => match source_payload {
-                    Some(src) => match build_base_tin_from_source(src, &surface_name) {
-                        Ok(tin) => {
-                            let arc = Arc::new(tin);
-                            (Arc::clone(&arc), Some(arc))
+                    Some(src) => {
+                        match build_base_tin_from_source(src, &surface_name, &crop_polygons) {
+                            Ok(tin) => {
+                                let arc = Arc::new(tin);
+                                (Arc::clone(&arc), Some(arc), Some(crop_cache_key))
+                            }
+                            Err(msg) => {
+                                let _ = tx.send(BuildTinPreviewJobOutput {
+                                    generation: gen,
+                                    base_tin: None,
+                                    base_crop_key: None,
+                                    base_triangle_count: 0,
+                                    result: Err(msg),
+                                    elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+                                });
+                                return;
+                            }
                         }
-                        Err(msg) => {
-                            let _ = tx.send(BuildTinPreviewJobOutput {
-                                generation: gen,
-                                base_tin: None,
-                                base_triangle_count: 0,
-                                result: Err(msg),
-                                elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
-                            });
-                            return;
-                        }
-                    },
+                    }
                     None => return,
                 },
             };
@@ -3925,6 +3956,7 @@ impl AppState {
             let _ = tx.send(BuildTinPreviewJobOutput {
                 generation: gen,
                 base_tin: newly_built_base,
+                base_crop_key: newly_built_crop_key,
                 base_triangle_count,
                 result,
                 elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
@@ -3965,6 +3997,7 @@ impl AppState {
                 if output.generation == self.build_tin_preview.generation {
                     if let Some(bt) = output.base_tin {
                         self.build_tin_preview.base_tin = Some(bt);
+                        self.build_tin_preview.base_crop_key = output.base_crop_key;
                         self.build_tin_preview.base_triangle_count = output.base_triangle_count;
                     }
                     if dialog.preview_enabled {
@@ -4096,6 +4129,7 @@ impl AppState {
 
         let started = Instant::now();
         let key = BuildTinPreviewKey::from_dialog(&dialog);
+        let crop_cache_key = key.crop_cache_key();
         self.build_tin_preview.last_key = Some(key);
 
         if dialog.trim_max_edge_enabled
@@ -4116,15 +4150,27 @@ impl AppState {
             }
         };
 
-        let base_arc = if let Some(b) = self.build_tin_preview.base_tin.clone() {
-            b
+        let base_arc = if self.build_tin_preview.base_crop_key.as_ref() == Some(&crop_cache_key) {
+            if let Some(b) = self.build_tin_preview.base_tin.clone() {
+                b
+            } else {
+                let src = self.collect_dialog_source_payload(&dialog.source)?;
+                let tin = build_base_tin_from_source(src, &dialog.surface_name, &crop_polygons)
+                    .map_err(AppError::InvalidParameter)?;
+                let arc = Arc::new(tin);
+                self.build_tin_preview.base_triangle_count = arc.triangles.len();
+                self.build_tin_preview.base_tin = Some(Arc::clone(&arc));
+                self.build_tin_preview.base_crop_key = Some(crop_cache_key);
+                arc
+            }
         } else {
             let src = self.collect_dialog_source_payload(&dialog.source)?;
-            let tin = build_base_tin_from_source(src, &dialog.surface_name)
+            let tin = build_base_tin_from_source(src, &dialog.surface_name, &crop_polygons)
                 .map_err(AppError::InvalidParameter)?;
             let arc = Arc::new(tin);
             self.build_tin_preview.base_triangle_count = arc.triangles.len();
             self.build_tin_preview.base_tin = Some(Arc::clone(&arc));
+            self.build_tin_preview.base_crop_key = Some(crop_cache_key);
             arc
         };
 

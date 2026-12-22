@@ -831,6 +831,146 @@ fn point_in_ring(pt: Vec2, ring: &[Vec2]) -> bool {
     inside
 }
 
+fn clean_ring_2d(pts: &[Vec2], tol_sq: f64) -> Vec<Vec2> {
+    let mut ring: Vec<Vec2> = Vec::with_capacity(pts.len());
+    for &p in pts {
+        if !p.is_finite() {
+            continue;
+        }
+        if let Some(&prev) = ring.last() {
+            if prev.distance_sq(p) <= tol_sq {
+                continue;
+            }
+        }
+        ring.push(p);
+    }
+    if ring.len() >= 2 && ring[0].distance_sq(ring[ring.len() - 1]) <= tol_sq {
+        ring.pop();
+    }
+    ring
+}
+
+fn rings_match_2d(a: &[Vec2], b: &[Vec2], tol_sq: f64) -> bool {
+    let n = a.len();
+    if n < 3 || n != b.len() {
+        return false;
+    }
+    for start in 0..n {
+        if a[0].distance_sq(b[start]) > tol_sq {
+            continue;
+        }
+        let fwd = (1..n).all(|i| a[i].distance_sq(b[(start + i) % n]) <= tol_sq);
+        if fwd {
+            return true;
+        }
+        let rev = (1..n).all(|i| a[i].distance_sq(b[(start + n - i) % n]) <= tol_sq);
+        if rev {
+            return true;
+        }
+    }
+    false
+}
+
+/// Return a copy of `raw` with closed polylines matching any exterior or hole ring of `boundaries`
+/// removed, so crop boundary polygons in the same source layer/file are not triangulated into the
+/// TIN (preventing surface extrapolation across empty areas up to the boundary polygon).
+///
+/// Returns `None` when `boundaries` is empty, `close_tolerance` is invalid, no polylines matched,
+/// or removing the matching polylines would leave no remaining points or polylines.
+pub fn exclude_boundary_polylines_from_raw(
+    raw: &RawImportData,
+    boundaries: &[BoundaryPolygon],
+    close_tolerance: f64,
+) -> Option<RawImportData> {
+    if boundaries.is_empty()
+        || raw.strings.polylines.is_empty()
+        || !close_tolerance.is_finite()
+        || close_tolerance < 0.0
+    {
+        return None;
+    }
+
+    let tol = close_tolerance.max(1e-6);
+    let tol_sq = tol * tol;
+
+    let mut target_rings: Vec<(Vec<Vec2>, Aabb2)> = Vec::new();
+    for b in boundaries {
+        let ext = clean_ring_2d(&b.exterior, tol_sq);
+        if ext.len() >= 3 {
+            if let Some(aabb) = Aabb2::from_points(&ext) {
+                target_rings.push((ext, aabb));
+            }
+        }
+        for hole in &b.holes {
+            let h = clean_ring_2d(hole, tol_sq);
+            if h.len() >= 3 {
+                if let Some(aabb) = Aabb2::from_points(&h) {
+                    target_rings.push((h, aabb));
+                }
+            }
+        }
+    }
+    if target_rings.is_empty() {
+        return None;
+    }
+
+    let mut kept_polylines = Vec::with_capacity(raw.strings.polylines.len());
+    let mut removed_any = false;
+
+    for poly in &raw.strings.polylines {
+        let implicitly_closed = poly.vertices.len() >= 4
+            && poly
+                .vertices
+                .first()
+                .zip(poly.vertices.last())
+                .is_some_and(|(a, b)| {
+                    a.is_finite() && b.is_finite() && a.xy().distance_sq(b.xy()) <= tol_sq
+                });
+
+        let is_crop_ring = if (poly.closed || implicitly_closed) && poly.vertices.len() >= 3 {
+            let poly_xy: Vec<Vec2> = poly
+                .vertices
+                .iter()
+                .filter(|v| v.is_finite())
+                .map(|v| v.xy())
+                .collect();
+            let poly_ring = clean_ring_2d(&poly_xy, tol_sq);
+            if let Some(poly_aabb) = Aabb2::from_points(&poly_ring) {
+                target_rings.iter().any(|(target_ring, target_aabb)| {
+                    poly_ring.len() == target_ring.len()
+                        && (poly_aabb.min.x - target_aabb.min.x).abs() <= tol
+                        && (poly_aabb.min.y - target_aabb.min.y).abs() <= tol
+                        && (poly_aabb.max.x - target_aabb.max.x).abs() <= tol
+                        && (poly_aabb.max.y - target_aabb.max.y).abs() <= tol
+                        && rings_match_2d(&poly_ring, target_ring, tol_sq)
+                })
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        if is_crop_ring {
+            removed_any = true;
+        } else {
+            kept_polylines.push(poly.clone());
+        }
+    }
+
+    if !removed_any {
+        return None;
+    }
+
+    if raw.points.points.is_empty() && kept_polylines.is_empty() {
+        return None;
+    }
+
+    let mut filtered = raw.clone();
+    filtered.strings.polylines = kept_polylines;
+    Some(filtered)
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -889,5 +1029,51 @@ mod tests {
         for v in &p1.vertices {
             assert!((v.z - 12.5).abs() < 1e-6);
         }
+    }
+
+    #[test]
+    fn exclude_boundary_polylines_handles_winding_rotation_and_single_polygon_fallback() {
+        let e0 = 500_000.0;
+        let n0 = 9_800_000.0;
+        let dxf = format!(
+            "0\nSECTION\n2\nENTITIES\n\
+             0\nPOINT\n8\nTOPO\n10\n{e0}\n20\n{n0}\n30\n100.0\n\
+             0\nPOINT\n8\nTOPO\n10\n{}\n20\n{n0}\n30\n100.0\n\
+             0\nPOINT\n8\nTOPO\n10\n{e0}\n20\n{}\n30\n100.0\n\
+             0\nLWPOLYLINE\n8\nTOPO\n90\n4\n70\n1\n38\n0.0\n\
+             10\n{e0}\n20\n{n0}\n\
+             10\n{}\n20\n{n0}\n\
+             10\n{}\n20\n{}\n\
+             10\n{e0}\n20\n{}\n\
+             0\nENDSEC\n0\nEOF\n",
+            e0 + 50.0,
+            n0 + 100.0,
+            e0 + 100.0,
+            e0 + 100.0,
+            n0 + 100.0,
+            n0 + 100.0,
+        );
+        let (raw, _) = read_dxf_reader(Cursor::new(dxf), &DxfReadOptions::default()).unwrap();
+        // Reversed winding & rotated starting vertex compared to DXF polyline.
+        let boundary = BoundaryPolygon {
+            exterior: vec![
+                Vec2::new(e0 + 100.0, n0 + 100.0),
+                Vec2::new(e0 + 100.0, n0),
+                Vec2::new(e0, n0),
+                Vec2::new(e0, n0 + 100.0),
+            ],
+            holes: Vec::new(),
+        };
+
+        let filtered =
+            exclude_boundary_polylines_from_raw(&raw, std::slice::from_ref(&boundary), 0.001)
+                .unwrap();
+        assert_eq!(filtered.points.points.len(), 3);
+        assert!(filtered.strings.polylines.is_empty());
+
+        // Single-polygon layer with no points must return None (fallback).
+        let mut poly_only = raw;
+        poly_only.points.points.clear();
+        assert!(exclude_boundary_polylines_from_raw(&poly_only, &[boundary], 0.001).is_none());
     }
 }

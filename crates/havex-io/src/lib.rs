@@ -59,13 +59,13 @@ pub use dxf_reader::{
     read_dxf_file, read_dxf_reader, tessellate_polyline_bulges, DxfReadOptions, RawImportData,
 };
 pub use dxf_writer::{
-    extract_boundary_features, extract_boundary_features_with_mode, extract_boundary_polygon,
-    write_batch_sections_dxf, write_batch_sections_dxf_writer, write_contours_dxf,
-    write_contours_dxf_with_mode, write_contours_dxf_with_mode_writer, write_contours_dxf_writer,
-    write_section_dxf, write_section_dxf_writer, write_tin_dxf_3dface,
-    write_tin_dxf_3dface_with_breaklines, write_tin_dxf_3dface_with_breaklines_writer,
-    write_tin_dxf_3dface_writer, BoundaryHoleMode, ContourDxfMode, SectionDxfMode,
-    SectionDxfOptions,
+    exclude_boundary_polylines_from_raw, extract_boundary_features,
+    extract_boundary_features_with_mode, extract_boundary_polygon, write_batch_sections_dxf,
+    write_batch_sections_dxf_writer, write_contours_dxf, write_contours_dxf_with_mode,
+    write_contours_dxf_with_mode_writer, write_contours_dxf_writer, write_section_dxf,
+    write_section_dxf_writer, write_tin_dxf_3dface, write_tin_dxf_3dface_with_breaklines,
+    write_tin_dxf_3dface_with_breaklines_writer, write_tin_dxf_3dface_writer, BoundaryHoleMode,
+    ContourDxfMode, SectionDxfMode, SectionDxfOptions,
 };
 pub use error::IoError;
 pub use gps_presets_io::{default_gps_presets_path, load_gps_presets, save_gps_presets};

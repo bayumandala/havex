@@ -635,3 +635,142 @@ fn build_tin_dialog_live_preview_updates_with_trim_crop_and_cleans_up() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn build_tin_with_boundary_polygon_does_not_extrapolate_into_empty_area() {
+    let dir = unique_temp_dir("no_extrapolate_empty_area");
+    let dxf_path = dir.join("partial_data_with_boundary.dxf");
+
+    // Survey points cover ONLY the left half: X in [0, 50], Y in [0, 100] (area = 5000 m^2).
+    // Closed boundary polygon in the SAME layer covers [0, 100] x [0, 100] (right half [50, 100] is empty).
+    let mut out = String::from("0\nSECTION\n2\nENTITIES\n");
+    for iy in 0..=4 {
+        for ix in 0..=2 {
+            let x = UTM_E + ix as f64 * 25.0;
+            let y = UTM_N + iy as f64 * 25.0;
+            out.push_str(&format!(
+                "0\nPOINT\n8\nTOPO_PARTIAL\n10\n{x}\n20\n{y}\n30\n100.0\n"
+            ));
+        }
+    }
+    let boundary = [
+        (UTM_E, UTM_N),
+        (UTM_E + 100.0, UTM_N),
+        (UTM_E + 100.0, UTM_N + 100.0),
+        (UTM_E, UTM_N + 100.0),
+    ];
+    out.push_str("0\nLWPOLYLINE\n8\nTOPO_PARTIAL\n90\n4\n70\n1\n38\n0.0\n");
+    for &(x, y) in &boundary {
+        out.push_str(&format!("10\n{x}\n20\n{y}\n"));
+    }
+    // Separate CAD layer containing ONLY a single 50x50 closed 3D polygon (fallback test).
+    let solo = [
+        (UTM_E, UTM_N),
+        (UTM_E + 50.0, UTM_N),
+        (UTM_E + 50.0, UTM_N + 50.0),
+        (UTM_E, UTM_N + 50.0),
+    ];
+    out.push_str("0\nLWPOLYLINE\n8\nSOLO_PAD\n90\n4\n70\n1\n38\n120.0\n");
+    for &(x, y) in &solo {
+        out.push_str(&format!("10\n{x}\n20\n{y}\n"));
+    }
+    out.push_str("0\nENDSEC\n0\nEOF\n");
+    std::fs::write(&dxf_path, out).unwrap();
+
+    let mut state = AppState::new();
+    state.project_dir = Some(dir.clone());
+    state.import_cad_file(&dxf_path).unwrap();
+
+    let partial_cad_id = state
+        .boundaries
+        .iter()
+        .find(|b| b.name == "TOPO_PARTIAL")
+        .unwrap()
+        .id
+        .clone();
+
+    state.open_build_tin_dialog(&partial_cad_id).unwrap();
+
+    // 1. Open preview initially with crop OFF (warms base_tin cache), then turn crop ON (OwnPolygon).
+    state.refresh_build_tin_preview_sync().unwrap();
+    {
+        let dlg = state.build_tin_dialog.as_mut().unwrap();
+        assert_eq!(dlg.crop_mode, BuildSurfaceCropMode::OwnPolygon);
+        dlg.crop_enabled = true;
+        dlg.create_new_group = true;
+        dlg.new_group_name = "topo_partial".to_string();
+        dlg.surface_name = "TOPO_NO_EXTRAP".to_string();
+    }
+    state.refresh_build_tin_preview_sync().unwrap();
+    match &state.build_tin_preview.status {
+        BuildTinPreviewStatus::Ready { area_2d_m2, .. } => {
+            assert!(
+                (*area_2d_m2 - 5000.0).abs() < 1e-2,
+                "preview must NOT extrapolate into empty right half: expected 5000 m^2, got {area_2d_m2}"
+            );
+        }
+        other => panic!("expected Ready preview status, got {other:?}"),
+    }
+
+    // 2. Bake surface and verify neither area nor vertex X extends past X = UTM_E + 50.0.
+    state.confirm_build_tin_dialog().unwrap();
+    wait_for_worker_idle(&mut state);
+    assert!(
+        state.last_error.is_none(),
+        "unexpected error: {:?}",
+        state.last_error
+    );
+    let surf = state
+        .surfaces
+        .iter()
+        .find(|s| s.name == "TOPO_NO_EXTRAP")
+        .expect("expected baked surface");
+    assert!(
+        (surf.active_area_2d_m2 - 5000.0).abs() < 1e-2,
+        "baked surface must NOT extrapolate into empty right half: expected 5000 m^2, got {}",
+        surf.active_area_2d_m2
+    );
+    let tin = surf.active_tin().expect("baked surface should be Hot");
+    assert!(
+        tin.aabb.max.x <= UTM_E + 50.0 + 1e-6,
+        "baked surface max X {} exceeded data extent {}",
+        tin.aabb.max.x,
+        UTM_E + 50.0
+    );
+
+    // 3. Single-polygon layer with OwnPolygon crop must still succeed via fallback.
+    let solo_cad_id = state
+        .boundaries
+        .iter()
+        .find(|b| b.name == "SOLO_PAD")
+        .unwrap()
+        .id
+        .clone();
+    state.open_build_tin_dialog(&solo_cad_id).unwrap();
+    {
+        let dlg = state.build_tin_dialog.as_mut().unwrap();
+        dlg.crop_enabled = true;
+        dlg.create_new_group = false;
+        dlg.selected_group = "topo_partial".to_string();
+        dlg.surface_name = "SOLO_PAD_TIN".to_string();
+    }
+    state.confirm_build_tin_dialog().unwrap();
+    wait_for_worker_idle(&mut state);
+    assert!(
+        state.last_error.is_none(),
+        "solo polygon fallback failed: {:?}",
+        state.last_error
+    );
+    let solo_surf = state
+        .surfaces
+        .iter()
+        .find(|s| s.name == "SOLO_PAD_TIN")
+        .expect("expected solo pad surface");
+    assert!(
+        (solo_surf.active_area_2d_m2 - 2500.0).abs() < 1e-2,
+        "expected solo pad area 2500 m^2, got {}",
+        solo_surf.active_area_2d_m2
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

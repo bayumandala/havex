@@ -6,8 +6,9 @@ use havex_geom::{
     BoundaryPolygon, FlatBvh, PointCloud, RawTriangleMesh, StringSet, TinMesh,
 };
 use havex_io::{
-    extract_boundary_features_with_mode, sanitize_raw_data, write_tin_dxf_3dface_with_breaklines,
-    BoundaryHoleMode, DiagnosticReport, IoError, RawImportData, Severity,
+    exclude_boundary_polylines_from_raw, extract_boundary_features_with_mode, sanitize_raw_data,
+    write_tin_dxf_3dface_with_breaklines, BoundaryHoleMode, DiagnosticReport, IoError,
+    RawImportData, Severity,
 };
 use serde::Serialize;
 use std::collections::BTreeSet;
@@ -168,41 +169,9 @@ pub fn run_build_tin(args: &BuildTinArgs) -> Result<(), String> {
         min_triangle_area: args.min_triangle_area,
     };
 
-    let sanitized =
-        sanitize_raw_data(&raw, &sanitize_cfg, &mut report).map_err(|e| e.to_string())?;
-
-    let use_3dface = args.from_3dface
-        || (sanitized.vertices.is_empty()
-            && sanitized.breaklines.is_empty()
-            && sanitized.mesh.triangle_count() > 0);
-
-    let source_mode = if use_3dface { "3dface" } else { "cdt" }.to_string();
-
-    let mut mesh: TinMesh = if use_3dface {
-        TinMesh::from_raw_mesh(&sanitized.mesh, args.snap_tolerance, args.min_triangle_area)
-            .map_err(|e| e.to_string())?
-    } else {
-        build_cdt(
-            &sanitized.vertices,
-            &sanitized.breaklines,
-            args.min_triangle_area,
-        )
-        .map_err(|e| e.to_string())?
-    };
-
-    let edge_mode: EdgeLengthMode = args.edge_mode.into();
-    if let Some(max_edge) = args.max_edge_length {
-        mesh = filter_max_edge_length_with_options(
-            &mesh,
-            max_edge,
-            edge_mode,
-            args.preserve_breaklines,
-        )
-        .map_err(|e| e.to_string())?;
-    }
-
     let mut boundary_selection = BoundarySelection::None;
     let mut clip_summary: Option<(String, Vec<String>)> = None;
+    let mut selected_clip_polys: Vec<BoundaryPolygon> = Vec::new();
     if let Some(boundary_path) = &args.clip_boundary {
         let (b_raw, _b_rep) = load_input(
             boundary_path,
@@ -244,9 +213,73 @@ pub fn run_build_tin(args: &BuildTinArgs) -> Result<(), String> {
         }
         .to_string();
         clip_summary = Some((mode_str, used_labels));
+        selected_clip_polys = selected_polys;
+    }
 
+    let mut mesh_opt: Option<TinMesh> = None;
+    let mut source_mode = "cdt".to_string();
+    if !args.from_3dface && raw.mesh.triangles.is_empty() && !selected_clip_polys.is_empty() {
+        if let Some(filtered_raw) =
+            exclude_boundary_polylines_from_raw(&raw, &selected_clip_polys, args.close_tolerance)
+        {
+            let mut filtered_report = report.clone();
+            if let Ok(sanitized_f) =
+                sanitize_raw_data(&filtered_raw, &sanitize_cfg, &mut filtered_report)
+            {
+                if sanitized_f.vertices.len() >= 3 {
+                    if let Ok(cdt) = build_cdt(
+                        &sanitized_f.vertices,
+                        &sanitized_f.breaklines,
+                        args.min_triangle_area,
+                    ) {
+                        report = filtered_report;
+                        mesh_opt = Some(cdt);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut mesh: TinMesh = if let Some(m) = mesh_opt {
+        m
+    } else {
+        let sanitized =
+            sanitize_raw_data(&raw, &sanitize_cfg, &mut report).map_err(|e| e.to_string())?;
+
+        let use_3dface = args.from_3dface
+            || (sanitized.vertices.is_empty()
+                && sanitized.breaklines.is_empty()
+                && sanitized.mesh.triangle_count() > 0);
+
+        source_mode = if use_3dface { "3dface" } else { "cdt" }.to_string();
+
+        if use_3dface {
+            TinMesh::from_raw_mesh(&sanitized.mesh, args.snap_tolerance, args.min_triangle_area)
+                .map_err(|e| e.to_string())?
+        } else {
+            build_cdt(
+                &sanitized.vertices,
+                &sanitized.breaklines,
+                args.min_triangle_area,
+            )
+            .map_err(|e| e.to_string())?
+        }
+    };
+
+    let edge_mode: EdgeLengthMode = args.edge_mode.into();
+    if let Some(max_edge) = args.max_edge_length {
+        mesh = filter_max_edge_length_with_options(
+            &mesh,
+            max_edge,
+            edge_mode,
+            args.preserve_breaklines,
+        )
+        .map_err(|e| e.to_string())?;
+    }
+
+    if !selected_clip_polys.is_empty() {
         let bvh = FlatBvh::build(&mesh);
-        mesh = clip_tin_to_boundaries(&mesh, &bvh, &selected_polys, args.min_triangle_area)
+        mesh = clip_tin_to_boundaries(&mesh, &bvh, &selected_clip_polys, args.min_triangle_area)
             .map_err(|e| format!("failed to clip TIN: {e}"))?;
     }
 

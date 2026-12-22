@@ -23,11 +23,12 @@ use havex_geom::{
 };
 use havex_io::{
     adopt_dgn_as_hvxgrp, adopt_external_asset, apply_gps_zip_suffix, compute_file_fingerprint,
-    compute_file_sha256, convert_dgn_file_to_hvxgrp, detect_project_folder, export_havvr_2d_zip,
-    export_havvr_3d_zip, export_plan_review_zip, extract_boundary_features_with_mode,
-    index_dgn_file, inspect_hvxgrp_file, list_project_workspace_entries, load_project,
-    read_ascii_file, read_dgn_file, read_dxf_file, resolve_asset_path,
-    safe_write_bytes_with_backup, sanitize_raw_data, save_project, upsert_surfaces_into_hvxsfc,
+    compute_file_sha256, convert_dgn_file_to_hvxgrp, detect_project_folder,
+    exclude_boundary_polylines_from_raw, export_havvr_2d_zip, export_havvr_3d_zip,
+    export_plan_review_zip, extract_boundary_features_with_mode, index_dgn_file,
+    inspect_hvxgrp_file, list_project_workspace_entries, load_project, read_ascii_file,
+    read_dgn_file, read_dxf_file, resolve_asset_path, safe_write_bytes_with_backup,
+    sanitize_raw_data, save_project, upsert_surfaces_into_hvxsfc,
     write_batch_sections_csv_with_options, write_batch_sections_dxf, write_contours_dxf_with_mode,
     write_multi_seam_sr_csv_with_options, write_overdig_report_csv_with_options,
     write_section_csv_with_options, write_section_dxf, write_tin_dxf_3dface_with_breaklines,
@@ -2953,23 +2954,40 @@ pub(crate) struct BakedSurfaceOutput {
     pub hard_warnings: usize,
 }
 
-/// Build the un-trimmed, un-cropped base [`TinMesh`] from a [`BuildSurfaceSourcePayload`].
-/// Used by the Build TIN live preview to cache the base triangulation once per dialog open.
-pub(crate) fn build_base_tin_from_source(
-    source: BuildSurfaceSourcePayload,
+/// Sanitize `raw` and build a base [`TinMesh`], excluding any closed polylines that match
+/// `crop_polygons` so crop boundaries in the same CAD layer/file do not extrapolate the surface
+/// across empty areas. Falls back to the unfiltered `raw` if excluding the boundary leaves no
+/// triangulatable geometry (e.g., a layer containing only a single 3D closed polygon).
+fn build_tin_from_raw_for_crop(
+    raw: &RawImportData,
+    crop_polygons: &[BoundaryPolygon],
+    sanitize_cfg: &SanitizeConfig,
+    report: &mut DiagnosticReport,
     surface_name: &str,
 ) -> Result<TinMesh, String> {
-    let (raw, mut report) = match source {
-        BuildSurfaceSourcePayload::CadLayer { raw, .. } => (raw, DiagnosticReport::new("CAD")),
-        BuildSurfaceSourcePayload::ExternalFile { path } => {
-            load_raw_file(&path).map_err(|e| e.to_string())?
+    if raw.mesh.triangles.is_empty() && !crop_polygons.is_empty() {
+        if let Some(filtered_raw) =
+            exclude_boundary_polylines_from_raw(raw, crop_polygons, sanitize_cfg.snap_tolerance)
+        {
+            let mut filtered_report = report.clone();
+            if let Ok(sanitized) =
+                sanitize_raw_data(&filtered_raw, sanitize_cfg, &mut filtered_report)
+            {
+                if sanitized.vertices.len() >= 3 {
+                    if let Ok(tin) = build_cdt(
+                        &sanitized.vertices,
+                        &sanitized.breaklines,
+                        sanitize_cfg.min_triangle_area,
+                    ) {
+                        *report = filtered_report;
+                        return Ok(tin);
+                    }
+                }
+            }
         }
-    };
+    }
 
-    let sanitize_cfg = SanitizeConfig::default();
-    let sanitized =
-        sanitize_raw_data(&raw, &sanitize_cfg, &mut report).map_err(|e| e.to_string())?;
-
+    let sanitized = sanitize_raw_data(raw, sanitize_cfg, report).map_err(|e| e.to_string())?;
     if !sanitized.mesh.triangles.is_empty() {
         TinMesh::from_raw_mesh(
             &sanitized.mesh,
@@ -2989,6 +3007,30 @@ pub(crate) fn build_base_tin_from_source(
             "no triangulatable geometry found in '{surface_name}'"
         ))
     }
+}
+
+/// Build the un-trimmed, un-cropped base [`TinMesh`] from a [`BuildSurfaceSourcePayload`].
+/// Used by the Build TIN live preview to cache the base triangulation per crop selection.
+pub(crate) fn build_base_tin_from_source(
+    source: BuildSurfaceSourcePayload,
+    surface_name: &str,
+    crop_polygons: &[BoundaryPolygon],
+) -> Result<TinMesh, String> {
+    let (raw, mut report) = match source {
+        BuildSurfaceSourcePayload::CadLayer { raw, .. } => (raw, DiagnosticReport::new("CAD")),
+        BuildSurfaceSourcePayload::ExternalFile { path } => {
+            load_raw_file(&path).map_err(|e| e.to_string())?
+        }
+    };
+
+    let sanitize_cfg = SanitizeConfig::default();
+    build_tin_from_raw_for_crop(
+        &raw,
+        crop_polygons,
+        &sanitize_cfg,
+        &mut report,
+        surface_name,
+    )
 }
 
 /// Apply optional Trim Long Edges and Crop to Boundary polygons on a base [`TinMesh`].
@@ -3110,31 +3152,17 @@ pub(crate) fn bake_surface_payload(
 
     check_cancel("Sanitize")?;
     let sanitize_cfg = SanitizeConfig::default();
-    let sanitized = sanitize_raw_data(&raw, &sanitize_cfg, &mut report)
-        .map_err(|e| BakeSurfaceError::Failed(e.to_string()))?;
 
     check_cancel("Triangulate")?;
     report_prog(0.35, "Triangulating", "Constructing TIN mesh...");
-    let base_tin = if !sanitized.mesh.triangles.is_empty() {
-        TinMesh::from_raw_mesh(
-            &sanitized.mesh,
-            sanitize_cfg.snap_tolerance,
-            sanitize_cfg.min_triangle_area,
-        )
-        .map_err(|e| BakeSurfaceError::Failed(e.to_string()))?
-    } else if sanitized.vertices.len() >= 3 {
-        build_cdt(
-            &sanitized.vertices,
-            &sanitized.breaklines,
-            sanitize_cfg.min_triangle_area,
-        )
-        .map_err(|e| BakeSurfaceError::Failed(e.to_string()))?
-    } else {
-        return Err(BakeSurfaceError::Failed(format!(
-            "no triangulatable geometry found in '{}'",
-            options.surface_name
-        )));
-    };
+    let base_tin = build_tin_from_raw_for_crop(
+        &raw,
+        &options.crop_polygons,
+        &sanitize_cfg,
+        &mut report,
+        &options.surface_name,
+    )
+    .map_err(BakeSurfaceError::Failed)?;
 
     let tin = apply_trim_and_crop_to_tin(
         &base_tin,
