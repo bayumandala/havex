@@ -1,6 +1,7 @@
 use crate::panels::batch_section::show_batch_section_panel;
 use crate::panels::cross_section::show_cross_section_panel;
 use crate::panels::diagnostics::show_diagnostics_panel;
+use crate::panels::export_havvr::show_export_havvr_panel;
 use crate::panels::layer_tree::{show_layer_tree, LayerTreeAction};
 use crate::panels::project_explorer::{show_project_explorer, ProjectExplorerAction};
 use crate::panels::project_settings::show_project_settings_modal;
@@ -29,6 +30,7 @@ pub enum PanelTab {
     CrossSection,
     BatchSection,
     VolumeSr,
+    ExportToHavvr,
     Diagnostics,
 }
 
@@ -191,6 +193,7 @@ impl HavexApp {
                 PanelTab::LayerTree,
                 PanelTab::ProjectExplorer,
                 PanelTab::VolumeSr,
+                PanelTab::ExportToHavvr,
             ],
         );
         let _ = dock_state.main_surface_mut().split_below(
@@ -771,6 +774,7 @@ impl TabViewer for HavexTabViewer<'_> {
             PanelTab::CrossSection => egui::Id::unique("havex_tab_cross_section"),
             PanelTab::BatchSection => egui::Id::unique("havex_tab_batch_section"),
             PanelTab::VolumeSr => egui::Id::unique("havex_tab_volume_sr"),
+            PanelTab::ExportToHavvr => egui::Id::unique("havex_tab_export_to_havvr"),
             PanelTab::Diagnostics => egui::Id::unique("havex_tab_diagnostics"),
         }
     }
@@ -783,6 +787,7 @@ impl TabViewer for HavexTabViewer<'_> {
             PanelTab::CrossSection => "Cross-Section 2D".to_owned(),
             PanelTab::BatchSection => "Batch Section".to_owned(),
             PanelTab::VolumeSr => "Volume & SR".to_owned(),
+            PanelTab::ExportToHavvr => "Export to Havvr".to_owned(),
             PanelTab::Diagnostics => {
                 if let Some(ref rep) = self.state.last_import_report {
                     let hard = rep.hard_warning_count();
@@ -819,6 +824,9 @@ impl TabViewer for HavexTabViewer<'_> {
             PanelTab::VolumeSr => {
                 show_volume_panel(ui, self.state);
             }
+            PanelTab::ExportToHavvr => {
+                show_export_havvr_panel(ui, self.state);
+            }
             PanelTab::Diagnostics => {
                 show_diagnostics_panel(ui, self.state);
             }
@@ -847,6 +855,9 @@ impl eframe::App for HavexApp {
 
         // Poll background worker channels non-blockingly every frame.
         self.state.poll_worker(self.viewport_output.aspect);
+        // Poll & synchronize Build TIN dialog live 3D preview (non-blocking).
+        self.state
+            .poll_build_tin_preview(self.viewport_output.aspect);
 
         // Global Ctrl+S shortcut for Save Project (routes to Save Project As in Standalone mode).
         if !self.state.worker.is_busy()
@@ -1807,6 +1818,7 @@ impl HavexApp {
         let source_has_own_polygons = own_poly_count > 0;
         let can_crop = source_has_own_polygons || !polygon_layers.is_empty();
         let has_project = self.state.project_dir.is_some();
+        let preview_status = self.state.build_tin_preview.status.clone();
 
         if let Some(dialog) = self.state.build_tin_dialog.as_mut() {
             if existing_groups.is_empty() {
@@ -1836,13 +1848,17 @@ impl HavexApp {
             };
 
             let mut open = true;
+            let content_rect = ctx.content_rect();
             egui::Window::new(window_title)
                 .id(egui::Id::unique("havex_build_tin_dialog_modal"))
                 .order(egui::Order::Foreground)
-                .default_pos(ctx.content_rect().center())
-                .pivot(egui::Align2::CENTER_CENTER)
+                .default_pos(egui::pos2(
+                    content_rect.left() + 300.0,
+                    content_rect.top() + 72.0,
+                ))
+                .pivot(egui::Align2::LEFT_TOP)
                 .open(&mut open)
-                .collapsible(false)
+                .collapsible(true)
                 .resizable(true)
                 .default_width(420.0)
                 .show(ctx, |ui| {
@@ -2123,6 +2139,58 @@ impl HavexApp {
                         }
                     }
 
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.horizontal_wrapped(|ui| {
+                        ui.checkbox(&mut dialog.preview_enabled, "Live 3D Preview")
+                            .on_hover_text(
+                                "Show real-time TIN preview in 3D viewport as Trim/Crop options change",
+                            );
+                        if dialog.preview_enabled {
+                            ui.checkbox(&mut dialog.preview_wireframe, "Wireframe")
+                                .on_hover_text("Show triangle edges on the live 3D preview");
+                        }
+                    });
+                    if dialog.preview_enabled {
+                        match &preview_status {
+                            crate::state::BuildTinPreviewStatus::Idle => {}
+                            crate::state::BuildTinPreviewStatus::Computing => {
+                                ui.label(
+                                    RichText::new("Updating 3D preview...")
+                                        .small()
+                                        .color(Color32::from_rgb(120, 190, 255)),
+                                );
+                            }
+                            crate::state::BuildTinPreviewStatus::Ready {
+                                triangle_count,
+                                vertex_count,
+                                area_2d_m2,
+                                base_triangle_count,
+                                elapsed_ms,
+                            } => {
+                                let tri_text = if *triangle_count != *base_triangle_count {
+                                    format!("{triangle_count} tri (base {base_triangle_count})")
+                                } else {
+                                    format!("{triangle_count} tri")
+                                };
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Preview: {tri_text} | {vertex_count} vtx | Area: {area_2d_m2:.1} m² ({elapsed_ms:.0} ms)"
+                                    ))
+                                    .small()
+                                    .color(Color32::from_rgb(120, 215, 155)),
+                                );
+                            }
+                            crate::state::BuildTinPreviewStatus::Error(msg) => {
+                                ui.label(
+                                    RichText::new(format!("Preview: {msg}"))
+                                        .small()
+                                        .color(Color32::from_rgb(245, 175, 85)),
+                                );
+                            }
+                        }
+                    }
+
                     if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                         close_modal = true;
                     }
@@ -2178,7 +2246,7 @@ impl HavexApp {
                 }
             }
         } else if close_modal {
-            self.state.build_tin_dialog = None;
+            self.state.close_build_tin_dialog();
         }
     }
 

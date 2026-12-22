@@ -1,6 +1,7 @@
 pub mod batch_section;
 pub mod cross_section;
 pub mod diagnostics;
+pub mod export_havvr;
 pub mod layer_tree;
 pub mod project_explorer;
 pub mod project_settings;

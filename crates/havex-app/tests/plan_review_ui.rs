@@ -5,9 +5,9 @@ use havex_app::worker::{JobOutcome, WorkerManager};
 use havex_domain::{OverlayDashStyle, PlanReviewZoneMetrics};
 use havex_geom::{
     latlon_to_utm, Aabb2, BenchmarkPoint, BoundaryFeature, BoundaryPolygon, PlanReviewMode,
-    RawTriangleMesh, TinMesh, Vec2, Vec3,
+    PointCloud, Polyline3D, RawTriangleMesh, StringSet, TinMesh, Vec2, Vec3,
 };
-use havex_io::HAVEX_INTERNAL_DIR;
+use havex_io::{CadEntityStyle, RawImportData, HAVEX_INTERNAL_DIR};
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -504,4 +504,396 @@ fn zoom_to_hotspot_and_rainbow_3d_preview_toggle() {
     state.set_plan_review_rainbow_preview(false).unwrap();
     let act_surf = state.surfaces.iter().find(|s| s.id == actual_id).unwrap();
     assert_eq!(act_surf.color_choice, SurfaceColorChoice::Solid);
+}
+
+#[test]
+fn custom_overlay_extracts_polygons_and_lines_with_custom_name_and_design_preserves_multi_color() {
+    let mut state = AppState::new();
+    let e0 = 420_000.0;
+    let n0 = 9_689_000.0;
+
+    // 1. Mixed DXF layer: 1 closed polygon + 1 open line + 2 standalone points (points ignored).
+    let mixed_raw = RawImportData {
+        points: PointCloud {
+            points: vec![
+                Vec3::new(e0 + 15.0, n0 + 15.0, 100.0),
+                Vec3::new(e0 + 35.0, n0 + 25.0, 101.0),
+            ],
+            layers: vec!["MIXED".to_string(); 2],
+        },
+        strings: StringSet {
+            polylines: vec![
+                Polyline3D {
+                    vertices: vec![
+                        Vec3::new(e0, n0, 100.0),
+                        Vec3::new(e0 + 50.0, n0, 100.0),
+                        Vec3::new(e0 + 50.0, n0 + 50.0, 100.0),
+                        Vec3::new(e0, n0 + 50.0, 100.0),
+                    ],
+                    closed: true,
+                    layer: "MIXED".to_string(),
+                    string_id: None,
+                },
+                Polyline3D {
+                    vertices: vec![
+                        Vec3::new(e0 + 5.0, n0 + 25.0, 100.0),
+                        Vec3::new(e0 + 45.0, n0 + 25.0, 100.0),
+                    ],
+                    closed: false,
+                    layer: "MIXED".to_string(),
+                    string_id: None,
+                },
+            ],
+        },
+        polyline_styles: vec![
+            Some(CadEntityStyle {
+                color: Some([1.0, 0.0, 0.0, 1.0]), // #FF0000 (Crest)
+                ..Default::default()
+            }),
+            Some(CadEntityStyle {
+                color: Some([0.0, 0.0, 1.0, 1.0]), // #0000FF (Toe)
+                ..Default::default()
+            }),
+        ],
+        ..Default::default()
+    };
+    let mixed_id = state
+        .add_cad_layer(
+            "site.dxf",
+            "MIXED",
+            mixed_raw,
+            vec![make_square_boundary(1, "MIXED", e0, n0, 50.0)],
+            None,
+            None,
+        )
+        .unwrap();
+
+    // 2. Points-only DXF layer must not be exported.
+    let pts_raw = RawImportData {
+        points: PointCloud {
+            points: vec![Vec3::new(e0 + 60.0, n0 + 60.0, 99.5)],
+            layers: vec!["PATOK".to_string()],
+        },
+        ..Default::default()
+    };
+    let pts_id = state
+        .add_cad_layer("site.dxf", "PATOK", pts_raw, vec![], None, None)
+        .unwrap();
+
+    state.sync_plan_review_overlays();
+    for ov in &mut state.volume.plan_review.overlays {
+        if ov.boundary_layer_id == mixed_id {
+            ov.enabled = true;
+            ov.custom_name = "Jalan & Batas Pit".to_string();
+        } else if ov.boundary_layer_id == pts_id {
+            ov.enabled = true;
+        }
+    }
+
+    let extracted = state.extract_custom_overlays_for_plan_review();
+    assert_eq!(extracted.len(), 1, "points-only layer should be skipped");
+
+    let mixed_ov = &extracted[0];
+    assert_eq!(mixed_ov.name, "Jalan & Batas Pit");
+    assert_eq!(
+        mixed_ov.paths.len(),
+        2,
+        "must include both closed polygon and open line"
+    );
+    assert_eq!(
+        mixed_ov.paths[0].len(),
+        5,
+        "closed polygon must close back to first vertex"
+    );
+    assert_eq!(mixed_ov.paths[1].len(), 2, "open line must stay 2 vertices");
+
+    // 3. Linked Design surface must preserve per-entity multi-color DXF lines.
+    let design_id = state
+        .add_surface_tin(
+            "Design_Pit".to_string(),
+            make_flat_tin(e0, n0, 50.0, 90.0),
+            None,
+        )
+        .unwrap();
+    if let Some(bnd) = state.boundaries.iter_mut().find(|b| b.id == mixed_id) {
+        bnd.built_surface_id = Some(design_id.clone());
+    }
+    let (design_lines, fallback_dxf) = state.extract_design_lines_for_plan_review(&design_id);
+    assert!(fallback_dxf.is_none());
+    assert_eq!(design_lines.len(), 2);
+    assert_eq!(design_lines[0].1, "#FF0000");
+    assert_eq!(design_lines[1].1, "#0000FF");
+}
+
+#[test]
+fn havvr_standalone_2d_and_3d_zip_export_with_optional_gps() {
+    let tmp = unique_temp_dir("standalone_2d_3d");
+    let mut state = AppState::new();
+    state.gps_calibration = GpsCalibrationUiState::load_from_path(tmp.join("gps_presets.json"));
+    state.gps_calibration.editing_name = "Site50S".to_string();
+    state.gps_calibration.input_mode = GpsInputMode::DirectTranslation;
+    state.gps_calibration.utm_zone = 50;
+    state.gps_calibration.hemisphere = 'S';
+    state.gps_calibration.dx_m = 12.5;
+    state.gps_calibration.dy_m = -4.25;
+    state.gps_calibration.save_current_preset().unwrap();
+
+    let e0 = 420_000.0;
+    let n0 = 9_689_000.0;
+
+    // Add two 2D CAD layers
+    let l1_id = state
+        .add_cad_layer(
+            "site.dxf",
+            "LOM_BOUNDARY",
+            RawImportData {
+                strings: StringSet {
+                    polylines: vec![Polyline3D {
+                        vertices: vec![
+                            Vec3::new(e0, n0, 100.0),
+                            Vec3::new(e0 + 50.0, n0, 100.0),
+                            Vec3::new(e0 + 50.0, n0 + 50.0, 100.0),
+                            Vec3::new(e0, n0 + 50.0, 100.0),
+                        ],
+                        closed: true,
+                        layer: "LOM_BOUNDARY".to_string(),
+                        string_id: None,
+                    }],
+                },
+                ..Default::default()
+            },
+            vec![make_square_boundary(1, "LOM_BOUNDARY", e0, n0, 50.0)],
+            None,
+            None,
+        )
+        .unwrap();
+    let l2_id = state
+        .add_cad_layer(
+            "site.dxf",
+            "HAUL_ROAD",
+            RawImportData {
+                strings: StringSet {
+                    polylines: vec![Polyline3D {
+                        vertices: vec![
+                            Vec3::new(e0 + 5.0, n0 + 5.0, 100.0),
+                            Vec3::new(e0 + 45.0, n0 + 45.0, 100.0),
+                        ],
+                        closed: false,
+                        layer: "HAUL_ROAD".to_string(),
+                        string_id: None,
+                    }],
+                },
+                ..Default::default()
+            },
+            vec![],
+            None,
+            None,
+        )
+        .unwrap();
+
+    let l3_id = state
+        .add_cad_layer(
+            "site.dxf",
+            "DRILL_COLLARS",
+            RawImportData {
+                points: PointCloud {
+                    points: vec![
+                        Vec3::new(e0 + 10.0, n0 + 20.0, 99.0),
+                        Vec3::new(e0 + 30.0, n0 + 40.0, 98.5),
+                    ],
+                    layers: vec!["DRILL_COLLARS".to_string(); 2],
+                },
+                ..Default::default()
+            },
+            vec![],
+            None,
+            None,
+        )
+        .unwrap();
+
+    state.sync_havvr_2d_layers();
+    state.export_havvr.export_2d.title = "Batas Pit A 2D".to_string();
+    for ov in &mut state.export_havvr.export_2d.layers {
+        if ov.boundary_layer_id == l1_id {
+            ov.enabled = true;
+            ov.custom_name = "Batas LOM".to_string();
+            ov.dash = OverlayDashStyle::Dashed;
+        } else if ov.boundary_layer_id == l2_id || ov.boundary_layer_id == l3_id {
+            ov.enabled = true;
+        }
+    }
+
+    // 1. Export 2D without GPS
+    state.export_havvr.export_2d.include_gps = false;
+    let out_2d = tmp.join("2D_havvr_261222_00.zip");
+    state.dispatch_export_havvr_2d_zip(out_2d.clone()).unwrap();
+    poll_until_idle(&mut state, 15);
+    assert!(
+        state.last_error.is_none(),
+        "2D error: {:?}",
+        state.last_error
+    );
+    assert!(out_2d.exists());
+
+    {
+        let file = File::open(&out_2d).unwrap();
+        let mut archive = ZipArchive::new(file).unwrap();
+        assert_eq!(archive.len(), 1);
+        let mut entry = archive.by_name("reference_model.json").unwrap();
+        let mut buf = String::new();
+        entry.read_to_string(&mut buf).unwrap();
+        let val: serde_json::Value = serde_json::from_str(&buf).unwrap();
+        assert_eq!(val["schema"], "havvr-2d/1");
+        assert_eq!(val["title"], "Batas Pit A 2D");
+        assert_eq!(val["slug"], "batas_pit_a_2d");
+        let updated = val["updated_at_utc"].as_str().unwrap();
+        assert!(updated.ends_with('Z') && updated.len() == 20);
+        assert!(val.get("geo_ref").is_none());
+        let layers = val["layers"].as_array().unwrap();
+        assert_eq!(
+            layers.len(),
+            2,
+            "points-only layer must be excluded from 2D export"
+        );
+        assert_eq!(layers[0]["id"], "batas_lom");
+        assert_eq!(layers[0]["name"], "Batas LOM");
+        assert_eq!(layers[0]["dash"], "dashed");
+        assert!(layers[0].get("points").is_none());
+        assert_eq!(layers[1]["id"], "haul_road");
+        assert_eq!(layers[1]["name"], "HAUL_ROAD");
+        assert!(layers[1].get("points").is_none());
+    }
+
+    // 2. Export 3D TIN surfaces with generic title -> unique slug from filename,
+    //    stable name-based IDs, auto-darkened light color (#EBEBEB), dash & group attributes
+    let s1_id = state
+        .add_surface_tin(
+            "SU1 Roof".to_string(),
+            make_flat_tin(e0, n0, 80.0, 95.0),
+            None,
+        )
+        .unwrap();
+    let s2_id = state
+        .add_surface_tin(
+            "PL Roof".to_string(),
+            make_flat_tin(e0, n0, 80.0, 82.5),
+            None,
+        )
+        .unwrap();
+    if let Some(s) = state.surfaces.iter_mut().find(|s| s.id == s1_id) {
+        s.group_name = Some("Seam SU1".to_string());
+    }
+
+    state.sync_havvr_3d_surfaces();
+    state.export_havvr.export_3d.title = "Export 3D".to_string();
+    state.export_havvr.export_3d.include_gps = true;
+    state.export_havvr.export_3d.selected_gps_preset = Some("Site50S".to_string());
+    for sel in &mut state.export_havvr.export_3d.surfaces {
+        if sel.surface_layer_id == s1_id {
+            sel.enabled = true;
+            sel.custom_name = "SU1 Roof".to_string();
+            sel.color_hex = "#EBEBEB".to_string();
+            sel.dash = OverlayDashStyle::Dashed;
+        } else if sel.surface_layer_id == s2_id {
+            sel.enabled = true;
+            sel.color_hex = "#1D4ED8".to_string();
+        }
+    }
+
+    let out_3d_req = tmp.join("3D_havvr_261222_00.zip");
+    let out_3d_gps = tmp.join("3D_havvr_261222_00_gps.zip");
+    state
+        .dispatch_export_havvr_3d_zip(out_3d_req.clone())
+        .unwrap();
+    poll_until_idle(&mut state, 15);
+    assert!(
+        state.last_error.is_none(),
+        "3D error: {:?}",
+        state.last_error
+    );
+    assert!(
+        out_3d_gps.exists(),
+        "expected _gps.zip suffix to be applied"
+    );
+
+    {
+        let file = File::open(&out_3d_gps).unwrap();
+        let mut archive = ZipArchive::new(file).unwrap();
+        assert_eq!(archive.len(), 1);
+        let mut entry = archive.by_name("reference_model.json").unwrap();
+        let mut buf = String::new();
+        entry.read_to_string(&mut buf).unwrap();
+        let val: serde_json::Value = serde_json::from_str(&buf).unwrap();
+        assert_eq!(val["schema"], "havvr-3d/1");
+        assert_eq!(val["slug"], "3d_havvr_261222_00");
+        assert!(val["updated_at_utc"].as_str().unwrap().ends_with('Z'));
+        assert_eq!(val["encoding"], "tin-u16-zlib-v1");
+        assert_eq!(val["geo_ref"]["utm_zone"], 50);
+        assert_eq!(val["geo_ref"]["dx_m"], 12.5);
+        assert_eq!(val["geo_ref"]["dy_m"], -4.25);
+
+        let surfaces = val["surfaces"].as_array().unwrap();
+        assert_eq!(surfaces.len(), 2);
+        assert_eq!(surfaces[0]["id"], "su1_roof");
+        assert_eq!(surfaces[0]["name"], "SU1 Roof");
+        assert_ne!(
+            surfaces[0]["color"], "#EBEBEB",
+            "very light color must be auto-darkened for white Section 2D background"
+        );
+        assert_eq!(surfaces[0]["dash"], "dashed");
+        assert_eq!(surfaces[0]["group"], "Seam SU1");
+        assert_eq!(surfaces[1]["id"], "pl_roof");
+        assert_eq!(surfaces[1]["color"], "#1D4ED8");
+        assert_eq!(surfaces[1]["dash"], "solid");
+
+        let tin0: havex_io::TinU16ZlibSurface =
+            serde_json::from_value(surfaces[0]["tin"].clone()).unwrap();
+        let (verts, tris) = havex_io::decode_tin_u16_zlib(&tin0).unwrap();
+        assert_eq!(verts.len(), 4);
+        assert_eq!(tris.len(), 2);
+        assert!((verts[0][0] - e0).abs() < 0.1);
+        assert!((verts[0][1] - n0).abs() < 0.1);
+        assert!((verts[0][2] - 95.0).abs() < 0.05);
+    }
+
+    // 3. Slug sanitization safety check
+    assert_eq!(
+        havex_io::sanitize_havvr_slug("..//Coal: Pit A\\3D "),
+        "coal_pit_a_3d"
+    );
+
+    // 3. Verify filename template: {2D|3D}_havvr_YYMMDD_00 -> 01 -> 02 on same day
+    let name_dir = tmp.join("naming_test");
+    std::fs::create_dir_all(&name_dir).unwrap();
+    let d = "261222";
+    assert_eq!(
+        havex_io::suggest_havvr_package_zip_filename_for_date("3D", d, Some(&name_dir), false, 0),
+        "3D_havvr_261222_00.zip"
+    );
+    std::fs::write(name_dir.join("3D_havvr_261222_00.zip"), b"x").unwrap();
+    assert_eq!(
+        havex_io::suggest_havvr_package_zip_filename_for_date("3D", d, Some(&name_dir), false, 0),
+        "3D_havvr_261222_01.zip"
+    );
+    std::fs::write(name_dir.join("3D_havvr_261222_01_gps.zip"), b"x").unwrap();
+    assert_eq!(
+        havex_io::suggest_havvr_package_zip_filename_for_date("3D", d, Some(&name_dir), true, 0),
+        "3D_havvr_261222_02_gps.zip"
+    );
+    assert_eq!(
+        havex_io::suggest_havvr_package_zip_filename_for_date("2D", d, Some(&name_dir), false, 0),
+        "2D_havvr_261222_00.zip"
+    );
+    assert_eq!(
+        havex_io::suggest_havvr_package_zip_filename_for_date(
+            "3D",
+            "261223",
+            Some(&name_dir),
+            false,
+            0
+        ),
+        "3D_havvr_261223_00.zip"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
 }

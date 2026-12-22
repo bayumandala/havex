@@ -1,7 +1,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use havex_app::state::{
-    AppState, BuildSurfaceCropMode, InteractionMode, HVXSFC_AUTO_COLD_SURFACE_THRESHOLD,
+    AppState, BuildSurfaceCropMode, BuildTinPreviewStatus, InteractionMode,
+    BUILD_TIN_PREVIEW_LAYER_ID, HVXSFC_AUTO_COLD_SURFACE_THRESHOLD,
 };
 use havex_app::worker::{BakeSurfaceOptions, BuildSurfaceSourcePayload};
 use havex_geom::{BoundaryPolygon, SectionPolyline, Vec2, Vec3};
@@ -9,6 +10,7 @@ use havex_io::{
     inspect_hvxsfc_file, write_hvxsfc_file, HvxSfcSurfaceInput, RawImportData, SafeWriteOptions,
     SurfaceConflictPolicy, PROJECT_SURFACE_DIR,
 };
+use havex_render::LineKind;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -525,6 +527,111 @@ fn tree_collapse_generation_increments_on_project_load() {
         reopened.tree_collapse_generation > gen_after_open,
         "expected tree_collapse_generation to increment again when loaded project is applied"
     );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn build_tin_dialog_live_preview_updates_with_trim_crop_and_cleans_up() {
+    let dir = unique_temp_dir("live_preview_tin");
+    let dxf_path = dir.join("topo_live_preview.dxf");
+    let poly = [
+        (UTM_E + 25.0, UTM_N + 25.0),
+        (UTM_E + 75.0, UTM_N + 25.0),
+        (UTM_E + 75.0, UTM_N + 75.0),
+        (UTM_E + 25.0, UTM_N + 75.0),
+    ];
+    write_dxf_points_and_polygons(&dxf_path, "TOPO_PREV", &[("TOPO_PREV", &poly)]);
+
+    let mut state = AppState::new();
+    state.import_cad_file(&dxf_path).unwrap();
+    let cad_id = state
+        .boundaries
+        .iter()
+        .find(|b| b.name == "TOPO_PREV")
+        .unwrap()
+        .id
+        .clone();
+
+    // 1. Open dialog and build initial uncropped/untrimmed preview
+    state.open_build_tin_dialog(&cad_id).unwrap();
+    state.refresh_build_tin_preview_sync().unwrap();
+    assert!(state.build_tin_preview.has_cached_base_tin());
+    assert!(state.mesh_manager.get(BUILD_TIN_PREVIEW_LAYER_ID).is_some());
+    assert!(state
+        .line_manager
+        .get(BUILD_TIN_PREVIEW_LAYER_ID, LineKind::Wireframe)
+        .is_some());
+
+    let (base_tri, base_area) = match &state.build_tin_preview.status {
+        BuildTinPreviewStatus::Ready {
+            triangle_count,
+            area_2d_m2,
+            ..
+        } => (*triangle_count, *area_2d_m2),
+        other => panic!("expected Ready preview status, got {other:?}"),
+    };
+    assert!(base_tri > 0);
+    assert!(
+        (base_area - 10_000.0).abs() < 1e-2,
+        "expected uncropped 100x100m preview area ~10000 m^2, got {base_area}"
+    );
+
+    // 2. Enable OwnPolygon crop and verify live preview area drops to 2500 m^2
+    {
+        let dlg = state.build_tin_dialog.as_mut().unwrap();
+        dlg.crop_enabled = true;
+        dlg.crop_mode = BuildSurfaceCropMode::OwnPolygon;
+    }
+    state.refresh_build_tin_preview_sync().unwrap();
+    match &state.build_tin_preview.status {
+        BuildTinPreviewStatus::Ready { area_2d_m2, .. } => {
+            assert!(
+                (*area_2d_m2 - 2500.0).abs() < 1e-2,
+                "expected OwnPolygon live preview area 2500 m^2, got {area_2d_m2}"
+            );
+        }
+        other => panic!("expected Ready cropped preview status, got {other:?}"),
+    }
+
+    // 3. Toggle wireframe off and update solid color via poll_build_tin_preview (style-only)
+    {
+        let dlg = state.build_tin_dialog.as_mut().unwrap();
+        dlg.preview_wireframe = false;
+        dlg.solid_color = [0.9, 0.2, 0.2, 1.0];
+    }
+    state.poll_build_tin_preview(16.0 / 9.0);
+    assert!(
+        !state
+            .line_manager
+            .get(BUILD_TIN_PREVIEW_LAYER_ID, LineKind::Wireframe)
+            .unwrap()
+            .visible
+    );
+
+    // 4. Enable aggressive trim that removes all triangles -> Error status & hidden preview mesh
+    {
+        let dlg = state.build_tin_dialog.as_mut().unwrap();
+        dlg.crop_enabled = false;
+        dlg.trim_max_edge_enabled = true;
+        dlg.trim_max_edge_length_m = 1.0;
+        dlg.trim_preserve_breaklines = false;
+    }
+    assert!(state.refresh_build_tin_preview_sync().is_err());
+    assert!(matches!(
+        state.build_tin_preview.status,
+        BuildTinPreviewStatus::Error(_)
+    ));
+    assert!(state.mesh_manager.get(BUILD_TIN_PREVIEW_LAYER_ID).is_none());
+
+    // 5. Close dialog -> preview layers removed & cached base TIN freed
+    state.close_build_tin_dialog();
+    assert!(!state.build_tin_preview.has_cached_base_tin());
+    assert!(state.mesh_manager.get(BUILD_TIN_PREVIEW_LAYER_ID).is_none());
+    assert!(state
+        .line_manager
+        .get(BUILD_TIN_PREVIEW_LAYER_ID, LineKind::Wireframe)
+        .is_none());
 
     let _ = std::fs::remove_dir_all(&dir);
 }

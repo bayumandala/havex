@@ -1205,3 +1205,326 @@ fn adopted_dgn_save_reopen_preserves_all_hvxgrp_layers_and_detects_dgn_conflict(
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn delete_internal_hvxgrp_and_hvxsfc_with_confirm_and_protect_external_and_dgn() {
+    use havex_app::state::DeleteConfirmTarget;
+    use havex_io::{
+        inspect_hvxgrp_file, inspect_hvxsfc_file, upsert_layers_into_hvxgrp, write_hvxsfc_file,
+        HvxGrpLayerInput, HvxSfcSurfaceInput, LayerConflictPolicy, RawImportData, SafeWriteOptions,
+        PROJECT_SURFACE_DIR,
+    };
+
+    let tmp = unique_temp_dir("delete_confirm_safety");
+    let project_dir = tmp.join("native_proj");
+    let external_dir = tmp.join("external_assets");
+    fs::create_dir_all(&project_dir).unwrap();
+    fs::create_dir_all(&external_dir).unwrap();
+
+    // Initialize and save a Havex v2 Native project.
+    let mut state = AppState::new();
+    state.open_project_folder(project_dir.clone());
+    assert!(state.confirm_initialize_project_folder());
+    assert!(state.dispatch_save_current_project());
+    poll_until_idle(&mut state);
+
+    // 1. Create an internal `.hvxgrp` with 2 layers (`LAYER_A`, `LAYER_B`).
+    let mut raw_a = RawImportData::default();
+    raw_a.points.points.push(Vec3::new(UTM_E, UTM_N, 100.0));
+    raw_a.points.layers.push("LAYER_A".to_string());
+    raw_a.point_colors.push(None);
+    let mut raw_b = RawImportData::default();
+    raw_b
+        .points
+        .points
+        .push(Vec3::new(UTM_E + 10.0, UTM_N, 101.0));
+    raw_b.points.layers.push("LAYER_B".to_string());
+    raw_b.point_colors.push(None);
+
+    let hvxgrp_path = project_dir.join(PROJECT_GROUP_DIR).join("pit_cad.hvxgrp");
+    fs::create_dir_all(hvxgrp_path.parent().unwrap()).unwrap();
+    upsert_layers_into_hvxgrp(
+        &hvxgrp_path,
+        &[
+            HvxGrpLayerInput {
+                name: "LAYER_A".to_string(),
+                data: raw_a.clone(),
+                source_file: None,
+                source_sha256: None,
+            },
+            HvxGrpLayerInput {
+                name: "LAYER_B".to_string(),
+                data: raw_b,
+                source_file: None,
+                source_sha256: None,
+            },
+        ],
+        LayerConflictPolicy::Overwrite,
+        &SafeWriteOptions::default(),
+    )
+    .unwrap();
+
+    // 2. Create an internal `.hvxsfc` with 2 surfaces (`TOPO`, `DESIGN`).
+    let hvxsfc_path = project_dir.join(PROJECT_SURFACE_DIR).join("pit_sfc.hvxsfc");
+    fs::create_dir_all(hvxsfc_path.parent().unwrap()).unwrap();
+    let tin_topo = make_flat_tin(UTM_E, UTM_N, 50.0, 50.0, 100.0);
+    let tin_design = make_flat_tin(UTM_E, UTM_N, 50.0, 50.0, 95.0);
+    write_hvxsfc_file(
+        &hvxsfc_path,
+        Some([UTM_E, UTM_N, 95.0]),
+        &[
+            HvxSfcSurfaceInput {
+                name: "TOPO".to_string(),
+                tin: tin_topo.clone(),
+                solid_color: [0.3, 0.7, 0.4, 1.0],
+                source_file: Some("topo.dxf".to_string()),
+                source_sha256: None,
+                audit_recipe: None,
+            },
+            HvxSfcSurfaceInput {
+                name: "DESIGN".to_string(),
+                tin: tin_design,
+                solid_color: [0.7, 0.4, 0.3, 1.0],
+                source_file: Some("design.dxf".to_string()),
+                source_sha256: None,
+                audit_recipe: None,
+            },
+        ],
+        &SafeWriteOptions::default(),
+    )
+    .unwrap();
+
+    // 3. Create an external `.hvxgrp` and external `.hvxsfc` outside the project folder.
+    let ext_hvxgrp = external_dir.join("ext_cad.hvxgrp");
+    upsert_layers_into_hvxgrp(
+        &ext_hvxgrp,
+        &[HvxGrpLayerInput {
+            name: "EXT_LAYER".to_string(),
+            data: raw_a,
+            source_file: None,
+            source_sha256: None,
+        }],
+        LayerConflictPolicy::Overwrite,
+        &SafeWriteOptions::default(),
+    )
+    .unwrap();
+    let ext_hvxsfc = external_dir.join("ext_sfc.hvxsfc");
+    write_hvxsfc_file(
+        &ext_hvxsfc,
+        Some([UTM_E, UTM_N, 100.0]),
+        &[HvxSfcSurfaceInput {
+            name: "EXT_TOPO".to_string(),
+            tin: tin_topo,
+            solid_color: [0.2, 0.5, 0.8, 1.0],
+            source_file: Some("ext.dxf".to_string()),
+            source_sha256: None,
+            audit_recipe: None,
+        }],
+        &SafeWriteOptions::default(),
+    )
+    .unwrap();
+    let ext_grp_bytes = fs::read(&ext_hvxgrp).unwrap();
+    let ext_sfc_bytes = fs::read(&ext_hvxsfc).unwrap();
+
+    // Reopen project so `auto_load_project_groups` and `auto_load_project_surfaces` load both containers.
+    let mut reopened = AppState::new();
+    reopened.open_project_folder(project_dir.clone());
+    poll_until_idle(&mut reopened);
+    assert!(reopened.last_error.is_none());
+
+    // Also open the external containers into the workspace.
+    reopened.open_hvxgrp_file(ext_hvxgrp.clone()).unwrap();
+    reopened.open_hvxsfc_file(ext_hvxsfc.clone()).unwrap();
+
+    // Verify internal CAD layer delete -> opens confirmation modal -> removes from `.hvxgrp` on disk.
+    let layer_a_id = reopened
+        .boundaries
+        .iter()
+        .find(|b| b.name == "LAYER_A")
+        .unwrap()
+        .id
+        .clone();
+    reopened.request_delete_cad_layer(&layer_a_id);
+    assert!(matches!(
+        reopened.delete_confirm_modal.as_ref().map(|m| &m.target),
+        Some(DeleteConfirmTarget::CadLayer { layer_name, .. }) if layer_name == "LAYER_A"
+    ));
+    reopened.confirm_delete_modal().unwrap();
+    assert!(reopened.delete_confirm_modal.is_none());
+    assert!(!reopened.boundaries.iter().any(|b| b.name == "LAYER_A"));
+    let grp_idx = inspect_hvxgrp_file(&hvxgrp_path).unwrap();
+    assert_eq!(grp_idx.layers.len(), 1);
+    assert_eq!(grp_idx.layers[0].name, "LAYER_B");
+
+    // Verify internal CAD group delete -> opens confirmation modal -> deletes `.hvxgrp` file from disk.
+    reopened.request_delete_cad_group("pit_cad");
+    assert!(matches!(
+        reopened.delete_confirm_modal.as_ref().map(|m| &m.target),
+        Some(DeleteConfirmTarget::CadGroup { group_name, .. }) if group_name == "pit_cad"
+    ));
+    reopened.confirm_delete_modal().unwrap();
+    assert!(!hvxgrp_path.exists());
+
+    // Verify internal Surface delete -> opens confirmation modal -> removes from `.hvxsfc` on disk.
+    let topo_id = reopened
+        .surfaces
+        .iter()
+        .find(|s| s.name == "TOPO")
+        .unwrap()
+        .id
+        .clone();
+    reopened.request_delete_surface(&topo_id);
+    assert!(matches!(
+        reopened.delete_confirm_modal.as_ref().map(|m| &m.target),
+        Some(DeleteConfirmTarget::Surface { surface_name, .. }) if surface_name == "TOPO"
+    ));
+    reopened.confirm_delete_modal().unwrap();
+    let sfc_idx = inspect_hvxsfc_file(&hvxsfc_path).unwrap();
+    assert_eq!(sfc_idx.surfaces.len(), 1);
+    assert_eq!(sfc_idx.surfaces[0].name, "DESIGN");
+
+    // Verify internal Surface group delete -> opens confirmation modal -> deletes `.hvxsfc` file from disk.
+    reopened.request_delete_surface_group("pit_sfc");
+    assert!(matches!(
+        reopened.delete_confirm_modal.as_ref().map(|m| &m.target),
+        Some(DeleteConfirmTarget::SurfaceGroup { group_name, .. }) if group_name == "pit_sfc"
+    ));
+    reopened.confirm_delete_modal().unwrap();
+    assert!(!hvxsfc_path.exists());
+
+    // Verify external `.hvxgrp` and `.hvxsfc` are NEVER deleted from disk (only unloaded).
+    let ext_layer_id = reopened
+        .boundaries
+        .iter()
+        .find(|b| b.name == "EXT_LAYER")
+        .unwrap()
+        .id
+        .clone();
+    assert!(reopened
+        .resolve_deletable_cad_layer_hvxgrp(&ext_layer_id)
+        .is_none());
+    reopened.request_delete_cad_layer(&ext_layer_id);
+    assert!(reopened.delete_confirm_modal.is_none());
+    assert_eq!(fs::read(&ext_hvxgrp).unwrap(), ext_grp_bytes);
+
+    let ext_surf_id = reopened
+        .surfaces
+        .iter()
+        .find(|s| s.name == "EXT_TOPO")
+        .unwrap()
+        .id
+        .clone();
+    assert!(reopened
+        .resolve_deletable_surface_hvxsfc(&ext_surf_id)
+        .is_none());
+    reopened.request_delete_surface(&ext_surf_id);
+    assert!(reopened.delete_confirm_modal.is_none());
+    assert_eq!(fs::read(&ext_hvxsfc).unwrap(), ext_sfc_bytes);
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn live_saving_persists_initialized_project_and_respects_minescape_sidecar_readonly() {
+    use havex_io::{
+        upsert_layers_into_hvxgrp, write_hvxsfc_file, HvxGrpLayerInput, HvxSfcSurfaceInput,
+        LayerConflictPolicy, RawImportData, SafeWriteOptions, PROJECT_SURFACE_DIR,
+    };
+
+    let tmp = unique_temp_dir("live_saving_full");
+    let native_dir = tmp.join("native_live");
+    let sidecar_dir = tmp.join("sidecar_ro");
+    fs::create_dir_all(&native_dir).unwrap();
+    fs::create_dir_all(&sidecar_dir).unwrap();
+
+    // 1. Uninitialized MineScape Sidecar: live-saving MUST stay disabled and never create `.havex/`.
+    fs::write(
+        sidecar_dir.join(".mnsproject"),
+        "MNS_DESCRIPTION = \"Sidecar RO\"\nMNS_ORIGINX = 500000.0\nMNS_ORIGINY = 9800000.0\nMNS_ORIGINZ = 0.0\n",
+    )
+    .unwrap();
+    let mut sidecar = AppState::new();
+    assert_eq!(
+        sidecar.open_project_folder(sidecar_dir.clone()),
+        ProjectOpenKind::MinescapeSidecarNew
+    );
+    poll_until_idle(&mut sidecar);
+    assert!(!sidecar.is_live_save_eligible());
+    sidecar.create_cad_group("TEMP_GRP").unwrap();
+    assert!(!sidecar.live_save_dirty);
+    assert!(!sidecar.flush_live_save_sync().unwrap());
+    assert!(!sidecar_dir.join(HAVEX_INTERNAL_DIR).exists());
+
+    // 2. Initialized Native project with `.hvxgrp` and `.hvxsfc`: live-saving persists changes cleanly.
+    let mut state = AppState::new();
+    state.open_project_folder(native_dir.clone());
+    assert!(state.confirm_initialize_project_folder());
+    assert!(state.dispatch_save_current_project());
+    poll_until_idle(&mut state);
+    assert!(state.is_live_save_eligible());
+
+    let mut raw = RawImportData::default();
+    raw.points.points.push(Vec3::new(UTM_E, UTM_N, 100.0));
+    raw.points.layers.push("PIT".to_string());
+    raw.point_colors.push(None);
+    let old_grp = native_dir.join(PROJECT_GROUP_DIR).join("old_cad.hvxgrp");
+    fs::create_dir_all(old_grp.parent().unwrap()).unwrap();
+    upsert_layers_into_hvxgrp(
+        &old_grp,
+        &[HvxGrpLayerInput {
+            name: "PIT".to_string(),
+            data: raw,
+            source_file: None,
+            source_sha256: None,
+        }],
+        LayerConflictPolicy::Overwrite,
+        &SafeWriteOptions::default(),
+    )
+    .unwrap();
+    let sfc_path = native_dir.join(PROJECT_SURFACE_DIR).join("pit_tin.hvxsfc");
+    fs::create_dir_all(sfc_path.parent().unwrap()).unwrap();
+    write_hvxsfc_file(
+        &sfc_path,
+        Some([UTM_E, UTM_N, 100.0]),
+        &[HvxSfcSurfaceInput {
+            name: "TOPO".to_string(),
+            tin: make_flat_tin(UTM_E, UTM_N, 50.0, 50.0, 100.0),
+            solid_color: [0.3, 0.7, 0.4, 1.0],
+            source_file: Some("topo.dxf".to_string()),
+            source_sha256: None,
+            audit_recipe: None,
+        }],
+        &SafeWriteOptions::default(),
+    )
+    .unwrap();
+
+    let mut reopened = AppState::new();
+    reopened.open_project_folder(native_dir.clone());
+    poll_until_idle(&mut reopened);
+    assert!(reopened.is_live_save_eligible());
+    assert!(!reopened.live_save_dirty);
+
+    // Rename CAD group -> renames `.hvxgrp` on disk and marks dirty.
+    reopened.rename_cad_group("old_cad", "new_cad").unwrap();
+    assert!(!old_grp.exists());
+    assert!(native_dir
+        .join(PROJECT_GROUP_DIR)
+        .join("new_cad.hvxgrp")
+        .is_file());
+    assert!(reopened.live_save_dirty);
+
+    // Flush live-save synchronously (simulates app exit / debounce completion).
+    // Also verifies `.hvxsfc`-backed surfaces no longer cause `save_project` to fail!
+    assert!(reopened.flush_live_save_sync().unwrap());
+    assert!(!reopened.live_save_dirty);
+
+    // Reopen and confirm renamed group & surface load cleanly.
+    let mut final_state = AppState::new();
+    final_state.open_project_folder(native_dir.clone());
+    poll_until_idle(&mut final_state);
+    assert!(final_state.last_error.is_none());
+    assert!(final_state.cad_groups.iter().any(|g| g == "new_cad"));
+    assert!(final_state.surfaces.iter().any(|s| s.name == "TOPO"));
+
+    let _ = fs::remove_dir_all(&tmp);
+}

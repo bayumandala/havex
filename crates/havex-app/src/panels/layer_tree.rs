@@ -354,8 +354,11 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
     let mut delete_surface_ids: Vec<String> = Vec::new();
     let mut hydrate_surface_ids: Vec<String> = Vec::new();
     let mut unload_surface_groups: Vec<String> = Vec::new();
+    let mut delete_surface_groups: Vec<String> = Vec::new();
     let mut unload_boundary_ids: Vec<String> = Vec::new();
+    let mut delete_boundary_ids: Vec<String> = Vec::new();
     let mut unload_file_groups: Vec<String> = Vec::new();
+    let mut delete_file_groups: Vec<String> = Vec::new();
     let mut open_new_group: Option<GroupDomain> = None;
     let mut open_rename_group: Option<(GroupDomain, String)> = None;
     let mut build_surface_cad_id: Option<String> = None;
@@ -579,7 +582,27 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
                                     }
                                 }
                                 ui.separator();
-                                if ui.button("Remove Group").clicked() {
+                                let can_delete_group = state
+                                    .resolve_deletable_cad_group_hvxgrp(group_name)
+                                    .is_some();
+                                if can_delete_group {
+                                    if ui
+                                        .button("Delete Group...")
+                                        .on_hover_text(
+                                            "Delete this CAD group and its .hvxgrp file from disk",
+                                        )
+                                        .clicked()
+                                    {
+                                        delete_file_groups.push(group_name.clone());
+                                        ui.close();
+                                    }
+                                } else if ui
+                                    .button("Unload Group")
+                                    .on_hover_text(
+                                        "Unload from Layer Tree only (external and .dgn files are never deleted)",
+                                    )
+                                    .clicked()
+                                {
                                     unload_file_groups.push(group_name.clone());
                                     ui.close();
                                 }
@@ -626,6 +649,7 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
                                         .and_then(|p| p.extension())
                                         .and_then(|e| e.to_str())
                                         .is_some_and(|e| e.eq_ignore_ascii_case("dgn"));
+                                    let is_hvxgrp_layer = bnd.hvxgrp_cold_source.is_some();
                                     let internal_dgn_path = if is_native_project
                                         && is_dgn_backed
                                         && !is_external
@@ -744,7 +768,28 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
                                                     }
                                                     ui.separator();
                                                 }
-                                                if ui.button("Remove Layer").clicked() {
+                                                let can_delete_layer = !is_external
+                                                    && !is_dgn_backed
+                                                    && in_project_mode
+                                                    && is_hvxgrp_layer;
+                                                if can_delete_layer {
+                                                    if ui
+                                                        .button("Delete Layer...")
+                                                        .on_hover_text(
+                                                            "Delete this layer permanently from its .hvxgrp file",
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        delete_boundary_ids.push(bnd_id.clone());
+                                                        ui.close();
+                                                    }
+                                                } else if ui
+                                                    .button("Unload Layer")
+                                                    .on_hover_text(
+                                                        "Unload from Layer Tree only (external and .dgn files are never deleted)",
+                                                    )
+                                                    .clicked()
+                                                {
                                                     unload_boundary_ids.push(bnd_id.clone());
                                                     ui.close();
                                                 }
@@ -866,7 +911,27 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
                                         ui.close();
                                     }
                                     ui.separator();
-                                    if ui.button("Remove Group").clicked() {
+                                    let can_delete_sfc_group = state
+                                        .resolve_deletable_surface_group_hvxsfc(group_name)
+                                        .is_some();
+                                    if can_delete_sfc_group {
+                                        if ui
+                                            .button("Delete Group...")
+                                            .on_hover_text(
+                                                "Delete this surface group and its .hvxsfc file from disk",
+                                            )
+                                            .clicked()
+                                        {
+                                            delete_surface_groups.push(group_name.clone());
+                                            ui.close();
+                                        }
+                                    } else if ui
+                                        .button("Unload Group")
+                                        .on_hover_text(
+                                            "Unload from Layer Tree only (external files are never deleted)",
+                                        )
+                                        .clicked()
+                                    {
                                         unload_surface_groups.push(group_name.clone());
                                         ui.close();
                                     }
@@ -974,15 +1039,25 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
                                                 }
                                                 ui.separator();
                                             }
-                                            if ui.button("Remove Surface").clicked() {
-                                                unload_surface_ids.push(surf_id.clone());
-                                                ui.close();
-                                            }
-                                            if is_hvxsfc
-                                                && (!is_external || is_writable)
-                                                && ui.button("Delete from .hvxsfc").clicked()
+                                            if is_hvxsfc && !is_external && in_project_mode {
+                                                if ui
+                                                    .button("Delete Surface...")
+                                                    .on_hover_text(
+                                                        "Delete this surface permanently from its .hvxsfc file",
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    delete_surface_ids.push(surf_id.clone());
+                                                    ui.close();
+                                                }
+                                            } else if ui
+                                                .button("Unload Surface")
+                                                .on_hover_text(
+                                                    "Unload from Layer Tree only (external files are never deleted)",
+                                                )
+                                                .clicked()
                                             {
-                                                delete_surface_ids.push(surf_id.clone());
+                                                unload_surface_ids.push(surf_id.clone());
                                                 ui.close();
                                             }
                                         });
@@ -1161,7 +1236,14 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
                                     }
                                 }
                             }
-                            if ui.small_button("Remove Group").clicked() {
+                            if state
+                                .resolve_deletable_cad_group_hvxgrp(group_name)
+                                .is_some()
+                            {
+                                if ui.small_button("Delete Group...").clicked() {
+                                    delete_file_groups.push(group_name.clone());
+                                }
+                            } else if ui.small_button("Unload Group").clicked() {
                                 unload_file_groups.push(group_name.clone());
                             }
                         });
@@ -1224,7 +1306,14 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
                                     }
                                 }
                             }
-                            if ui.small_button("Remove Group").clicked() {
+                            if state
+                                .resolve_deletable_surface_group_hvxsfc(group_name)
+                                .is_some()
+                            {
+                                if ui.small_button("Delete Group...").clicked() {
+                                    delete_surface_groups.push(group_name.clone());
+                                }
+                            } else if ui.small_button("Unload Group").clicked() {
                                 unload_surface_groups.push(group_name.clone());
                             }
                         });
@@ -1879,9 +1968,19 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
     }
 
     for id in delete_surface_ids {
-        if let Err(err) = state.delete_surface_and_persist(&id) {
-            state.last_error = Some(err.to_string());
-        }
+        state.request_delete_surface(&id);
+    }
+
+    for id in delete_boundary_ids {
+        state.request_delete_cad_layer(&id);
+    }
+
+    for group_name in delete_file_groups {
+        state.request_delete_cad_group(&group_name);
+    }
+
+    for group_name in delete_surface_groups {
+        state.request_delete_surface_group(&group_name);
     }
 
     for id in dirty_boundary_vis_ids {

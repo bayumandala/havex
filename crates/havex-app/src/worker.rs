@@ -23,19 +23,21 @@ use havex_geom::{
 };
 use havex_io::{
     adopt_dgn_as_hvxgrp, adopt_external_asset, apply_gps_zip_suffix, compute_file_fingerprint,
-    compute_file_sha256, convert_dgn_file_to_hvxgrp, detect_project_folder, export_plan_review_zip,
-    extract_boundary_features_with_mode, index_dgn_file, inspect_hvxgrp_file,
-    list_project_workspace_entries, load_project, read_ascii_file, read_dgn_file, read_dxf_file,
-    resolve_asset_path, safe_write_bytes_with_backup, sanitize_raw_data, save_project,
-    upsert_surfaces_into_hvxsfc, write_batch_sections_csv_with_options, write_batch_sections_dxf,
-    write_contours_dxf_with_mode, write_multi_seam_sr_csv_with_options,
-    write_overdig_report_csv_with_options, write_section_csv_with_options, write_section_dxf,
-    write_tin_dxf_3dface_with_breaklines, write_volume_report_csv_with_options, AdoptTargetFolder,
-    AsciiFormatConfig, BoundaryHoleMode, ContourDxfMode, DgnReadOptions, DiagnosticReport,
-    DxfReadOptions, ExtraSectionSurfaceInput, FileFingerprint, HvxGrpIndex, HvxSfcIndex,
-    HvxSfcSurfaceEntry, HvxSfcSurfaceInput, IoError, PlanReviewExportInput, PlanReviewExportResult,
-    ProjectBundle, ProjectFsEntry, ProjectOpenKind, RawImportData, SafeWriteOptions,
-    SectionDxfOptions, SurfaceConflictPolicy, DEFAULT_MAX_BACKUPS,
+    compute_file_sha256, convert_dgn_file_to_hvxgrp, detect_project_folder, export_havvr_2d_zip,
+    export_havvr_3d_zip, export_plan_review_zip, extract_boundary_features_with_mode,
+    index_dgn_file, inspect_hvxgrp_file, list_project_workspace_entries, load_project,
+    read_ascii_file, read_dgn_file, read_dxf_file, resolve_asset_path,
+    safe_write_bytes_with_backup, sanitize_raw_data, save_project, upsert_surfaces_into_hvxsfc,
+    write_batch_sections_csv_with_options, write_batch_sections_dxf, write_contours_dxf_with_mode,
+    write_multi_seam_sr_csv_with_options, write_overdig_report_csv_with_options,
+    write_section_csv_with_options, write_section_dxf, write_tin_dxf_3dface_with_breaklines,
+    write_volume_report_csv_with_options, AdoptTargetFolder, AsciiFormatConfig, BoundaryHoleMode,
+    ContourDxfMode, DgnReadOptions, DiagnosticReport, DxfReadOptions, ExtraSectionSurfaceInput,
+    FileFingerprint, Havvr2dExportInput, Havvr2dLayerSpec, Havvr3dExportInput, Havvr3dSurfaceInput,
+    HavvrPackageExportResult, HvxGrpIndex, HvxSfcIndex, HvxSfcSurfaceEntry, HvxSfcSurfaceInput,
+    IoError, PlanReviewExportInput, PlanReviewExportResult, ProjectBundle, ProjectFsEntry,
+    ProjectOpenKind, RawImportData, SafeWriteOptions, SectionDxfOptions, SurfaceConflictPolicy,
+    DEFAULT_MAX_BACKUPS,
 };
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -45,6 +47,15 @@ use std::time::Instant;
 
 /// Payload tuple for an extra TIN surface exported into Havvr Viewer's cross-section (`(name, color_hex, dash, tin)`).
 pub type ExtraSectionSurfacePayload = (String, String, OverlayDashStyle, Arc<TinMesh>);
+
+/// Payload for a standalone Havvr 3D TIN surface export.
+pub struct Havvr3dSurfacePayload {
+    pub name: String,
+    pub color_hex: String,
+    pub dash: OverlayDashStyle,
+    pub group: Option<String>,
+    pub tin: Arc<TinMesh>,
+}
 
 /// Identifies an external asset target for Import into Project, Unlock/Lock, or Relink actions.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -563,6 +574,7 @@ pub enum JobRequest {
     SaveProject {
         project_dir: PathBuf,
         bundle: Box<ProjectBundle>,
+        silent: bool,
     },
     LoadProject {
         project_dir: PathBuf,
@@ -644,10 +656,26 @@ pub enum JobRequest {
         contour_major_interval_m: f64,
         eval_boundary: Option<BoundaryPolygon>,
         master_blocks: Vec<BoundaryFeature>,
+        design_lines: Vec<(Vec<[f64; 2]>, String)>,
+        design_source_dxf: Option<PathBuf>,
         custom_overlays: Vec<CustomOverlaySpec>,
         extra_section_surfaces: Vec<ExtraSectionSurfacePayload>,
         input_filenames: BTreeMap<String, String>,
         include_viewer: bool,
+        geo_ref: Option<GeoRefCalibration>,
+    },
+    /// Export standalone Havvr 2D vector layers package (`reference_model.json` inside `.zip`).
+    ExportHavvr2dZip {
+        out_zip: PathBuf,
+        title: String,
+        layers: Vec<Havvr2dLayerSpec>,
+        geo_ref: Option<GeoRefCalibration>,
+    },
+    /// Export standalone Havvr 3D TIN surfaces package (`havvr_3d.json` inside `.zip`).
+    ExportHavvr3dZip {
+        out_zip: PathBuf,
+        title: String,
+        surfaces: Vec<Havvr3dSurfacePayload>,
         geo_ref: Option<GeoRefCalibration>,
     },
 }
@@ -752,6 +780,7 @@ pub enum JobResult {
         layer_count: usize,
         workspace_entries: Vec<ProjectFsEntry>,
         elapsed_ms: f64,
+        silent: bool,
     },
     ProjectLoaded {
         project_dir: PathBuf,
@@ -834,6 +863,14 @@ pub enum JobResult {
     },
     PlanReviewExportDone {
         result: PlanReviewExportResult,
+        elapsed_ms: f64,
+    },
+    Havvr2dExportDone {
+        result: HavvrPackageExportResult,
+        elapsed_ms: f64,
+    },
+    Havvr3dExportDone {
+        result: HavvrPackageExportResult,
         elapsed_ms: f64,
     },
 }
@@ -1917,6 +1954,7 @@ fn execute_job(
         JobRequest::SaveProject {
             project_dir,
             bundle,
+            silent,
         } => {
             if is_cancelled(cancel) {
                 return JobOutcome::Cancelled {
@@ -1959,6 +1997,7 @@ fn execute_job(
                     layer_count,
                     workspace_entries,
                     elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+                    silent,
                 }),
             }
         }
@@ -2644,6 +2683,8 @@ fn execute_job(
             contour_major_interval_m,
             eval_boundary,
             master_blocks,
+            design_lines,
+            design_source_dxf,
             custom_overlays,
             extra_section_surfaces,
             input_filenames,
@@ -2686,6 +2727,21 @@ fn execute_job(
                     tin: tin.as_ref(),
                 })
                 .collect();
+            let resolved_design_lines: Vec<(Vec<[f64; 2]>, String)> = if !design_lines.is_empty() {
+                design_lines
+            } else if let Some(ref src_path) = design_source_dxf {
+                load_raw_file(src_path)
+                    .map(|(raw, _)| {
+                        havex_io::extract_colored_design_lines_from_raw(
+                            &raw,
+                            havex_io::DEFAULT_DESIGN_LINE_COLOR_HEX,
+                            true,
+                        )
+                    })
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
             let export_input = PlanReviewExportInput {
                 report: &report,
                 topo_prev: &topo_prev,
@@ -2703,7 +2759,7 @@ fn execute_job(
                 show_block_labels: !master_blocks.is_empty(),
                 show_kpi_box: true,
                 design_boundary_rings: &[],
-                design_lines: &[],
+                design_lines: &resolved_design_lines,
                 eval_boundary: eval_boundary.as_ref(),
                 master_blocks: &master_blocks,
                 custom_overlays: &custom_overlays,
@@ -2743,6 +2799,138 @@ fn execute_job(
                 }),
             }
         }
+
+        JobRequest::ExportHavvr2dZip {
+            out_zip,
+            title,
+            layers,
+            geo_ref,
+        } => {
+            if is_cancelled(cancel) {
+                return JobOutcome::Cancelled {
+                    job_id,
+                    stage: "Havvr 2D export".to_string(),
+                };
+            }
+            let final_zip = apply_gps_zip_suffix(&out_zip, geo_ref.is_some());
+            send_progress(
+                progress_tx,
+                job_id,
+                0.25,
+                "Packing Havvr 2D ZIP",
+                format!(
+                    "Exporting {} 2D layer(s) to {}...",
+                    layers.len(),
+                    final_zip.display()
+                ),
+            );
+            let input = Havvr2dExportInput {
+                title: &title,
+                slug: None,
+                layers: &layers,
+                geo_ref: geo_ref.as_ref(),
+            };
+            let res = match export_havvr_2d_zip(&input, &final_zip) {
+                Ok(r) => r,
+                Err(e) => {
+                    return JobOutcome::Failed {
+                        job_id,
+                        error: e.to_string(),
+                    };
+                }
+            };
+            if is_cancelled(cancel) {
+                return JobOutcome::Cancelled {
+                    job_id,
+                    stage: "Havvr 2D export".to_string(),
+                };
+            }
+            send_progress(
+                progress_tx,
+                job_id,
+                1.0,
+                "Complete",
+                "Havvr 2D ZIP exported.",
+            );
+            JobOutcome::Completed {
+                job_id,
+                result: Box::new(JobResult::Havvr2dExportDone {
+                    result: res,
+                    elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+                }),
+            }
+        }
+
+        JobRequest::ExportHavvr3dZip {
+            out_zip,
+            title,
+            surfaces,
+            geo_ref,
+        } => {
+            if is_cancelled(cancel) {
+                return JobOutcome::Cancelled {
+                    job_id,
+                    stage: "Havvr 3D export".to_string(),
+                };
+            }
+            let final_zip = apply_gps_zip_suffix(&out_zip, geo_ref.is_some());
+            send_progress(
+                progress_tx,
+                job_id,
+                0.25,
+                "Packing Havvr 3D ZIP",
+                format!(
+                    "Exporting {} 3D TIN surface(s) to {}...",
+                    surfaces.len(),
+                    final_zip.display()
+                ),
+            );
+            let surf_inputs: Vec<Havvr3dSurfaceInput<'_>> = surfaces
+                .iter()
+                .map(|item| Havvr3dSurfaceInput {
+                    name: item.name.as_str(),
+                    color_hex: item.color_hex.as_str(),
+                    dash: item.dash,
+                    group: item.group.as_deref(),
+                    tin: item.tin.as_ref(),
+                })
+                .collect();
+            let input = Havvr3dExportInput {
+                title: &title,
+                slug: None,
+                surfaces: &surf_inputs,
+                geo_ref: geo_ref.as_ref(),
+            };
+            let res = match export_havvr_3d_zip(&input, &final_zip) {
+                Ok(r) => r,
+                Err(e) => {
+                    return JobOutcome::Failed {
+                        job_id,
+                        error: e.to_string(),
+                    };
+                }
+            };
+            if is_cancelled(cancel) {
+                return JobOutcome::Cancelled {
+                    job_id,
+                    stage: "Havvr 3D export".to_string(),
+                };
+            }
+            send_progress(
+                progress_tx,
+                job_id,
+                1.0,
+                "Complete",
+                "Havvr 3D ZIP exported.",
+            );
+            JobOutcome::Completed {
+                job_id,
+                result: Box::new(JobResult::Havvr3dExportDone {
+                    result: res,
+                    elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+                }),
+            }
+        }
     }
 }
 
@@ -2763,6 +2951,110 @@ pub(crate) struct BakedSurfaceOutput {
     pub report: DiagnosticReport,
     pub warnings: usize,
     pub hard_warnings: usize,
+}
+
+/// Build the un-trimmed, un-cropped base [`TinMesh`] from a [`BuildSurfaceSourcePayload`].
+/// Used by the Build TIN live preview to cache the base triangulation once per dialog open.
+pub(crate) fn build_base_tin_from_source(
+    source: BuildSurfaceSourcePayload,
+    surface_name: &str,
+) -> Result<TinMesh, String> {
+    let (raw, mut report) = match source {
+        BuildSurfaceSourcePayload::CadLayer { raw, .. } => (raw, DiagnosticReport::new("CAD")),
+        BuildSurfaceSourcePayload::ExternalFile { path } => {
+            load_raw_file(&path).map_err(|e| e.to_string())?
+        }
+    };
+
+    let sanitize_cfg = SanitizeConfig::default();
+    let sanitized =
+        sanitize_raw_data(&raw, &sanitize_cfg, &mut report).map_err(|e| e.to_string())?;
+
+    if !sanitized.mesh.triangles.is_empty() {
+        TinMesh::from_raw_mesh(
+            &sanitized.mesh,
+            sanitize_cfg.snap_tolerance,
+            sanitize_cfg.min_triangle_area,
+        )
+        .map_err(|e| e.to_string())
+    } else if sanitized.vertices.len() >= 3 {
+        build_cdt(
+            &sanitized.vertices,
+            &sanitized.breaklines,
+            sanitize_cfg.min_triangle_area,
+        )
+        .map_err(|e| e.to_string())
+    } else {
+        Err(format!(
+            "no triangulatable geometry found in '{surface_name}'"
+        ))
+    }
+}
+
+/// Apply optional Trim Long Edges and Crop to Boundary polygons on a base [`TinMesh`].
+/// Shared by both `bake_surface_payload` and the Build TIN live preview so preview matches bake 1:1.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_trim_and_crop_to_tin(
+    base_tin: &TinMesh,
+    trim_max_edge_enabled: bool,
+    trim_max_edge_length_m: f64,
+    trim_preserve_breaklines: bool,
+    trim_boundary_only: bool,
+    crop_polygons: &[BoundaryPolygon],
+    progress_ctx: Option<(&AtomicBool, &mpsc::Sender<JobProgress>, u64)>,
+) -> Result<TinMesh, BakeSurfaceError> {
+    let check_cancel = |stage: &str| -> Result<(), BakeSurfaceError> {
+        if let Some((cancel, _, _)) = progress_ctx {
+            if is_cancelled(cancel) {
+                return Err(BakeSurfaceError::Cancelled(stage.to_string()));
+            }
+        }
+        Ok(())
+    };
+    let report_prog = |frac: f32, stage: &str, msg: &str| {
+        if let Some((_, tx, job_id)) = progress_ctx {
+            send_progress(tx, job_id, frac, stage, msg);
+        }
+    };
+
+    let mut owned: Option<TinMesh> = None;
+
+    if trim_max_edge_enabled && trim_max_edge_length_m.is_finite() && trim_max_edge_length_m > 0.0 {
+        check_cancel("Trim Long Edges")?;
+        report_prog(0.55, "Trimming Edges", "Filtering long bridge triangles...");
+        let scope = if trim_boundary_only {
+            EdgeTrimScope::BoundaryPeel
+        } else {
+            EdgeTrimScope::AllTriangles
+        };
+        let trimmed = filter_max_edge_length_scoped(
+            base_tin,
+            trim_max_edge_length_m,
+            EdgeLengthMode::Plan2D,
+            trim_preserve_breaklines,
+            scope,
+        )
+        .map_err(|e| BakeSurfaceError::Failed(e.to_string()))?;
+        owned = Some(trimmed);
+    }
+
+    if !crop_polygons.is_empty() {
+        check_cancel("Crop Boundary")?;
+        report_prog(0.70, "Cropping TIN", "Clipping TIN to boundary polygons...");
+        let src = owned.as_ref().unwrap_or(base_tin);
+        let pre_bvh = FlatBvh::build(src);
+        let cropped = clip_tin_to_boundaries(src, &pre_bvh, crop_polygons, 1e-10)
+            .map_err(|e| BakeSurfaceError::Failed(e.to_string()))?;
+        owned = Some(cropped);
+    }
+
+    let tin = owned.unwrap_or_else(|| base_tin.clone());
+    if tin.triangles.is_empty() {
+        return Err(BakeSurfaceError::Failed(
+            "resulting baked surface has 0 triangles after trim/crop".to_string(),
+        ));
+    }
+    Ok(tin)
 }
 
 /// Shared surface baking pipeline:
@@ -2823,7 +3115,7 @@ pub(crate) fn bake_surface_payload(
 
     check_cancel("Triangulate")?;
     report_prog(0.35, "Triangulating", "Constructing TIN mesh...");
-    let mut tin = if !sanitized.mesh.triangles.is_empty() {
+    let base_tin = if !sanitized.mesh.triangles.is_empty() {
         TinMesh::from_raw_mesh(
             &sanitized.mesh,
             sanitize_cfg.snap_tolerance,
@@ -2844,40 +3136,15 @@ pub(crate) fn bake_surface_payload(
         )));
     };
 
-    if options.trim_max_edge_enabled
-        && options.trim_max_edge_length_m.is_finite()
-        && options.trim_max_edge_length_m > 0.0
-    {
-        check_cancel("Trim Long Edges")?;
-        report_prog(0.55, "Trimming Edges", "Filtering long bridge triangles...");
-        let scope = if options.trim_boundary_only {
-            EdgeTrimScope::BoundaryPeel
-        } else {
-            EdgeTrimScope::AllTriangles
-        };
-        tin = filter_max_edge_length_scoped(
-            &tin,
-            options.trim_max_edge_length_m,
-            EdgeLengthMode::Plan2D,
-            options.trim_preserve_breaklines,
-            scope,
-        )
-        .map_err(|e| BakeSurfaceError::Failed(e.to_string()))?;
-    }
-
-    if !options.crop_polygons.is_empty() {
-        check_cancel("Crop Boundary")?;
-        report_prog(0.70, "Cropping TIN", "Clipping TIN to boundary polygons...");
-        let pre_bvh = FlatBvh::build(&tin);
-        tin = clip_tin_to_boundaries(&tin, &pre_bvh, &options.crop_polygons, 1e-10)
-            .map_err(|e| BakeSurfaceError::Failed(e.to_string()))?;
-    }
-
-    if tin.triangles.is_empty() {
-        return Err(BakeSurfaceError::Failed(
-            "resulting baked surface has 0 triangles after trim/crop".to_string(),
-        ));
-    }
+    let tin = apply_trim_and_crop_to_tin(
+        &base_tin,
+        options.trim_max_edge_enabled,
+        options.trim_max_edge_length_m,
+        options.trim_preserve_breaklines,
+        options.trim_boundary_only,
+        &options.crop_polygons,
+        progress_ctx,
+    )?;
 
     check_cancel("Build BVH")?;
     report_prog(0.82, "Indexing", "Building spatial BVH...");

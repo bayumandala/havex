@@ -1,9 +1,10 @@
 use crate::worker::{
     aggregate_cut_fill_rows, aggregate_multi_seam_rows, aggregate_overdig_rows,
-    bake_surface_payload, detect_boundary_overlaps, load_raw_file, split_raw_data_by_layer,
-    ActiveJobStatus, BakeSurfaceError, BakeSurfaceOptions, BuildSurfaceSourcePayload,
-    CadLayerPayload, CutFillRowResult, ExportJobKind, ExternalTargetRef, JobOutcome, JobRequest,
-    JobResult, MultiSeamRowResult, NamedBoundaryInput, OverdigRowResult, OwnedSeamSectionInput,
+    apply_trim_and_crop_to_tin, bake_surface_payload, build_base_tin_from_source,
+    detect_boundary_overlaps, load_raw_file, split_raw_data_by_layer, ActiveJobStatus,
+    BakeSurfaceError, BakeSurfaceOptions, BuildSurfaceSourcePayload, CadLayerPayload,
+    CutFillRowResult, ExportJobKind, ExternalTargetRef, JobOutcome, JobRequest, JobResult,
+    MultiSeamRowResult, NamedBoundaryInput, OverdigRowResult, OwnedSeamSectionInput,
     OwnedSeamSrInput, OwnedSurfaceSectionInput, WorkerManager,
 };
 use havex_domain::{
@@ -25,14 +26,14 @@ use havex_geom::{
 };
 use havex_io::{
     compute_file_fingerprint, compute_file_sha256, default_gps_presets_path,
-    delete_surface_from_hvxsfc, detect_project_folder, ensure_export_dir,
+    delete_layer_from_hvxgrp, delete_surface_from_hvxsfc, detect_project_folder, ensure_export_dir,
     extract_boundary_features_with_mode, index_dgn_file, inspect_dgn_file, inspect_dxf_layers,
     inspect_hvxgrp_file, inspect_hvxsfc_file, lineweight_mm_to_px, list_project_workspace_entries,
     load_gps_presets, partition_raw_import_for_hvxgrp, read_dgn_file, read_dgn_layer_from_index,
     read_hvxgrp_layer_by_name, read_hvxsfc_surface_by_name, rename_surface_in_hvxsfc,
     resolve_asset_path, resolve_project_dir_from_path, sanitize_raw_data, save_gps_presets,
-    upsert_layers_into_hvxgrp, AdoptTargetFolder, BoundaryHoleMode, ContourDxfMode, DgnFileIndex,
-    DgnFileSummary, DgnLayerIndex, DgnLayerSummary, DgnReadOptions, DgnRecordSlice,
+    save_project, upsert_layers_into_hvxgrp, AdoptTargetFolder, BoundaryHoleMode, ContourDxfMode,
+    DgnFileIndex, DgnFileSummary, DgnLayerIndex, DgnLayerSummary, DgnReadOptions, DgnRecordSlice,
     DiagnosticReport, DxfLayerSummary, DxfReadOptions, ExportCategory, FileFingerprint,
     HvxGeometry, HvxGrpIndex, HvxGrpLayerEntry, HvxGrpLayerInput, HvxSfcIndex, HvxSfcSurfaceEntry,
     IoError, LayerConflictPolicy, LineTypePattern, ProjectBundle, ProjectFsEntry, ProjectOpenKind,
@@ -44,13 +45,13 @@ use havex_render::{
     build_boundary_lines, build_breakline_lines, build_contour_lines, build_spatial_chunks,
     build_wireframe_lines, compute_project_origin, Camera64, ChunkBuildOptions, ColorMode,
     FrameRenderStats, LineGeometry, LineKind, LineLayerManager, LineStyle, MeshLayerManager,
-    PointGeometry, PointLayerManager, RenderError, ShadingMode, DEFAULT_LINE_WIDTH_PX,
-    MIN_CAMERA_DISTANCE,
+    PointGeometry, PointLayerManager, RenderError, ShadingMode, SpatialChunk,
+    DEFAULT_LINE_WIDTH_PX, MIN_CAMERA_DISTANCE,
 };
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
 /// Internal layer ID used in `LineLayerManager` for the 3D measurement overlay segment.
@@ -61,6 +62,9 @@ pub const SECTION_LINE_OVERLAY_ID: &str = "__havex_section_line__";
 
 /// Internal layer ID used in `LineLayerManager` for the focused diagnostic issue 3D crosshair.
 pub const ISSUE_MARKER_OVERLAY_ID: &str = "__havex_issue_marker__";
+
+/// Internal layer ID used in `MeshLayerManager` and `LineLayerManager` for the Build TIN live 3D preview.
+pub const BUILD_TIN_PREVIEW_LAYER_ID: &str = "__havex_build_tin_preview__";
 
 /// When importing more than this many `.dgn` layers at once, keep them Cold (`visible = false`,
 /// `raw_data = None`) until toggled visible to minimize RAM usage.
@@ -401,6 +405,8 @@ pub struct OverdigDisplayResult {
 pub struct PlanReviewOverlaySelection {
     pub boundary_layer_id: String,
     pub enabled: bool,
+    /// Custom display name exported to Havvr Android & `rainbow_contour_map.png` (falls back to layer name when empty).
+    pub custom_name: String,
     pub color_hex: String,
     pub dash: OverlayDashStyle,
 }
@@ -414,7 +420,82 @@ pub struct PlanReviewExtraSurfaceSelection {
     pub dash: OverlayDashStyle,
 }
 
-/// UI state for the 4th tab `Plan Review` inside `panels/volume_panel.rs`.
+/// Active sub-tab inside the `Export to Havvr` dock panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ExportHavvrTab {
+    #[default]
+    PlanReview,
+    Export2D,
+    Export3D,
+}
+
+/// Tracks a TIN surface selected for standalone Havvr 3D package export.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Havvr3dSurfaceSelection {
+    pub surface_layer_id: String,
+    pub enabled: bool,
+    pub custom_name: String,
+    pub color_hex: String,
+    pub dash: OverlayDashStyle,
+}
+
+/// UI state for the `2D Export` sub-tab inside `Export to Havvr`.
+#[derive(Debug, Clone)]
+pub struct Havvr2dExportUiState {
+    pub title: String,
+    pub layers: Vec<PlanReviewOverlaySelection>,
+    pub include_gps: bool,
+    pub selected_gps_preset: Option<String>,
+    pub last_export_info: Option<String>,
+    pub last_export_date_seq: Option<(String, u32)>,
+}
+
+impl Default for Havvr2dExportUiState {
+    fn default() -> Self {
+        Self {
+            title: "Export 2D".to_string(),
+            layers: Vec::new(),
+            include_gps: false,
+            selected_gps_preset: None,
+            last_export_info: None,
+            last_export_date_seq: None,
+        }
+    }
+}
+
+/// UI state for the `3D Export` sub-tab inside `Export to Havvr`.
+#[derive(Debug, Clone)]
+pub struct Havvr3dExportUiState {
+    pub title: String,
+    pub surfaces: Vec<Havvr3dSurfaceSelection>,
+    pub include_gps: bool,
+    pub selected_gps_preset: Option<String>,
+    pub last_export_info: Option<String>,
+    pub last_export_date_seq: Option<(String, u32)>,
+}
+
+impl Default for Havvr3dExportUiState {
+    fn default() -> Self {
+        Self {
+            title: "Export 3D".to_string(),
+            surfaces: Vec::new(),
+            include_gps: false,
+            selected_gps_preset: None,
+            last_export_info: None,
+            last_export_date_seq: None,
+        }
+    }
+}
+
+/// UI state for the `Export to Havvr` dock panel.
+#[derive(Debug, Clone, Default)]
+pub struct ExportHavvrUiState {
+    pub active_tab: ExportHavvrTab,
+    pub export_2d: Havvr2dExportUiState,
+    pub export_3d: Havvr3dExportUiState,
+}
+
+/// UI state for the `Plan Review` sub-tab inside `panels/export_havvr.rs`.
 #[derive(Debug, Clone)]
 pub struct PlanReviewUiState {
     pub mode: PlanReviewMode,
@@ -1666,7 +1747,128 @@ pub struct BuildTinDialogState {
     /// `None` = all polygons in the selected boundary layer; `Some(fid)` = specific polygon feature.
     pub crop_feature_id: Option<u32>,
     pub crop_picked_polygons: Vec<(String, u32)>,
+    pub preview_enabled: bool,
+    pub preview_wireframe: bool,
     pub error: Option<String>,
+}
+
+/// Live preview computation status for the active `build_tin_dialog`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub enum BuildTinPreviewStatus {
+    #[default]
+    Idle,
+    Computing,
+    Ready {
+        triangle_count: usize,
+        vertex_count: usize,
+        area_2d_m2: f64,
+        base_triangle_count: usize,
+        elapsed_ms: f64,
+    },
+    Error(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BuildTinPreviewKey {
+    trim_max_edge_enabled: bool,
+    trim_max_edge_length_bits: u64,
+    trim_preserve_breaklines: bool,
+    trim_boundary_only: bool,
+    crop_enabled: bool,
+    crop_mode: BuildSurfaceCropMode,
+    crop_boundary_layer_id: Option<String>,
+    crop_feature_id: Option<u32>,
+    crop_picked_polygons: Vec<(String, u32)>,
+}
+
+impl BuildTinPreviewKey {
+    fn from_dialog(dialog: &BuildTinDialogState) -> Self {
+        let (trim_len_bits, trim_preserve, trim_boundary_only) = if dialog.trim_max_edge_enabled {
+            (
+                dialog.trim_max_edge_length_m.to_bits(),
+                dialog.trim_preserve_breaklines,
+                dialog.trim_boundary_only,
+            )
+        } else {
+            (0, false, false)
+        };
+        let (crop_mode, crop_bnd_id, crop_feat_id, crop_picked) = if dialog.crop_enabled {
+            (
+                dialog.crop_mode,
+                dialog.crop_boundary_layer_id.clone(),
+                dialog.crop_feature_id,
+                dialog.crop_picked_polygons.clone(),
+            )
+        } else {
+            (BuildSurfaceCropMode::OwnPolygon, None, None, Vec::new())
+        };
+        Self {
+            trim_max_edge_enabled: dialog.trim_max_edge_enabled,
+            trim_max_edge_length_bits: trim_len_bits,
+            trim_preserve_breaklines: trim_preserve,
+            trim_boundary_only,
+            crop_enabled: dialog.crop_enabled,
+            crop_mode,
+            crop_boundary_layer_id: crop_bnd_id,
+            crop_feature_id: crop_feat_id,
+            crop_picked_polygons: crop_picked,
+        }
+    }
+
+    fn differs_only_in_trim_length(&self, other: &Self) -> bool {
+        self.trim_max_edge_enabled
+            && other.trim_max_edge_enabled
+            && self.trim_max_edge_length_bits != other.trim_max_edge_length_bits
+            && self.trim_preserve_breaklines == other.trim_preserve_breaklines
+            && self.trim_boundary_only == other.trim_boundary_only
+            && self.crop_enabled == other.crop_enabled
+            && self.crop_mode == other.crop_mode
+            && self.crop_boundary_layer_id == other.crop_boundary_layer_id
+            && self.crop_feature_id == other.crop_feature_id
+            && self.crop_picked_polygons == other.crop_picked_polygons
+    }
+}
+
+struct BuildTinPreviewReadyPayload {
+    chunks: Vec<SpatialChunk>,
+    wireframe: LineGeometry,
+    used_origin: [f64; 3],
+    aabb: Aabb3,
+    triangle_count: usize,
+    vertex_count: usize,
+    area_2d_m2: f64,
+}
+
+struct BuildTinPreviewJobOutput {
+    generation: u64,
+    base_tin: Option<Arc<TinMesh>>,
+    base_triangle_count: usize,
+    result: Result<BuildTinPreviewReadyPayload, String>,
+    elapsed_ms: f64,
+}
+
+/// Cached base TIN and non-blocking background worker state for the Build TIN live 3D preview.
+#[derive(Default)]
+pub struct BuildTinPreviewState {
+    base_tin: Option<Arc<TinMesh>>,
+    base_triangle_count: usize,
+    last_key: Option<BuildTinPreviewKey>,
+    pending_key: Option<BuildTinPreviewKey>,
+    pending_since: Option<Instant>,
+    generation: u64,
+    in_flight: Option<std::sync::mpsc::Receiver<BuildTinPreviewJobOutput>>,
+    pub status: BuildTinPreviewStatus,
+    last_color: Option<[f32; 4]>,
+    last_wireframe: Option<bool>,
+    last_hidden_for_pick: bool,
+}
+
+impl BuildTinPreviewState {
+    /// Returns `true` when the base TIN triangulation is cached in memory.
+    #[inline]
+    pub fn has_cached_base_tin(&self) -> bool {
+        self.base_tin.is_some()
+    }
 }
 
 /// Modal state for choosing or creating a target `.hvxgrp` CAD group when importing `.dxf` file(s).
@@ -1766,6 +1968,40 @@ pub struct DgnConflictModalState {
     pub message: String,
 }
 
+/// Target item awaiting destructive deletion confirmation on disk (internal `.hvxgrp` / `.hvxsfc` only).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeleteConfirmTarget {
+    CadGroup {
+        group_name: String,
+        file_path: Option<PathBuf>,
+        layer_count: usize,
+    },
+    CadLayer {
+        boundary_id: String,
+        layer_name: String,
+        file_path: PathBuf,
+    },
+    SurfaceGroup {
+        group_name: String,
+        file_path: Option<PathBuf>,
+        surface_count: usize,
+    },
+    Surface {
+        surface_id: String,
+        surface_name: String,
+        file_path: PathBuf,
+    },
+}
+
+/// Modal state requiring explicit confirmation before deleting a project container file or entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeleteConfirmModalState {
+    pub target: DeleteConfirmTarget,
+}
+
+/// Default debounce window (milliseconds) for background live-saving of `.havex/project.json`.
+pub const DEFAULT_LIVE_SAVE_DEBOUNCE_MS: u64 = 600;
+
 /// Root application state decoupled from `eframe`/`egui` windowing so all core logic is unit-testable.
 pub struct AppState {
     pub project_name: String,
@@ -1824,6 +2060,7 @@ pub struct AppState {
     pub section: SectionUiState,
     pub batch_section: BatchSectionUiState,
     pub volume: VolumePanelState,
+    pub export_havvr: ExportHavvrUiState,
     pub gps_calibration: GpsCalibrationUiState,
     pub last_import_report: Option<DiagnosticReport>,
     pub diagnostics: DiagnosticsUiState,
@@ -1831,6 +2068,7 @@ pub struct AppState {
     pub dxf_import_group_dialog: Option<DxfImportGroupDialogState>,
     pub group_dialog: Option<GroupDialogState>,
     pub build_tin_dialog: Option<BuildTinDialogState>,
+    pub build_tin_preview: BuildTinPreviewState,
     pub project_settings_dialog: Option<ProjectSettingsDialogState>,
     pub init_project_modal: Option<InitProjectModalState>,
     pub adopt_asset_modal: Option<AdoptAssetModalState>,
@@ -1838,6 +2076,10 @@ pub struct AppState {
     pub convert_dgn_modal: Option<ConvertDgnToHvxgrpModalState>,
     pub readonly_save_modal: Option<ReadOnlySaveModalState>,
     pub dgn_conflict_modal: Option<DgnConflictModalState>,
+    pub delete_confirm_modal: Option<DeleteConfirmModalState>,
+    pub live_save_dirty: bool,
+    live_save_last_change: Option<Instant>,
+    pub live_save_debounce_ms: u64,
     pending_dxf_import_queue: VecDeque<(PathBuf, String)>,
     pub worker: WorkerManager,
     pub active_job: Option<ActiveJobStatus>,
@@ -1918,6 +2160,7 @@ impl AppState {
             section: SectionUiState::default(),
             batch_section: BatchSectionUiState::default(),
             volume: VolumePanelState::default(),
+            export_havvr: ExportHavvrUiState::default(),
             gps_calibration: GpsCalibrationUiState::load_default(),
             last_import_report: None,
             diagnostics: DiagnosticsUiState::default(),
@@ -1925,6 +2168,7 @@ impl AppState {
             dxf_import_group_dialog: None,
             group_dialog: None,
             build_tin_dialog: None,
+            build_tin_preview: BuildTinPreviewState::default(),
             project_settings_dialog: None,
             init_project_modal: None,
             adopt_asset_modal: None,
@@ -1932,6 +2176,10 @@ impl AppState {
             convert_dgn_modal: None,
             readonly_save_modal: None,
             dgn_conflict_modal: None,
+            delete_confirm_modal: None,
+            live_save_dirty: false,
+            live_save_last_change: None,
+            live_save_debounce_ms: DEFAULT_LIVE_SAVE_DEBOUNCE_MS,
             pending_dxf_import_queue: VecDeque::new(),
             worker: WorkerManager::new(),
             active_job: None,
@@ -3352,6 +3600,7 @@ impl AppState {
                 .map(|b| b.id.clone())
         };
 
+        self.clear_build_tin_preview();
         self.build_tin_dialog = Some(BuildTinDialogState {
             source: BuildSurfaceDialogSource::CadLayer {
                 cad_layer_id: cad_layer_id.to_string(),
@@ -3372,6 +3621,8 @@ impl AppState {
             crop_boundary_layer_id: default_crop_bnd,
             crop_feature_id: None,
             crop_picked_polygons: Vec::new(),
+            preview_enabled: true,
+            preview_wireframe: true,
             error: None,
         });
         Ok(())
@@ -3398,6 +3649,7 @@ impl AppState {
             .find(|b| !b.features.is_empty())
             .map(|b| b.id.clone());
 
+        self.clear_build_tin_preview();
         self.build_tin_dialog = Some(BuildTinDialogState {
             source: BuildSurfaceDialogSource::ExternalFile { path },
             selected_group,
@@ -3415,8 +3667,504 @@ impl AppState {
             crop_boundary_layer_id: default_crop_bnd,
             crop_feature_id: None,
             crop_picked_polygons: Vec::new(),
+            preview_enabled: true,
+            preview_wireframe: true,
             error: None,
         });
+    }
+
+    /// Close the Build TIN / Import Surface modal and release any live 3D preview resources.
+    pub fn close_build_tin_dialog(&mut self) {
+        self.build_tin_dialog = None;
+        self.clear_build_tin_preview();
+    }
+
+    /// Remove the Build TIN live preview mesh/wireframe from GPU managers and free the cached base TIN.
+    pub fn clear_build_tin_preview(&mut self) {
+        self.build_tin_preview.generation = self.build_tin_preview.generation.wrapping_add(1);
+        self.build_tin_preview.base_tin = None;
+        self.build_tin_preview.base_triangle_count = 0;
+        self.build_tin_preview.last_key = None;
+        self.build_tin_preview.pending_key = None;
+        self.build_tin_preview.pending_since = None;
+        self.build_tin_preview.in_flight = None;
+        self.build_tin_preview.status = BuildTinPreviewStatus::Idle;
+        self.build_tin_preview.last_color = None;
+        self.build_tin_preview.last_wireframe = None;
+        self.build_tin_preview.last_hidden_for_pick = false;
+        self.mesh_manager.remove_layer(BUILD_TIN_PREVIEW_LAYER_ID);
+        self.line_manager
+            .remove_layer_overlays(BUILD_TIN_PREVIEW_LAYER_ID);
+    }
+
+    fn hide_build_tin_preview_layers(&mut self) {
+        self.mesh_manager.remove_layer(BUILD_TIN_PREVIEW_LAYER_ID);
+        self.line_manager
+            .remove_layer_overlays(BUILD_TIN_PREVIEW_LAYER_ID);
+        self.build_tin_preview.last_color = None;
+        self.build_tin_preview.last_wireframe = None;
+    }
+
+    fn collect_dialog_source_payload(
+        &mut self,
+        source: &BuildSurfaceDialogSource,
+    ) -> Result<BuildSurfaceSourcePayload, AppError> {
+        match source {
+            BuildSurfaceDialogSource::CadLayer {
+                cad_layer_id,
+                source_layer_name,
+            } => {
+                self.hydrate_cad_layer(cad_layer_id)?;
+                let bnd = self
+                    .boundaries
+                    .iter()
+                    .find(|b| b.id == *cad_layer_id)
+                    .ok_or_else(|| AppError::LayerNotFound(cad_layer_id.clone()))?;
+                let raw = bnd
+                    .raw_data
+                    .clone()
+                    .ok_or_else(|| AppError::NoGeometryInFile(bnd.name.clone()))?;
+                let source_sha256 = bnd
+                    .audit_recipe
+                    .as_ref()
+                    .and_then(|r| r.source_sha256.clone());
+                Ok(BuildSurfaceSourcePayload::CadLayer {
+                    cad_layer_id: cad_layer_id.clone(),
+                    source_layer_name: source_layer_name.clone(),
+                    raw,
+                    source_path: bnd.source_path.clone(),
+                    source_sha256,
+                })
+            }
+            BuildSurfaceDialogSource::ExternalFile { path } => {
+                Ok(BuildSurfaceSourcePayload::ExternalFile { path: path.clone() })
+            }
+        }
+    }
+
+    fn apply_build_tin_preview_ready(
+        &mut self,
+        payload: BuildTinPreviewReadyPayload,
+        solid_color: [f32; 4],
+        show_wireframe: bool,
+        hidden_for_pick: bool,
+        elapsed_ms: f64,
+        viewport_aspect: f64,
+    ) {
+        let had_origin = self.project_origin.is_some();
+        if !had_origin {
+            self.project_origin = Some(payload.used_origin);
+            self.camera.project_origin = payload.used_origin;
+            if self.surfaces.is_empty() && self.boundaries.is_empty() {
+                let _ = self
+                    .camera
+                    .fit_to_bounds(payload.aabb, viewport_aspect.max(0.1));
+            }
+        }
+        let origin_z = self.project_origin.unwrap_or(payload.used_origin)[2];
+        let visible = !hidden_for_pick;
+
+        self.mesh_manager.upsert_layer(
+            BUILD_TIN_PREVIEW_LAYER_ID,
+            payload.chunks,
+            origin_z,
+            visible,
+            ColorMode::Solid(solid_color),
+            ShadingMode::Flat,
+        );
+        self.mesh_manager
+            .set_draw_order(BUILD_TIN_PREVIEW_LAYER_ID, 10_000);
+
+        self.line_manager.upsert_overlay(
+            BUILD_TIN_PREVIEW_LAYER_ID,
+            LineKind::Wireframe,
+            payload.wireframe,
+            visible && show_wireframe,
+        );
+        self.line_manager
+            .set_layer_draw_order(BUILD_TIN_PREVIEW_LAYER_ID, 10_001);
+
+        self.build_tin_preview.last_color = Some(solid_color);
+        self.build_tin_preview.last_wireframe = Some(show_wireframe);
+        self.build_tin_preview.last_hidden_for_pick = hidden_for_pick;
+        self.build_tin_preview.status = BuildTinPreviewStatus::Ready {
+            triangle_count: payload.triangle_count,
+            vertex_count: payload.vertex_count,
+            area_2d_m2: payload.area_2d_m2,
+            base_triangle_count: self.build_tin_preview.base_triangle_count,
+            elapsed_ms,
+        };
+    }
+
+    fn build_preview_payload_from_tin(
+        preview_tin: &TinMesh,
+        origin: [f64; 3],
+    ) -> Result<BuildTinPreviewReadyPayload, String> {
+        let chunks = build_spatial_chunks(preview_tin, None, &ChunkBuildOptions::new(origin))
+            .map_err(|e| e.to_string())?;
+        let wireframe = build_wireframe_lines(preview_tin, origin, [0.12, 0.14, 0.18, 0.85]);
+        let aabb = preview_tin.aabb;
+        Ok(BuildTinPreviewReadyPayload {
+            chunks,
+            wireframe,
+            used_origin: origin,
+            aabb,
+            triangle_count: preview_tin.triangles.len(),
+            vertex_count: preview_tin.vertices.len(),
+            area_2d_m2: preview_tin.area_2d(),
+        })
+    }
+
+    fn dispatch_build_tin_preview(
+        &mut self,
+        dialog: &BuildTinDialogState,
+        key: BuildTinPreviewKey,
+    ) {
+        self.build_tin_preview.last_key = Some(key);
+        self.build_tin_preview.pending_key = None;
+        self.build_tin_preview.pending_since = None;
+
+        if dialog.trim_max_edge_enabled
+            && (!dialog.trim_max_edge_length_m.is_finite() || dialog.trim_max_edge_length_m <= 0.0)
+        {
+            self.build_tin_preview.generation = self.build_tin_preview.generation.wrapping_add(1);
+            self.build_tin_preview.in_flight = None;
+            self.hide_build_tin_preview_layers();
+            self.build_tin_preview.status =
+                BuildTinPreviewStatus::Error("Max edge length must be finite and > 0".to_string());
+            return;
+        }
+
+        let crop_polygons = match self.collect_dialog_crop_polygons(dialog) {
+            Ok(polys) => polys,
+            Err(err) => {
+                self.build_tin_preview.generation =
+                    self.build_tin_preview.generation.wrapping_add(1);
+                self.build_tin_preview.in_flight = None;
+                self.hide_build_tin_preview_layers();
+                self.build_tin_preview.status = BuildTinPreviewStatus::Error(err.to_string());
+                return;
+            }
+        };
+
+        let cached_base = self.build_tin_preview.base_tin.clone();
+        let source_payload = if cached_base.is_none() {
+            match self.collect_dialog_source_payload(&dialog.source) {
+                Ok(src) => Some(src),
+                Err(err) => {
+                    self.build_tin_preview.generation =
+                        self.build_tin_preview.generation.wrapping_add(1);
+                    self.build_tin_preview.in_flight = None;
+                    self.hide_build_tin_preview_layers();
+                    self.build_tin_preview.status = BuildTinPreviewStatus::Error(err.to_string());
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+
+        self.build_tin_preview.generation = self.build_tin_preview.generation.wrapping_add(1);
+        let gen = self.build_tin_preview.generation;
+        let surface_name = dialog.surface_name.clone();
+        let trim_enabled = dialog.trim_max_edge_enabled;
+        let trim_len = dialog.trim_max_edge_length_m;
+        let trim_preserve = dialog.trim_preserve_breaklines;
+        let trim_boundary_only = dialog.trim_boundary_only;
+        let project_origin = self.project_origin;
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.build_tin_preview.in_flight = Some(rx);
+        self.build_tin_preview.status = BuildTinPreviewStatus::Computing;
+
+        rayon::spawn(move || {
+            let started = Instant::now();
+            let (base_arc, newly_built_base) = match cached_base {
+                Some(b) => (b, None),
+                None => match source_payload {
+                    Some(src) => match build_base_tin_from_source(src, &surface_name) {
+                        Ok(tin) => {
+                            let arc = Arc::new(tin);
+                            (Arc::clone(&arc), Some(arc))
+                        }
+                        Err(msg) => {
+                            let _ = tx.send(BuildTinPreviewJobOutput {
+                                generation: gen,
+                                base_tin: None,
+                                base_triangle_count: 0,
+                                result: Err(msg),
+                                elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+                            });
+                            return;
+                        }
+                    },
+                    None => return,
+                },
+            };
+
+            let base_triangle_count = base_arc.triangles.len();
+            let result = apply_trim_and_crop_to_tin(
+                &base_arc,
+                trim_enabled,
+                trim_len,
+                trim_preserve,
+                trim_boundary_only,
+                &crop_polygons,
+                None,
+            )
+            .map_err(|e| match e {
+                BakeSurfaceError::Cancelled(s) => format!("cancelled: {s}"),
+                BakeSurfaceError::Failed(msg) => msg,
+            })
+            .and_then(|preview_tin| {
+                let origin =
+                    project_origin.unwrap_or_else(|| compute_project_origin(base_arc.aabb));
+                Self::build_preview_payload_from_tin(&preview_tin, origin)
+            });
+
+            let _ = tx.send(BuildTinPreviewJobOutput {
+                generation: gen,
+                base_tin: newly_built_base,
+                base_triangle_count,
+                result,
+                elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+            });
+        });
+    }
+
+    /// Poll and synchronize the live 3D TIN preview while `build_tin_dialog` is open.
+    /// Non-blocking: runs base triangulation + trim/crop on `rayon` and updates GPU layers on completion.
+    pub fn poll_build_tin_preview(&mut self, viewport_aspect: f64) {
+        let Some(dialog) = self.build_tin_dialog.clone() else {
+            if self.build_tin_preview.base_tin.is_some()
+                || self.build_tin_preview.in_flight.is_some()
+                || self.mesh_manager.get(BUILD_TIN_PREVIEW_LAYER_ID).is_some()
+            {
+                self.clear_build_tin_preview();
+            }
+            return;
+        };
+
+        let hidden_for_pick = matches!(
+            self.interaction_mode,
+            InteractionMode::PickSurfaceCropBoundary { .. }
+        );
+
+        // 1. Poll any in-flight background preview job.
+        let received = match self.build_tin_preview.in_flight.as_ref() {
+            Some(rx) => match rx.try_recv() {
+                Ok(out) => Some(Ok(out)),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Err(())),
+            },
+            None => None,
+        };
+        if let Some(res) = received {
+            self.build_tin_preview.in_flight = None;
+            if let Ok(output) = res {
+                if output.generation == self.build_tin_preview.generation {
+                    if let Some(bt) = output.base_tin {
+                        self.build_tin_preview.base_tin = Some(bt);
+                        self.build_tin_preview.base_triangle_count = output.base_triangle_count;
+                    }
+                    if dialog.preview_enabled {
+                        match output.result {
+                            Ok(payload) => {
+                                self.apply_build_tin_preview_ready(
+                                    payload,
+                                    dialog.solid_color,
+                                    dialog.preview_wireframe,
+                                    hidden_for_pick,
+                                    output.elapsed_ms,
+                                    viewport_aspect,
+                                );
+                            }
+                            Err(msg) => {
+                                self.hide_build_tin_preview_layers();
+                                self.build_tin_preview.status = BuildTinPreviewStatus::Error(msg);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. If user disabled Live Preview, hide preview layers and stop scheduling work.
+        if !dialog.preview_enabled {
+            if self.mesh_manager.get(BUILD_TIN_PREVIEW_LAYER_ID).is_some()
+                || self.build_tin_preview.last_key.is_some()
+                || self.build_tin_preview.in_flight.is_some()
+            {
+                self.build_tin_preview.generation =
+                    self.build_tin_preview.generation.wrapping_add(1);
+                self.build_tin_preview.in_flight = None;
+                self.build_tin_preview.last_key = None;
+                self.build_tin_preview.pending_key = None;
+                self.build_tin_preview.pending_since = None;
+                self.build_tin_preview.status = BuildTinPreviewStatus::Idle;
+                self.hide_build_tin_preview_layers();
+            }
+            return;
+        }
+
+        // 3. Hide preview mesh while picking crop polygons in 3D so CAD boundaries stay unobstructed.
+        if hidden_for_pick != self.build_tin_preview.last_hidden_for_pick {
+            let visible = !hidden_for_pick;
+            let _ = self
+                .mesh_manager
+                .set_visibility(BUILD_TIN_PREVIEW_LAYER_ID, visible);
+            let _ = self.line_manager.set_visibility(
+                BUILD_TIN_PREVIEW_LAYER_ID,
+                LineKind::Wireframe,
+                visible && dialog.preview_wireframe,
+            );
+            self.build_tin_preview.last_hidden_for_pick = hidden_for_pick;
+        }
+        if hidden_for_pick {
+            return;
+        }
+
+        // 4. Instantaneous style-only updates (color & wireframe toggle) without geometry rebuild.
+        if self.build_tin_preview.last_color != Some(dialog.solid_color)
+            && self
+                .mesh_manager
+                .set_style(
+                    BUILD_TIN_PREVIEW_LAYER_ID,
+                    ColorMode::Solid(dialog.solid_color),
+                    ShadingMode::Flat,
+                )
+                .is_ok()
+        {
+            self.build_tin_preview.last_color = Some(dialog.solid_color);
+        }
+        if self.build_tin_preview.last_wireframe != Some(dialog.preview_wireframe)
+            && self
+                .line_manager
+                .set_visibility(
+                    BUILD_TIN_PREVIEW_LAYER_ID,
+                    LineKind::Wireframe,
+                    dialog.preview_wireframe,
+                )
+                .is_ok()
+        {
+            self.build_tin_preview.last_wireframe = Some(dialog.preview_wireframe);
+        }
+
+        // 5. Schedule geometry preview update when trim/crop options change.
+        let key = BuildTinPreviewKey::from_dialog(&dialog);
+        let needs_update = self.build_tin_preview.last_key.as_ref() != Some(&key);
+        if needs_update {
+            let should_debounce = self
+                .build_tin_preview
+                .last_key
+                .as_ref()
+                .is_some_and(|prev| prev.differs_only_in_trim_length(&key));
+            if should_debounce {
+                if self.build_tin_preview.pending_key.as_ref() != Some(&key) {
+                    self.build_tin_preview.pending_key = Some(key);
+                    self.build_tin_preview.pending_since = Some(Instant::now());
+                }
+            } else {
+                self.dispatch_build_tin_preview(&dialog, key);
+                return;
+            }
+        }
+
+        if let (Some(pending_key), Some(since)) = (
+            self.build_tin_preview.pending_key.clone(),
+            self.build_tin_preview.pending_since,
+        ) {
+            if since.elapsed().as_millis() >= 100 {
+                self.dispatch_build_tin_preview(&dialog, pending_key);
+            }
+        }
+    }
+
+    /// Synchronous helper to compute and apply the Build TIN live preview immediately.
+    /// Useful for deterministic tests without waiting on background threads.
+    pub fn refresh_build_tin_preview_sync(&mut self) -> Result<(), AppError> {
+        let Some(dialog) = self.build_tin_dialog.clone() else {
+            self.clear_build_tin_preview();
+            return Ok(());
+        };
+        if !dialog.preview_enabled {
+            self.hide_build_tin_preview_layers();
+            self.build_tin_preview.last_key = None;
+            self.build_tin_preview.status = BuildTinPreviewStatus::Idle;
+            return Ok(());
+        }
+
+        let started = Instant::now();
+        let key = BuildTinPreviewKey::from_dialog(&dialog);
+        self.build_tin_preview.last_key = Some(key);
+
+        if dialog.trim_max_edge_enabled
+            && (!dialog.trim_max_edge_length_m.is_finite() || dialog.trim_max_edge_length_m <= 0.0)
+        {
+            let msg = "Max edge length must be finite and > 0".to_string();
+            self.hide_build_tin_preview_layers();
+            self.build_tin_preview.status = BuildTinPreviewStatus::Error(msg.clone());
+            return Err(AppError::InvalidParameter(msg));
+        }
+
+        let crop_polygons = match self.collect_dialog_crop_polygons(&dialog) {
+            Ok(polys) => polys,
+            Err(err) => {
+                self.hide_build_tin_preview_layers();
+                self.build_tin_preview.status = BuildTinPreviewStatus::Error(err.to_string());
+                return Err(err);
+            }
+        };
+
+        let base_arc = if let Some(b) = self.build_tin_preview.base_tin.clone() {
+            b
+        } else {
+            let src = self.collect_dialog_source_payload(&dialog.source)?;
+            let tin = build_base_tin_from_source(src, &dialog.surface_name)
+                .map_err(AppError::InvalidParameter)?;
+            let arc = Arc::new(tin);
+            self.build_tin_preview.base_triangle_count = arc.triangles.len();
+            self.build_tin_preview.base_tin = Some(Arc::clone(&arc));
+            arc
+        };
+
+        let preview_tin = apply_trim_and_crop_to_tin(
+            &base_arc,
+            dialog.trim_max_edge_enabled,
+            dialog.trim_max_edge_length_m,
+            dialog.trim_preserve_breaklines,
+            dialog.trim_boundary_only,
+            &crop_polygons,
+            None,
+        )
+        .map_err(|e| {
+            let msg = match e {
+                BakeSurfaceError::Cancelled(s) => format!("cancelled: {s}"),
+                BakeSurfaceError::Failed(m) => m,
+            };
+            self.hide_build_tin_preview_layers();
+            self.build_tin_preview.status = BuildTinPreviewStatus::Error(msg.clone());
+            AppError::InvalidParameter(msg)
+        })?;
+
+        let origin = self
+            .project_origin
+            .unwrap_or_else(|| compute_project_origin(base_arc.aabb));
+        let payload = Self::build_preview_payload_from_tin(&preview_tin, origin)
+            .map_err(AppError::InvalidParameter)?;
+        let hidden_for_pick = matches!(
+            self.interaction_mode,
+            InteractionMode::PickSurfaceCropBoundary { .. }
+        );
+        self.apply_build_tin_preview_ready(
+            payload,
+            dialog.solid_color,
+            dialog.preview_wireframe,
+            hidden_for_pick,
+            started.elapsed().as_secs_f64() * 1000.0,
+            16.0 / 9.0,
+        );
+        Ok(())
     }
 
     /// Collect the crop boundary polygons selected in `dialog` (hydrating CAD layers if needed).
@@ -3611,7 +4359,7 @@ impl AppState {
             },
         );
         self.active_job = Some(status);
-        self.build_tin_dialog = None;
+        self.close_build_tin_dialog();
         Ok(())
     }
 
@@ -4102,10 +4850,12 @@ impl AppState {
         self.selected_tree_item = Some(SelectedTreeItem::CadFile(created.clone()));
         self.status_message = format!("Created CAD group '{created}'.");
         self.last_error = None;
+        self.mark_project_dirty();
         Ok(created)
     }
 
     /// Rename an existing CAD group and reassign all member layers to the new group name.
+    /// If backed by an internal `<project>/group/<old>.hvxgrp`, renames the container file on disk.
     pub fn rename_cad_group(&mut self, old_name: &str, new_name: &str) -> Result<String, AppError> {
         let trimmed = new_name.trim();
         if trimmed.is_empty() {
@@ -4130,6 +4880,47 @@ impl AppState {
         }
 
         let renamed = trimmed.to_string();
+        if let Some(old_path) = self.resolve_deletable_cad_group_hvxgrp(old_name) {
+            if let Some(parent) = old_path.parent() {
+                let new_file_name = if renamed.to_ascii_lowercase().ends_with(".hvxgrp") {
+                    renamed.clone()
+                } else {
+                    format!("{renamed}.hvxgrp")
+                };
+                let new_path = parent.join(new_file_name);
+                if normalize_path_key(&old_path) != normalize_path_key(&new_path) {
+                    if new_path.exists() {
+                        return Err(AppError::InvalidParameter(format!(
+                            "target group file '{}' already exists on disk",
+                            new_path.display()
+                        )));
+                    }
+                    std::fs::rename(&old_path, &new_path).map_err(IoError::Io)?;
+                    self.loaded_file_fingerprints.remove(&old_path);
+                    self.track_loaded_file_fingerprint(&new_path);
+                    let new_origin = self.classify_source_origin(&new_path);
+                    let old_key = normalize_path_key(&old_path);
+                    for bnd in &mut self.boundaries {
+                        if bnd.resolved_file_group() == old_name {
+                            if bnd
+                                .source_path
+                                .as_deref()
+                                .is_some_and(|p| normalize_path_key(p) == old_key)
+                            {
+                                bnd.source_path = Some(new_path.clone());
+                                bnd.source_origin = new_origin.clone();
+                            }
+                            if let Some(ref mut cold) = bnd.hvxgrp_cold_source {
+                                if normalize_path_key(&cold.path) == old_key {
+                                    cold.path = new_path.clone();
+                                }
+                            }
+                        }
+                    }
+                    self.refresh_workspace_entries_sync();
+                }
+            }
+        }
         if let Some(slot) = self.cad_groups.iter_mut().find(|g| g.as_str() == old_name) {
             *slot = renamed.clone();
         } else {
@@ -4148,6 +4939,7 @@ impl AppState {
         }
         self.status_message = format!("Renamed CAD group '{old_name}' to '{renamed}'.");
         self.last_error = None;
+        self.mark_project_dirty();
         Ok(renamed)
     }
 
@@ -4173,10 +4965,12 @@ impl AppState {
         self.selected_tree_item = Some(SelectedTreeItem::SurfaceGroup(created.clone()));
         self.status_message = format!("Created surface group '{created}'.");
         self.last_error = None;
+        self.mark_project_dirty();
         Ok(created)
     }
 
     /// Rename an existing Surface group and reassign all member surfaces to the new group name.
+    /// If backed by an internal `<project>/surface/<old>.hvxsfc`, renames the container file on disk.
     pub fn rename_surface_group(
         &mut self,
         old_name: &str,
@@ -4205,6 +4999,47 @@ impl AppState {
         }
 
         let renamed = trimmed.to_string();
+        if let Some(old_path) = self.resolve_deletable_surface_group_hvxsfc(old_name) {
+            if let Some(parent) = old_path.parent() {
+                let new_file_name = if renamed.to_ascii_lowercase().ends_with(".hvxsfc") {
+                    renamed.clone()
+                } else {
+                    format!("{renamed}.hvxsfc")
+                };
+                let new_path = parent.join(new_file_name);
+                if normalize_path_key(&old_path) != normalize_path_key(&new_path) {
+                    if new_path.exists() {
+                        return Err(AppError::InvalidParameter(format!(
+                            "target surface group file '{}' already exists on disk",
+                            new_path.display()
+                        )));
+                    }
+                    std::fs::rename(&old_path, &new_path).map_err(IoError::Io)?;
+                    self.loaded_file_fingerprints.remove(&old_path);
+                    self.track_loaded_file_fingerprint(&new_path);
+                    let new_origin = self.classify_source_origin(&new_path);
+                    let old_key = normalize_path_key(&old_path);
+                    for surf in &mut self.surfaces {
+                        if surf.resolved_group_name() == old_name {
+                            if surf
+                                .source_path
+                                .as_deref()
+                                .is_some_and(|p| normalize_path_key(p) == old_key)
+                            {
+                                surf.source_path = Some(new_path.clone());
+                                surf.source_origin = new_origin.clone();
+                            }
+                            if let Some(ref mut cold) = surf.hvxsfc_cold_source {
+                                if normalize_path_key(&cold.path) == old_key {
+                                    cold.path = new_path.clone();
+                                }
+                            }
+                        }
+                    }
+                    self.refresh_workspace_entries_sync();
+                }
+            }
+        }
         if let Some(slot) = self
             .surface_groups
             .iter_mut()
@@ -4227,6 +5062,7 @@ impl AppState {
         }
         self.status_message = format!("Renamed surface group '{old_name}' to '{renamed}'.");
         self.last_error = None;
+        self.mark_project_dirty();
         Ok(renamed)
     }
 
@@ -4353,6 +5189,7 @@ impl AppState {
             self.point_manager
                 .upsert_layer(bnd.id.clone(), pt_geom, true);
         }
+        self.mark_project_dirty();
         Ok(())
     }
 
@@ -4484,6 +5321,7 @@ impl AppState {
         }
         self.status_message = format!("Unloaded surface '{}'.", removed.name);
         self.last_error = None;
+        self.mark_project_dirty();
         Ok(removed.name)
     }
 
@@ -4538,6 +5376,7 @@ impl AppState {
         }
         self.status_message = format!("Unloaded CAD layer '{}'.", removed.name);
         self.last_error = None;
+        self.mark_project_dirty();
         Ok(removed.name)
     }
 
@@ -4989,6 +5828,7 @@ impl AppState {
                 .line_manager
                 .set_visibility(layer_id, LineKind::ContourMinor, false);
             self.enforce_surface_warm_cache_budget();
+            self.mark_project_dirty();
             return Ok(());
         }
 
@@ -5187,6 +6027,7 @@ impl AppState {
                 .set_visibility(&surf.id, LineKind::ContourMinor, false)?;
         }
 
+        self.mark_project_dirty();
         Ok(())
     }
 
@@ -5254,6 +6095,7 @@ impl AppState {
             self.enforce_cad_warm_cache_budget();
         }
         self.sync_display_order();
+        self.mark_project_dirty();
         Ok(())
     }
 
@@ -6354,6 +7196,7 @@ impl AppState {
             .collect();
         self.section.active_line = Some(line);
         self.rebuild_section_line_overlay();
+        self.mark_project_dirty();
     }
 
     /// Clear active cross-section cut line, draft points, and 2D display data.
@@ -6365,6 +7208,7 @@ impl AppState {
         self.line_manager
             .remove_layer_overlays(SECTION_LINE_OVERLAY_ID);
         self.status_message = "Cleared cross-section cut line.".to_string();
+        self.mark_project_dirty();
     }
 
     /// Add an empty seam row to the Cross-Section 2D panel configuration.
@@ -7140,29 +7984,65 @@ impl AppState {
     // Plan Review (Cut-Only / Fill-Only + 2D Overlays + 3D Rainbow + Havvr Export)
     // -------------------------------------------------------------------------
 
+    fn sync_overlay_selection_list(
+        boundaries: &[BoundaryLayerState],
+        target: &mut Vec<PlanReviewOverlaySelection>,
+    ) {
+        let existing_ids: Vec<String> = boundaries.iter().map(|b| b.id.clone()).collect();
+        target.retain(|ov| existing_ids.iter().any(|id| id == &ov.boundary_layer_id));
+
+        for bnd in boundaries {
+            if !target.iter().any(|ov| ov.boundary_layer_id == bnd.id) {
+                target.push(PlanReviewOverlaySelection {
+                    boundary_layer_id: bnd.id.clone(),
+                    enabled: false,
+                    custom_name: bnd.name.clone(),
+                    color_hex: rgba_to_hex(bnd.color),
+                    dash: OverlayDashStyle::Solid,
+                });
+            }
+        }
+    }
+
     /// Keep `self.volume.plan_review.overlays` synchronized with current CAD/boundary layers.
     pub fn sync_plan_review_overlays(&mut self) {
-        let existing_ids: Vec<String> = self.boundaries.iter().map(|b| b.id.clone()).collect();
-        self.volume
-            .plan_review
-            .overlays
-            .retain(|ov| existing_ids.iter().any(|id| id == &ov.boundary_layer_id));
+        Self::sync_overlay_selection_list(&self.boundaries, &mut self.volume.plan_review.overlays);
+    }
 
-        for bnd in &self.boundaries {
+    /// Keep `self.export_havvr.export_2d.layers` synchronized with current CAD/boundary layers.
+    pub fn sync_havvr_2d_layers(&mut self) {
+        Self::sync_overlay_selection_list(
+            &self.boundaries,
+            &mut self.export_havvr.export_2d.layers,
+        );
+    }
+
+    /// Keep `self.export_havvr.export_3d.surfaces` synchronized with current TIN surface layers.
+    pub fn sync_havvr_3d_surfaces(&mut self) {
+        let existing_ids: Vec<String> = self.surfaces.iter().map(|s| s.id.clone()).collect();
+        self.export_havvr
+            .export_3d
+            .surfaces
+            .retain(|sel| existing_ids.iter().any(|id| id == &sel.surface_layer_id));
+
+        for surf in &self.surfaces {
             if !self
-                .volume
-                .plan_review
-                .overlays
+                .export_havvr
+                .export_3d
+                .surfaces
                 .iter()
-                .any(|ov| ov.boundary_layer_id == bnd.id)
+                .any(|sel| sel.surface_layer_id == surf.id)
             {
-                self.volume
-                    .plan_review
-                    .overlays
-                    .push(PlanReviewOverlaySelection {
-                        boundary_layer_id: bnd.id.clone(),
+                self.export_havvr
+                    .export_3d
+                    .surfaces
+                    .push(Havvr3dSurfaceSelection {
+                        surface_layer_id: surf.id.clone(),
                         enabled: false,
-                        color_hex: rgba_to_hex(bnd.color),
+                        custom_name: surf.name.clone(),
+                        color_hex: havex_io::ensure_contrast_hex_on_white(&rgba_to_hex(
+                            surf.solid_color,
+                        )),
                         dash: OverlayDashStyle::Solid,
                     });
             }
@@ -7180,7 +8060,37 @@ impl AppState {
             .filter(|ov| ov.enabled)
             .cloned()
             .collect();
+        self.extract_overlays_from_selections(selections)
+    }
 
+    /// Extract 2D vector paths (polylines/polygons only; standalone points are excluded)
+    /// for all checked standalone `2D Export` layers.
+    pub fn extract_havvr_2d_layers(&mut self) -> Vec<havex_io::Havvr2dLayerSpec> {
+        self.sync_havvr_2d_layers();
+        let selections: Vec<PlanReviewOverlaySelection> = self
+            .export_havvr
+            .export_2d
+            .layers
+            .iter()
+            .filter(|ov| ov.enabled)
+            .cloned()
+            .collect();
+        self.extract_overlays_from_selections(selections)
+            .into_iter()
+            .map(|ov| havex_io::Havvr2dLayerSpec {
+                name: ov.name,
+                color_hex: ov.color_hex,
+                dash: ov.dash,
+                paths: ov.paths,
+                points: Vec::new(),
+            })
+            .collect()
+    }
+
+    fn extract_overlays_from_selections(
+        &mut self,
+        selections: Vec<PlanReviewOverlaySelection>,
+    ) -> Vec<CustomOverlaySpec> {
         let mut out = Vec::new();
         for sel in selections {
             let needs_hydrate = self
@@ -7252,8 +8162,14 @@ impl AppState {
             }
 
             if !paths.is_empty() {
+                let trimmed = sel.custom_name.trim();
+                let export_name = if trimmed.is_empty() {
+                    bnd.name.clone()
+                } else {
+                    trimmed.to_string()
+                };
                 out.push(CustomOverlaySpec {
-                    name: bnd.name.clone(),
+                    name: export_name,
                     color_hex: sel.color_hex.clone(),
                     dash: sel.dash,
                     paths,
@@ -7261,6 +8177,108 @@ impl AppState {
             }
         }
         out
+    }
+
+    /// Extract multi-color 2D pit design lines (`Garis Desain`) for the selected Plan Review
+    /// design surface from its linked CAD layer(s) or source DXF file.
+    #[allow(clippy::type_complexity)]
+    pub fn extract_design_lines_for_plan_review(
+        &mut self,
+        design_id: &str,
+    ) -> (Vec<(Vec<[f64; 2]>, String)>, Option<PathBuf>) {
+        let mut matched_ids: Vec<String> = self
+            .boundaries
+            .iter()
+            .filter(|b| b.built_surface_id.as_deref() == Some(design_id))
+            .map(|b| b.id.clone())
+            .collect();
+
+        let surf_info = self.surfaces.iter().find(|s| s.id == design_id).map(|s| {
+            (
+                s.name.clone(),
+                s.source_path.clone(),
+                s.source_layer_name.clone(),
+            )
+        });
+
+        if matched_ids.is_empty() {
+            if let Some((surf_name, surf_path, surf_layer)) = &surf_info {
+                if let Some(sp) = surf_path {
+                    let by_path: Vec<(String, String)> = self
+                        .boundaries
+                        .iter()
+                        .filter(|b| b.source_path.as_deref() == Some(sp.as_path()))
+                        .map(|b| (b.id.clone(), b.name.clone()))
+                        .collect();
+                    if let Some(ln) = surf_layer.as_deref().filter(|s| !s.trim().is_empty()) {
+                        let narrowed: Vec<String> = by_path
+                            .iter()
+                            .filter(|(_, name)| name.eq_ignore_ascii_case(ln))
+                            .map(|(id, _)| id.clone())
+                            .collect();
+                        if !narrowed.is_empty() {
+                            matched_ids = narrowed;
+                        } else {
+                            matched_ids = by_path.into_iter().map(|(id, _)| id).collect();
+                        }
+                    } else {
+                        matched_ids = by_path.into_iter().map(|(id, _)| id).collect();
+                    }
+                }
+                if matched_ids.is_empty() {
+                    let target_name = surf_layer
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or(surf_name.as_str());
+                    matched_ids = self
+                        .boundaries
+                        .iter()
+                        .filter(|b| b.name.eq_ignore_ascii_case(target_name))
+                        .map(|b| b.id.clone())
+                        .collect();
+                }
+            }
+        }
+
+        let mut lines: Vec<(Vec<[f64; 2]>, String)> = Vec::new();
+        for id in &matched_ids {
+            let needs_hydrate = self
+                .boundaries
+                .iter()
+                .find(|b| b.id == *id)
+                .is_some_and(|b| {
+                    b.raw_data.is_none()
+                        && (b.cold_source.is_some() || b.hvxgrp_cold_source.is_some())
+                });
+            if needs_hydrate {
+                let _ = self.hydrate_cad_layer(id);
+            }
+            if let Some(bnd) = self.boundaries.iter().find(|b| b.id == *id) {
+                if let Some(ref raw) = bnd.raw_data {
+                    let fallback_hex = rgba_to_hex(bnd.color);
+                    lines.extend(havex_io::extract_colored_design_lines_from_raw(
+                        raw,
+                        &fallback_hex,
+                        bnd.use_entity_styles,
+                    ));
+                }
+            }
+        }
+
+        let fallback_dxf = if lines.is_empty() {
+            surf_info.and_then(|(_, sp, _)| {
+                sp.filter(|p| {
+                    p.is_file()
+                        && p.extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|e| e.eq_ignore_ascii_case("dxf"))
+                })
+            })
+        } else {
+            None
+        };
+
+        (lines, fallback_dxf)
     }
 
     /// Keep `self.volume.plan_review.extra_surfaces` synchronized with current TIN surface layers.
@@ -7316,17 +8334,149 @@ impl AppState {
         Ok(out)
     }
 
-    /// Resolve the active GPS calibration for Plan Review Havvr export when `include_gps` is enabled.
-    pub fn resolved_plan_review_gps(&self) -> Option<GeoRefCalibration> {
-        if !self.volume.plan_review.include_gps {
+    /// Resolve a GPS calibration preset when `include_gps` is enabled.
+    pub fn resolved_gps_for(
+        &self,
+        include_gps: bool,
+        selected_preset: &Option<String>,
+    ) -> Option<GeoRefCalibration> {
+        if !include_gps {
             return None;
         }
-        if let Some(ref name) = self.volume.plan_review.selected_gps_preset {
+        if let Some(ref name) = selected_preset {
             if let Some(entry) = self.gps_calibration.presets.get(name) {
                 return Some(entry.calibration.clone());
             }
         }
         self.gps_calibration.presets.active_calibration().cloned()
+    }
+
+    /// Resolve the active GPS calibration for Plan Review Havvr export when `include_gps` is enabled.
+    pub fn resolved_plan_review_gps(&self) -> Option<GeoRefCalibration> {
+        self.resolved_gps_for(
+            self.volume.plan_review.include_gps,
+            &self.volume.plan_review.selected_gps_preset,
+        )
+    }
+
+    /// Hydrate and collect all checked TIN surfaces for standalone Havvr 3D package export.
+    pub fn extract_havvr_3d_surfaces(
+        &mut self,
+    ) -> Result<Vec<crate::worker::Havvr3dSurfacePayload>, AppError> {
+        self.sync_havvr_3d_surfaces();
+        let selections: Vec<Havvr3dSurfaceSelection> = self
+            .export_havvr
+            .export_3d
+            .surfaces
+            .iter()
+            .filter(|sel| sel.enabled)
+            .cloned()
+            .collect();
+
+        let mut out = Vec::with_capacity(selections.len());
+        for sel in selections {
+            let group = self
+                .surfaces
+                .iter()
+                .find(|s| s.id == sel.surface_layer_id)
+                .map(|s| s.resolved_group_name())
+                .filter(|g| !g.trim().is_empty());
+            let (default_name, tin, _) = self.hydrated_surface_tin_bvh(&sel.surface_layer_id)?;
+            let trimmed = sel.custom_name.trim();
+            let export_name = if trimmed.is_empty() {
+                default_name
+            } else {
+                trimmed.to_string()
+            };
+            out.push(crate::worker::Havvr3dSurfacePayload {
+                name: export_name,
+                color_hex: sel.color_hex,
+                dash: sel.dash,
+                group,
+                tin,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Dispatch exporting checked 2D CAD/boundary layers as a standalone Havvr 2D ZIP package.
+    pub fn dispatch_export_havvr_2d_zip(&mut self, out_zip: PathBuf) -> Result<(), AppError> {
+        let layers = self.extract_havvr_2d_layers();
+        if layers.is_empty() {
+            return Err(AppError::InvalidParameter(
+                "centang minimal satu layer 2D yang memiliki geometri sebelum export".to_string(),
+            ));
+        }
+        let geo_ref = if self.export_havvr.export_2d.include_gps {
+            let cal = self
+                .resolved_gps_for(true, &self.export_havvr.export_2d.selected_gps_preset)
+                .ok_or_else(|| {
+                    AppError::InvalidParameter(
+                        "GPS Calibration aktif tetapi belum ada preset GPS tersimpan; buka Project Settings → GPS Calibration".to_string(),
+                    )
+                })?;
+            Some(cal)
+        } else {
+            None
+        };
+        let title = self.export_havvr.export_2d.title.clone();
+        if self.worker.is_busy() {
+            return Err(AppError::InvalidParameter(
+                "background worker sedang sibuk; tunggu selesai atau klik Cancel".to_string(),
+            ));
+        }
+        let status = self.worker.submit(
+            "Export Havvr 2D ZIP",
+            JobRequest::ExportHavvr2dZip {
+                out_zip,
+                title,
+                layers,
+                geo_ref,
+            },
+        );
+        self.active_job = Some(status);
+        self.status_message = "Exporting Havvr 2D ZIP in background...".to_string();
+        Ok(())
+    }
+
+    /// Dispatch exporting checked 3D TIN surfaces as a standalone Havvr 3D ZIP package.
+    pub fn dispatch_export_havvr_3d_zip(&mut self, out_zip: PathBuf) -> Result<(), AppError> {
+        let surfaces = self.extract_havvr_3d_surfaces()?;
+        if surfaces.is_empty() {
+            return Err(AppError::InvalidParameter(
+                "centang minimal satu surface TIN 3D sebelum export".to_string(),
+            ));
+        }
+        let geo_ref = if self.export_havvr.export_3d.include_gps {
+            let cal = self
+                .resolved_gps_for(true, &self.export_havvr.export_3d.selected_gps_preset)
+                .ok_or_else(|| {
+                    AppError::InvalidParameter(
+                        "GPS Calibration aktif tetapi belum ada preset GPS tersimpan; buka Project Settings → GPS Calibration".to_string(),
+                    )
+                })?;
+            Some(cal)
+        } else {
+            None
+        };
+        let title = self.export_havvr.export_3d.title.clone();
+        if self.worker.is_busy() {
+            return Err(AppError::InvalidParameter(
+                "background worker sedang sibuk; tunggu selesai atau klik Cancel".to_string(),
+            ));
+        }
+        let status = self.worker.submit(
+            "Export Havvr 3D ZIP",
+            JobRequest::ExportHavvr3dZip {
+                out_zip,
+                title,
+                surfaces,
+                geo_ref,
+            },
+        );
+        self.active_job = Some(status);
+        self.status_message = "Exporting Havvr 3D ZIP in background...".to_string();
+        Ok(())
     }
 
     /// Dispatch Exact 3-Surface TIN-to-TIN Plan Review calculation onto the background worker.
@@ -7466,6 +8616,8 @@ impl AppState {
                 Vec::new()
             };
 
+        let (design_lines, design_source_dxf) =
+            self.extract_design_lines_for_plan_review(&design_id);
         let custom_overlays = self.extract_custom_overlays_for_plan_review();
         let extra_section_surfaces = if include_viewer {
             self.extract_extra_surfaces_for_plan_review([
@@ -7517,6 +8669,8 @@ impl AppState {
                 contour_major_interval_m: md.contour_major_interval_m,
                 eval_boundary,
                 master_blocks,
+                design_lines,
+                design_source_dxf,
                 custom_overlays,
                 extra_section_surfaces,
                 input_filenames,
@@ -7915,23 +9069,338 @@ impl AppState {
         Ok(loaded_count)
     }
 
-    /// Delete a surface both from the Layer Tree and (if backed by a writable `.hvxsfc` container)
-    /// from its `.hvxsfc` file on disk.
-    pub fn delete_surface_and_persist(&mut self, layer_id: &str) -> Result<String, AppError> {
-        let cold_info = self
+    /// Returns `true` if `path` is an internal project container file with `expected_ext`
+    /// (`"hvxgrp"` or `"hvxsfc"`). External files outside the project folder and `.dgn` files
+    /// ALWAYS return `false`.
+    fn is_internal_deletable_path(&self, path: &Path, expected_ext: &str) -> bool {
+        if path_has_ext(path, "dgn") || !path_has_ext(path, expected_ext) {
+            return false;
+        }
+        let Some(ref root) = self.project_dir else {
+            return false;
+        };
+        matches!(
+            classify_path_against_project_root(root, path),
+            AssetOrigin::Internal { .. }
+        )
+    }
+
+    /// Synchronously refresh `workspace_entries` after an immediate on-disk file mutation
+    /// (delete or rename of `.hvxgrp` / `.hvxsfc`).
+    fn refresh_workspace_entries_sync(&mut self) {
+        if let Some(ref root) = self.project_dir {
+            if let Ok(entries) = list_project_workspace_entries(root, self.project_mode) {
+                self.workspace_entries = entries;
+            }
+        }
+    }
+
+    /// Resolve the internal `.hvxgrp` container file for a CAD group if it is eligible for disk deletion.
+    /// Returns `None` for `[External]` groups, `.dgn` files, or standalone files outside a project folder.
+    pub fn resolve_deletable_cad_group_hvxgrp(&self, group_name: &str) -> Option<PathBuf> {
+        let members: Vec<&BoundaryLayerState> = self
+            .boundaries
+            .iter()
+            .filter(|b| b.resolved_file_group() == group_name)
+            .collect();
+        if members.iter().any(|b| {
+            b.is_external()
+                || b.cold_source.is_some()
+                || b.source_path
+                    .as_deref()
+                    .is_some_and(|p| path_has_ext(p, "dgn"))
+        }) {
+            return None;
+        }
+        for bnd in &members {
+            if let Some(ref cold) = bnd.hvxgrp_cold_source {
+                if self.is_internal_deletable_path(&cold.path, "hvxgrp") && cold.path.is_file() {
+                    return Some(cold.path.clone());
+                }
+            }
+            if let Some(ref path) = bnd.source_path {
+                if self.is_internal_deletable_path(path, "hvxgrp") && path.is_file() {
+                    return Some(path.clone());
+                }
+            }
+        }
+        if let Some(ref root) = self.project_dir {
+            let trimmed = group_name.trim();
+            if !trimmed.is_empty() {
+                let file_name = if trimmed.to_ascii_lowercase().ends_with(".hvxgrp") {
+                    trimmed.to_string()
+                } else {
+                    format!("{trimmed}.hvxgrp")
+                };
+                let candidate = root.join(PROJECT_GROUP_DIR).join(file_name);
+                if self.is_internal_deletable_path(&candidate, "hvxgrp") && candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+        None
+    }
+
+    /// Resolve the internal `.hvxgrp` container file and layer name for a CAD layer if eligible for disk deletion.
+    /// Returns `None` for `[External]` layers, `.dgn` files, or standalone layers outside a project folder.
+    pub fn resolve_deletable_cad_layer_hvxgrp(
+        &self,
+        boundary_id: &str,
+    ) -> Option<(PathBuf, String)> {
+        let bnd = self.boundaries.iter().find(|b| b.id == boundary_id)?;
+        if bnd.is_external()
+            || bnd.cold_source.is_some()
+            || bnd
+                .source_path
+                .as_deref()
+                .is_some_and(|p| path_has_ext(p, "dgn"))
+        {
+            return None;
+        }
+        if let Some(ref cold) = bnd.hvxgrp_cold_source {
+            if self.is_internal_deletable_path(&cold.path, "hvxgrp") && cold.path.is_file() {
+                return Some((cold.path.clone(), cold.entry.name.clone()));
+            }
+        }
+        None
+    }
+
+    /// Resolve the internal `.hvxsfc` container file for a Surface group if it is eligible for disk deletion.
+    /// Returns `None` for `[External]` surface groups or standalone files outside a project folder.
+    pub fn resolve_deletable_surface_group_hvxsfc(&self, group_name: &str) -> Option<PathBuf> {
+        let members: Vec<&SurfaceLayerState> = self
             .surfaces
             .iter()
-            .find(|s| s.id == layer_id)
-            .and_then(|s| {
-                let can_write = !s.is_external() || s.is_writable();
-                if can_write {
-                    s.hvxsfc_cold_source
-                        .as_ref()
-                        .map(|c| (c.path.clone(), c.entry.name.clone()))
-                } else {
-                    None
+            .filter(|s| s.resolved_group_name() == group_name)
+            .collect();
+        if members.iter().any(|s| s.is_external()) {
+            return None;
+        }
+        for surf in &members {
+            if let Some(ref cold) = surf.hvxsfc_cold_source {
+                if self.is_internal_deletable_path(&cold.path, "hvxsfc") && cold.path.is_file() {
+                    return Some(cold.path.clone());
                 }
+            }
+            if let Some(ref path) = surf.source_path {
+                if self.is_internal_deletable_path(path, "hvxsfc") && path.is_file() {
+                    return Some(path.clone());
+                }
+            }
+        }
+        if let Some(ref root) = self.project_dir {
+            let trimmed = group_name.trim();
+            if !trimmed.is_empty() {
+                let file_name = if trimmed.to_ascii_lowercase().ends_with(".hvxsfc") {
+                    trimmed.to_string()
+                } else {
+                    format!("{trimmed}.hvxsfc")
+                };
+                let candidate = root.join(PROJECT_SURFACE_DIR).join(file_name);
+                if self.is_internal_deletable_path(&candidate, "hvxsfc") && candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+        None
+    }
+
+    /// Resolve the internal `.hvxsfc` container file and surface name for a Surface if eligible for disk deletion.
+    /// Returns `None` for `[External]` surfaces or standalone files outside a project folder.
+    pub fn resolve_deletable_surface_hvxsfc(&self, surface_id: &str) -> Option<(PathBuf, String)> {
+        let surf = self.surfaces.iter().find(|s| s.id == surface_id)?;
+        if surf.is_external() {
+            return None;
+        }
+        if let Some(ref cold) = surf.hvxsfc_cold_source {
+            if self.is_internal_deletable_path(&cold.path, "hvxsfc") && cold.path.is_file() {
+                return Some((cold.path.clone(), cold.entry.name.clone()));
+            }
+        }
+        None
+    }
+
+    /// Open the confirmation modal to delete a CAD group (and its internal `.hvxgrp` file if present).
+    /// External and `.dgn` groups are never deleted from disk — they are unloaded from the Layer Tree only.
+    pub fn request_delete_cad_group(&mut self, group_name: &str) {
+        let layer_count = self
+            .boundaries
+            .iter()
+            .filter(|b| b.resolved_file_group() == group_name)
+            .count();
+        if let Some(file_path) = self.resolve_deletable_cad_group_hvxgrp(group_name) {
+            self.delete_confirm_modal = Some(DeleteConfirmModalState {
+                target: DeleteConfirmTarget::CadGroup {
+                    group_name: group_name.to_string(),
+                    file_path: Some(file_path),
+                    layer_count,
+                },
             });
+        } else {
+            self.unload_cad_file_group(group_name);
+            self.mark_project_dirty();
+        }
+    }
+
+    /// Open the confirmation modal to delete a CAD layer from its internal `.hvxgrp` container.
+    /// External, `.dgn`, and standalone layers are unloaded from the Layer Tree without touching disk.
+    pub fn request_delete_cad_layer(&mut self, boundary_id: &str) {
+        if let Some((file_path, layer_name)) = self.resolve_deletable_cad_layer_hvxgrp(boundary_id)
+        {
+            self.delete_confirm_modal = Some(DeleteConfirmModalState {
+                target: DeleteConfirmTarget::CadLayer {
+                    boundary_id: boundary_id.to_string(),
+                    layer_name,
+                    file_path,
+                },
+            });
+        } else if let Err(err) = self.unload_boundary(boundary_id) {
+            self.last_error = Some(err.to_string());
+        }
+    }
+
+    /// Open the confirmation modal to delete a Surface group (and its internal `.hvxsfc` file if present).
+    /// External surface groups are never deleted from disk — they are unloaded from the Layer Tree only.
+    pub fn request_delete_surface_group(&mut self, group_name: &str) {
+        let surface_count = self
+            .surfaces
+            .iter()
+            .filter(|s| s.resolved_group_name() == group_name)
+            .count();
+        if let Some(file_path) = self.resolve_deletable_surface_group_hvxsfc(group_name) {
+            self.delete_confirm_modal = Some(DeleteConfirmModalState {
+                target: DeleteConfirmTarget::SurfaceGroup {
+                    group_name: group_name.to_string(),
+                    file_path: Some(file_path),
+                    surface_count,
+                },
+            });
+        } else {
+            self.unload_surface_group(group_name);
+            self.mark_project_dirty();
+        }
+    }
+
+    /// Open the confirmation modal to delete a Surface from its internal `.hvxsfc` container.
+    /// External and standalone surfaces are unloaded from the Layer Tree without touching disk.
+    pub fn request_delete_surface(&mut self, surface_id: &str) {
+        if let Some((file_path, surface_name)) = self.resolve_deletable_surface_hvxsfc(surface_id) {
+            self.delete_confirm_modal = Some(DeleteConfirmModalState {
+                target: DeleteConfirmTarget::Surface {
+                    surface_id: surface_id.to_string(),
+                    surface_name,
+                    file_path,
+                },
+            });
+        } else if let Err(err) = self.unload_surface(surface_id) {
+            self.last_error = Some(err.to_string());
+        }
+    }
+
+    /// Execute the pending destructive delete confirmation modal.
+    pub fn confirm_delete_modal(&mut self) -> Result<(), AppError> {
+        let Some(modal) = self.delete_confirm_modal.take() else {
+            return Ok(());
+        };
+        match modal.target {
+            DeleteConfirmTarget::CadGroup {
+                group_name,
+                file_path,
+                ..
+            } => {
+                self.unload_cad_file_group(&group_name);
+                if let Some(path) = file_path {
+                    if self.is_internal_deletable_path(&path, "hvxgrp") && path.is_file() {
+                        std::fs::remove_file(&path).map_err(IoError::Io)?;
+                        self.loaded_file_fingerprints.remove(&path);
+                        self.refresh_workspace_entries_sync();
+                        self.status_message = format!(
+                            "Deleted CAD group '{group_name}' and file '{}'.",
+                            path.display()
+                        );
+                    }
+                }
+                self.mark_project_dirty();
+            }
+            DeleteConfirmTarget::CadLayer { boundary_id, .. } => {
+                let removed = self.delete_cad_layer_and_persist(&boundary_id)?;
+                self.status_message = format!("Deleted CAD layer '{removed}' from .hvxgrp.");
+            }
+            DeleteConfirmTarget::SurfaceGroup {
+                group_name,
+                file_path,
+                ..
+            } => {
+                self.unload_surface_group(&group_name);
+                if let Some(path) = file_path {
+                    if self.is_internal_deletable_path(&path, "hvxsfc") && path.is_file() {
+                        std::fs::remove_file(&path).map_err(IoError::Io)?;
+                        self.loaded_file_fingerprints.remove(&path);
+                        self.refresh_workspace_entries_sync();
+                        self.status_message = format!(
+                            "Deleted surface group '{group_name}' and file '{}'.",
+                            path.display()
+                        );
+                    }
+                }
+                self.mark_project_dirty();
+            }
+            DeleteConfirmTarget::Surface { surface_id, .. } => {
+                let removed = self.delete_surface_and_persist(&surface_id)?;
+                self.status_message = format!("Deleted surface '{removed}' from .hvxsfc.");
+            }
+        }
+        self.last_error = None;
+        Ok(())
+    }
+
+    /// Delete a CAD layer both from the Layer Tree and (if backed by an internal `.hvxgrp` container)
+    /// from its `.hvxgrp` file on disk. External files and `.dgn` files are never modified or deleted.
+    pub fn delete_cad_layer_and_persist(&mut self, boundary_id: &str) -> Result<String, AppError> {
+        let cold_info = self.resolve_deletable_cad_layer_hvxgrp(boundary_id);
+        let removed_name = self.unload_boundary(boundary_id)?;
+
+        if let Some((path, entry_name)) = cold_info {
+            if path.is_file() {
+                let backup_dir = self
+                    .project_dir
+                    .as_ref()
+                    .map(|d| d.join(HAVEX_INTERNAL_DIR).join(PROJECT_BACKUPS_DIR));
+                let safe_opts = SafeWriteOptions {
+                    backup_dir,
+                    max_backups: DEFAULT_MAX_BACKUPS,
+                    expected_fingerprint: None,
+                };
+                let (new_index, _fp) = delete_layer_from_hvxgrp(&path, &entry_name, &safe_opts)?;
+                self.refresh_hvxgrp_cold_indices(&path, &new_index);
+                self.track_loaded_file_fingerprint(&path);
+                self.refresh_workspace_entries_sync();
+            }
+        }
+        self.mark_project_dirty();
+        Ok(removed_name)
+    }
+
+    fn refresh_hvxgrp_cold_indices(&mut self, path: &Path, new_index: &HvxGrpIndex) {
+        let key = normalize_path_key(path);
+        for b in &mut self.boundaries {
+            if let Some(ref mut cold) = b.hvxgrp_cold_source {
+                if normalize_path_key(&cold.path) == key {
+                    cold.index = new_index.clone();
+                    if let Some(updated_entry) =
+                        new_index.layers.iter().find(|e| e.name == cold.entry.name)
+                    {
+                        cold.entry = updated_entry.clone();
+                    }
+                }
+            }
+        }
+    }
+
+    /// Delete a surface both from the Layer Tree and (if backed by an internal `.hvxsfc` container)
+    /// from its `.hvxsfc` file on disk. External files outside the project folder are never modified.
+    pub fn delete_surface_and_persist(&mut self, layer_id: &str) -> Result<String, AppError> {
+        let cold_info = self.resolve_deletable_surface_hvxsfc(layer_id);
 
         let removed_name = self.unload_surface(layer_id)?;
 
@@ -7949,8 +9418,10 @@ impl AppState {
                 let (new_index, _fp) = delete_surface_from_hvxsfc(&path, &entry_name, &safe_opts)?;
                 self.refresh_hvxsfc_cold_indices(&path, &new_index);
                 self.track_loaded_file_fingerprint(&path);
+                self.refresh_workspace_entries_sync();
             }
         }
+        self.mark_project_dirty();
         Ok(removed_name)
     }
 
@@ -8017,6 +9488,7 @@ impl AppState {
         }
 
         self.status_message = format!("Renamed surface '{old_name}' -> '{trimmed}'.");
+        self.mark_project_dirty();
         Ok(trimmed.to_string())
     }
 
@@ -9158,14 +10630,17 @@ impl AppState {
                     layer_count,
                     workspace_entries,
                     elapsed_ms,
+                    silent,
                 } => {
                     self.project_dir = Some(project_dir.clone());
                     self.is_legacy_v1_project = false;
                     self.workspace_entries = workspace_entries;
-                    self.status_message = format!(
-                        "Saved project ({layer_count} layer(s)) to '{}' in {elapsed_ms:.0} ms.",
-                        project_dir.display()
-                    );
+                    if !silent {
+                        self.status_message = format!(
+                            "Saved project ({layer_count} layer(s)) to '{}' in {elapsed_ms:.0} ms.",
+                            project_dir.display()
+                        );
+                    }
                     self.last_error = None;
                 }
                 JobResult::ProjectLoaded {
@@ -9473,6 +10948,45 @@ impl AppState {
                         result.effective_grid_spacing_m,
                     );
                     self.volume.plan_review.last_export_info = Some(info.clone());
+                    self.status_message = info;
+                    self.last_error = None;
+                }
+                JobResult::Havvr2dExportDone { result, elapsed_ms } => {
+                    let kb = result.zip_size_bytes as f64 / 1024.0;
+                    let gps_tag = if result.included_gps { " + GPS" } else { "" };
+                    let info = format!(
+                        "Exported Havvr 2D{gps_tag} ({} layer): {} ({kb:.1} KB) in {elapsed_ms:.0} ms",
+                        result.item_count,
+                        result.zip_path.display(),
+                    );
+                    record_havvr_export_seq(
+                        &mut self.export_havvr.export_2d.last_export_date_seq,
+                        "2D",
+                        &result.zip_path,
+                    );
+                    self.export_havvr.export_2d.last_export_info = Some(info.clone());
+                    self.status_message = info;
+                    self.last_error = None;
+                }
+                JobResult::Havvr3dExportDone { result, elapsed_ms } => {
+                    let kb = result.zip_size_bytes as f64 / 1024.0;
+                    let gps_tag = if result.included_gps { " + GPS" } else { "" };
+                    let warn_suffix = if result.warnings.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" [{} peringatan]", result.warnings.len())
+                    };
+                    let info = format!(
+                        "Exported Havvr 3D{gps_tag} ({} surface): {} ({kb:.1} KB){warn_suffix} in {elapsed_ms:.0} ms",
+                        result.item_count,
+                        result.zip_path.display(),
+                    );
+                    record_havvr_export_seq(
+                        &mut self.export_havvr.export_3d.last_export_date_seq,
+                        "3D",
+                        &result.zip_path,
+                    );
+                    self.export_havvr.export_3d.last_export_info = Some(info.clone());
                     self.status_message = info;
                     self.last_error = None;
                 }
@@ -9848,8 +11362,7 @@ impl AppState {
             meta.source_origin = surf.source_origin.clone();
             if is_hvxsfc_backed {
                 // `.hvxsfc`-backed surfaces store their authoritative baked TIN inside the `.hvxsfc`
-                // container — persist manifest metadata only (no duplicate `.hvxbin`).
-                project.layers.push(meta);
+                // container and are restored by `auto_load_project_surfaces` (no duplicate `.hvxbin`).
                 if let Some(AssetOrigin::External { abs_path, .. }) = &surf.source_origin {
                     let key = normalize_path_key(Path::new(abs_path));
                     let already_listed = project.external_links.iter().any(|l| {
@@ -10009,9 +11522,69 @@ impl AppState {
         }
     }
 
+    /// Returns `true` when automatic live-saving to `.havex/project.json` is active.
+    /// Strictly requires an initialized Havex v2 `.havex/` directory so read-only MineScape
+    /// sidecar folders are never mutated before explicit initialization/Save.
+    pub fn is_live_save_eligible(&self) -> bool {
+        self.project_dir
+            .as_ref()
+            .is_some_and(|dir| dir.join(HAVEX_INTERNAL_DIR).is_dir())
+    }
+
+    /// Mark the active project state as dirty so debounced live-saving persists `.havex/project.json`.
+    pub fn mark_project_dirty(&mut self) {
+        if self.is_live_save_eligible() {
+            self.live_save_dirty = true;
+            self.live_save_last_change = Some(Instant::now());
+        }
+    }
+
+    /// Per-frame live-save tick: when dirty, eligible, idle, and past the debounce window,
+    /// dispatches a silent background `SaveProject` job.
+    pub fn tick_live_save(&mut self) -> bool {
+        if !self.live_save_dirty || !self.is_live_save_eligible() || self.worker.is_busy() {
+            return false;
+        }
+        let elapsed_ok = self
+            .live_save_last_change
+            .is_none_or(|t| t.elapsed().as_millis() >= u128::from(self.live_save_debounce_ms));
+        if !elapsed_ok {
+            return false;
+        }
+        let Some(project_dir) = self.project_dir.clone() else {
+            return false;
+        };
+        self.live_save_dirty = false;
+        self.live_save_last_change = None;
+        self.dispatch_save_project_with_mode(project_dir, true);
+        true
+    }
+
+    /// Synchronously flush pending live-save changes (called on app exit so no progress is lost).
+    pub fn flush_live_save_sync(&mut self) -> Result<bool, AppError> {
+        if !self.live_save_dirty || !self.is_live_save_eligible() {
+            return Ok(false);
+        }
+        let Some(project_dir) = self.project_dir.clone() else {
+            return Ok(false);
+        };
+        let derived_name = derive_project_name_from_dir(&project_dir);
+        let bundle = self.build_project_bundle(derived_name.as_deref());
+        save_project(&project_dir, &bundle)?;
+        self.live_save_dirty = false;
+        self.live_save_last_change = None;
+        Ok(true)
+    }
+
     /// Dispatch saving the current workspace into a project directory (`.havex/` v2 layout)
     /// via the background worker.
     pub fn dispatch_save_project(&mut self, project_dir: PathBuf) {
+        self.live_save_dirty = false;
+        self.live_save_last_change = None;
+        self.dispatch_save_project_with_mode(project_dir, false);
+    }
+
+    fn dispatch_save_project_with_mode(&mut self, project_dir: PathBuf, silent: bool) {
         let derived_name = derive_project_name_from_dir(&project_dir);
         if let Some(ref name) = derived_name {
             self.project_name = name.clone();
@@ -10021,12 +11594,17 @@ impl AppState {
             self.reclassify_loaded_sources_for_project(&project_dir);
         }
         let bundle = self.build_project_bundle(derived_name.as_deref());
-        let label = format!("Save {}", self.project_name);
+        let label = if silent {
+            format!("Live Save {}", self.project_name)
+        } else {
+            format!("Save {}", self.project_name)
+        };
         let status = self.worker.submit(
             label,
             JobRequest::SaveProject {
                 project_dir,
                 bundle: Box::new(bundle),
+                silent,
             },
         );
         self.active_job = Some(status);
@@ -10431,6 +12009,8 @@ impl AppState {
         self.last_import_report = bundle.last_import_report;
 
         let _ = self.fit_camera_to_visible(viewport_aspect);
+        self.live_save_dirty = false;
+        self.live_save_last_change = None;
         Ok(loaded_count)
     }
 
@@ -10633,6 +12213,7 @@ impl AppState {
             self.project_settings.units.volume.symbol(),
             self.project_settings.units.mass.symbol(),
         );
+        self.mark_project_dirty();
         Ok(())
     }
 
@@ -11217,6 +12798,7 @@ impl AppState {
             modal.abs_path.display()
         );
         self.last_error = None;
+        self.mark_project_dirty();
         true
     }
 
@@ -11447,6 +13029,7 @@ impl AppState {
 
         self.status_message = format!("Relinked external file to '{}'.", new_path.display());
         self.last_error = None;
+        self.mark_project_dirty();
         Ok(())
     }
 
@@ -12633,4 +14216,27 @@ pub fn hex_to_srgb_u8(hex: &str) -> [u8; 3] {
         }
     }
     [0x11, 0x18, 0x27]
+}
+
+fn record_havvr_export_seq(
+    slot: &mut Option<(String, u32)>,
+    prefix: &str,
+    exported_path: &std::path::Path,
+) {
+    let today = havex_io::havvr_today_yymmdd();
+    if let Some((yymmdd, seq)) = havex_io::parse_havvr_package_date_seq(prefix, exported_path) {
+        if yymmdd == today {
+            let prev = slot
+                .as_ref()
+                .filter(|(d, _)| d == &today)
+                .map_or(0, |(_, s)| *s);
+            *slot = Some((today, prev.max(seq.saturating_add(1))));
+            return;
+        }
+    }
+    let next = match slot.as_ref() {
+        Some((d, s)) if d == &today => s.saturating_add(1),
+        _ => 1,
+    };
+    *slot = Some((today, next));
 }
