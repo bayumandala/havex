@@ -7,6 +7,8 @@
 
 use crate::error::IoError;
 use crate::plan_map_render::{rainbow_bin_hex_colors, render_plan_map_png};
+use crate::plan_review_writer::{apply_gps_zip_suffix, utc_iso_z_now, utc_yymmdd_now};
+use crate::safe_write::{safe_write_bytes_with_backup, SafeWriteOptions};
 use base64::{engine::general_purpose::STANDARD as BASE64_STD, Engine as _};
 use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
@@ -20,8 +22,11 @@ use havex_geom::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
-use std::io::{Read, Write};
+use std::collections::{BTreeMap, HashSet};
+use std::io::{Cursor, Read, Write};
+use std::path::{Path, PathBuf};
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, ZipWriter};
 
 /// Sentinel value representing `NaN` in `q16-zlib-base64` arrays.
 pub const Q16_NAN_SENTINEL: i16 = -32768;
@@ -650,19 +655,22 @@ pub fn build_viewer_payload(input: &ViewerPayloadInput<'_>) -> Result<Value, IoE
     let custom_json: Vec<Value> = input
         .custom_overlays
         .iter()
-        .map(|ov| {
+        .filter_map(|ov| {
             let paths: Vec<Vec<[f64; 2]>> = ov
                 .paths
                 .iter()
                 .map(|p| round_path_2d(p, ds, 2))
                 .filter(|p| p.len() >= 2)
                 .collect();
-            json!({
+            if paths.is_empty() {
+                return None;
+            }
+            Some(json!({
                 "name": ov.name,
                 "color": ov.color_hex,
                 "dash": ov.dash.as_str(),
                 "paths": paths,
-            })
+            }))
         })
         .collect();
 
@@ -801,29 +809,526 @@ pub fn build_viewer_payload(input: &ViewerPayloadInput<'_>) -> Result<Value, IoE
 
     // Optional `geo_ref` block (omitted when None).
     if let Some(geo) = input.geo_ref {
-        let epsg = geo
-            .crs_epsg()
-            .map_err(|e| IoError::InvalidConfig(format!("invalid geo_ref: {e}")))?;
-        let hemi = geo
-            .normalized_hemisphere()
-            .map_err(|e| IoError::InvalidConfig(format!("invalid geo_ref hemisphere: {e}")))?;
         if let Some(obj) = payload.as_object_mut() {
-            obj.insert(
-                "geo_ref".to_string(),
-                json!({
-                    "crs_epsg": epsg,
-                    "utm_zone": geo.utm_zone,
-                    "hemisphere": hemi.to_string(),
-                    "transform": "translation",
-                    "dx_m": round_n(geo.dx_m, 4),
-                    "dy_m": round_n(geo.dy_m, 4),
-                    "calibration_method": geo.calibration_method.trim(),
-                    "max_residual_m": round_n(geo.max_residual_m, 4),
-                    "control_points_count": geo.control_points_count,
-                }),
-            );
+            obj.insert("geo_ref".to_string(), build_geo_ref_json(geo)?);
         }
     }
 
     Ok(payload)
+}
+
+fn build_geo_ref_json(geo: &GeoRefCalibration) -> Result<Value, IoError> {
+    let epsg = geo
+        .crs_epsg()
+        .map_err(|e| IoError::InvalidConfig(format!("invalid geo_ref: {e}")))?;
+    let hemi = geo
+        .normalized_hemisphere()
+        .map_err(|e| IoError::InvalidConfig(format!("invalid geo_ref hemisphere: {e}")))?;
+    Ok(json!({
+        "crs_epsg": epsg,
+        "utm_zone": geo.utm_zone,
+        "hemisphere": hemi.to_string(),
+        "transform": "translation",
+        "dx_m": round_n(geo.dx_m, 4),
+        "dy_m": round_n(geo.dy_m, 4),
+        "calibration_method": geo.calibration_method.trim(),
+        "max_residual_m": round_n(geo.max_residual_m, 4),
+        "control_points_count": geo.control_points_count,
+    }))
+}
+
+fn pack_single_json_zip(entry_name: &str, json_bytes: &[u8]) -> Result<Vec<u8>, IoError> {
+    let mut cursor = Cursor::new(Vec::new());
+    {
+        let mut zip = ZipWriter::new(&mut cursor);
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        zip.start_file(entry_name, opts)
+            .map_err(|e| IoError::InvalidConfig(format!("zip start_file error: {e}")))?;
+        zip.write_all(json_bytes)?;
+        zip.finish()
+            .map_err(|e| IoError::InvalidConfig(format!("zip finish error: {e}")))?;
+    }
+    Ok(cursor.into_inner())
+}
+
+/// Entry filename stored inside standalone Havvr 2D and 3D export `.zip` archives.
+pub const HAVVR_REFERENCE_MODEL_JSON: &str = "reference_model.json";
+
+/// Suggest a default ZIP filename for a standalone Havvr 2D or 3D export package using an explicit
+/// `YYMMDD` date stamp:
+/// - `<prefix>_havvr_<YYMMDD>_<NN>.zip` (or `_gps.zip` when GPS is active),
+///   where `<prefix>` is `"2D"` or `"3D"` and `<NN>` auto-increments (`00`, `01`, `02`, ...)
+///   past any existing matching ZIP in `export_dir` and `min_seq`.
+pub fn suggest_havvr_package_zip_filename_for_date(
+    prefix: &str,
+    yymmdd: &str,
+    export_dir: Option<&Path>,
+    include_gps: bool,
+    min_seq: u32,
+) -> String {
+    let head = format!("{prefix}_havvr_{yymmdd}_");
+    let mut next_seq = min_seq;
+
+    if let Some(dir) = export_dir {
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some(name_str) = name.to_str() else {
+                    continue;
+                };
+                if let Some(rest) = name_str.strip_prefix(&head) {
+                    let Some(stem) = rest.strip_suffix(".zip") else {
+                        continue;
+                    };
+                    let seq_str = stem.strip_suffix("_gps").unwrap_or(stem);
+                    if let Ok(n) = seq_str.parse::<u32>() {
+                        next_seq = next_seq.max(n.saturating_add(1));
+                    }
+                }
+            }
+        }
+    }
+
+    if include_gps {
+        format!("{head}{next_seq:02}_gps.zip")
+    } else {
+        format!("{head}{next_seq:02}.zip")
+    }
+}
+
+/// Suggest a default ZIP filename for today's date (`<prefix>_havvr_<YYMMDD>_<NN>[_gps].zip`).
+pub fn suggest_havvr_package_zip_filename(
+    prefix: &str,
+    export_dir: Option<&Path>,
+    include_gps: bool,
+    min_seq: u32,
+) -> String {
+    let yymmdd = utc_yymmdd_now();
+    suggest_havvr_package_zip_filename_for_date(prefix, &yymmdd, export_dir, include_gps, min_seq)
+}
+
+/// Parse `(YYMMDD, seq)` from a `<prefix>_havvr_<YYMMDD>_<NN>[_gps].zip` path if it matches.
+pub fn parse_havvr_package_date_seq(prefix: &str, path: &Path) -> Option<(String, u32)> {
+    let name = path.file_name()?.to_str()?;
+    let head = format!("{prefix}_havvr_");
+    let rest = name.strip_prefix(&head)?;
+    let stem = rest.strip_suffix(".zip")?;
+    let stem = stem.strip_suffix("_gps").unwrap_or(stem);
+    let (yymmdd, seq_str) = stem.split_once('_')?;
+    if yymmdd.len() != 6 || !yymmdd.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let seq = seq_str.parse::<u32>().ok()?;
+    Some((yymmdd.to_string(), seq))
+}
+
+/// Current UTC `YYMMDD` stamp used by [`suggest_havvr_package_zip_filename`].
+pub fn havvr_today_yymmdd() -> String {
+    utc_yymmdd_now()
+}
+
+/// Sanitize a package name or layer/surface name into a safe lowercase slug (`[a-z0-9_-]`,
+/// no spaces, `/`, `\`, `..`, `:`, or leading `.`).
+pub fn sanitize_havvr_slug(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_sep = false;
+    for ch in raw.trim().chars() {
+        let lower = ch.to_ascii_lowercase();
+        if lower.is_ascii_alphanumeric() {
+            out.push(lower);
+            prev_sep = false;
+        } else if lower == '-' {
+            if !out.is_empty() && !prev_sep {
+                out.push('-');
+                prev_sep = true;
+            }
+        } else if !out.is_empty() && !prev_sep {
+            out.push('_');
+            prev_sep = true;
+        }
+    }
+    let trimmed = out.trim_matches(|c| c == '_' || c == '-' || c == '.');
+    if trimmed.is_empty() {
+        "package".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn make_unique_stable_id(name: &str, used: &mut HashSet<String>) -> String {
+    let base = sanitize_havvr_slug(name);
+    if used.insert(base.clone()) {
+        return base;
+    }
+    let mut suffix = 2u32;
+    loop {
+        let candidate = format!("{base}_{suffix}");
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
+        suffix = suffix.saturating_add(1);
+    }
+}
+
+/// Ensure a `#RRGGBB` hex color has readable contrast against a white 2D Section background.
+/// Colors with relative luminance `> 0.62` (such as `#EBEBEB`) are darkened proportionally.
+pub fn ensure_contrast_hex_on_white(hex: &str) -> String {
+    let s = hex.trim().trim_start_matches('#');
+    if s.len() != 6 {
+        return "#334155".to_string();
+    }
+    let (Ok(r), Ok(g), Ok(b)) = (
+        u8::from_str_radix(&s[0..2], 16),
+        u8::from_str_radix(&s[2..4], 16),
+        u8::from_str_radix(&s[4..6], 16),
+    ) else {
+        return "#334155".to_string();
+    };
+    let rf = f64::from(r) / 255.0;
+    let gf = f64::from(g) / 255.0;
+    let bf = f64::from(b) / 255.0;
+    let luma = 0.2126 * rf + 0.7152 * gf + 0.0722 * bf;
+    if luma <= 0.62 {
+        return format!("#{r:02X}{g:02X}{b:02X}");
+    }
+    let scale = (0.42 / luma).clamp(0.0, 1.0);
+    let nr = (f64::from(r) * scale).round().clamp(0.0, 255.0) as u8;
+    let ng = (f64::from(g) * scale).round().clamp(0.0, 255.0) as u8;
+    let nb = (f64::from(b) * scale).round().clamp(0.0, 255.0) as u8;
+    format!("#{nr:02X}{ng:02X}{nb:02X}")
+}
+
+fn resolve_package_slug(
+    explicit_slug: Option<&str>,
+    title: &str,
+    generic_default_title: &str,
+    out_zip: Option<&Path>,
+) -> String {
+    if let Some(s) = explicit_slug {
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            return sanitize_havvr_slug(trimmed);
+        }
+    }
+    let trimmed_title = title.trim();
+    if !trimmed_title.is_empty() && !trimmed_title.eq_ignore_ascii_case(generic_default_title) {
+        return sanitize_havvr_slug(trimmed_title);
+    }
+    if let Some(path) = out_zip {
+        if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+            let clean_stem = stem.strip_suffix("_gps").unwrap_or(stem);
+            if !clean_stem.trim().is_empty() {
+                return sanitize_havvr_slug(clean_stem);
+            }
+        }
+    }
+    sanitize_havvr_slug(generic_default_title)
+}
+
+/// Summary of an exported standalone Havvr 2D or 3D ZIP package.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HavvrPackageExportResult {
+    pub zip_path: PathBuf,
+    pub zip_size_bytes: usize,
+    pub item_count: usize,
+    pub included_gps: bool,
+    pub warnings: Vec<String>,
+}
+
+/// Single 2D vector layer (polylines/polygons and optional 2D points/markers) for `havvr-2d/1`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Havvr2dLayerSpec {
+    pub name: String,
+    pub color_hex: String,
+    pub dash: OverlayDashStyle,
+    pub paths: Vec<Vec<[f64; 2]>>,
+    pub points: Vec<[f64; 2]>,
+}
+
+/// Input for exporting a standalone Havvr 2D vector package (`havvr-2d/1`).
+pub struct Havvr2dExportInput<'a> {
+    pub title: &'a str,
+    pub slug: Option<&'a str>,
+    pub layers: &'a [Havvr2dLayerSpec],
+    pub geo_ref: Option<&'a GeoRefCalibration>,
+}
+
+/// Build the `havvr-2d/1` JSON payload for standalone 2D vector layer packages.
+pub fn build_havvr_2d_payload(input: &Havvr2dExportInput<'_>) -> Result<(Value, usize), IoError> {
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    let mut layers_json: Vec<Value> = Vec::with_capacity(input.layers.len());
+    let mut used_ids: HashSet<String> = HashSet::with_capacity(input.layers.len());
+
+    for ov in input.layers {
+        let mut paths: Vec<Vec<[f64; 2]>> = Vec::new();
+        for raw_path in &ov.paths {
+            let pts: Vec<[f64; 2]> = raw_path
+                .iter()
+                .filter(|p| p[0].is_finite() && p[1].is_finite())
+                .map(|p| {
+                    min_x = min_x.min(p[0]);
+                    min_y = min_y.min(p[1]);
+                    max_x = max_x.max(p[0]);
+                    max_y = max_y.max(p[1]);
+                    [round_n(p[0], 3), round_n(p[1], 3)]
+                })
+                .collect();
+            if pts.len() >= 2 {
+                paths.push(pts);
+            }
+        }
+        let points: Vec<[f64; 2]> = ov
+            .points
+            .iter()
+            .filter(|p| p[0].is_finite() && p[1].is_finite())
+            .map(|p| {
+                min_x = min_x.min(p[0]);
+                min_y = min_y.min(p[1]);
+                max_x = max_x.max(p[0]);
+                max_y = max_y.max(p[1]);
+                [round_n(p[0], 3), round_n(p[1], 3)]
+            })
+            .collect();
+
+        if paths.is_empty() && points.is_empty() {
+            continue;
+        }
+        let id = make_unique_stable_id(&ov.name, &mut used_ids);
+        let mut layer_obj = serde_json::Map::new();
+        layer_obj.insert("id".to_string(), json!(id));
+        layer_obj.insert("name".to_string(), json!(ov.name));
+        layer_obj.insert("color".to_string(), json!(ov.color_hex));
+        layer_obj.insert("dash".to_string(), json!(ov.dash.as_str()));
+        layer_obj.insert("paths".to_string(), json!(paths));
+        if !points.is_empty() {
+            layer_obj.insert("points".to_string(), json!(points));
+        }
+        layers_json.push(Value::Object(layer_obj));
+    }
+
+    if layers_json.is_empty() || !min_x.is_finite() {
+        return Err(IoError::InvalidConfig(
+            "tidak ada layer 2D valid untuk di-export".to_string(),
+        ));
+    }
+
+    let count = layers_json.len();
+    let title = if input.title.trim().is_empty() {
+        "Export 2D"
+    } else {
+        input.title.trim()
+    };
+    let slug = resolve_package_slug(input.slug, title, "Export 2D", None);
+
+    let mut payload = json!({
+        "schema": "havvr-2d/1",
+        "title": title,
+        "slug": slug,
+        "updated_at_utc": utc_iso_z_now(),
+        "extent": [round_n(min_x, 3), round_n(min_y, 3), round_n(max_x, 3), round_n(max_y, 3)],
+        "layers": layers_json,
+    });
+
+    if let Some(geo) = input.geo_ref {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("geo_ref".to_string(), build_geo_ref_json(geo)?);
+        }
+    }
+
+    Ok((payload, count))
+}
+
+/// Export a standalone Havvr 2D vector package (`reference_model.json` inside `.zip`).
+pub fn export_havvr_2d_zip(
+    input: &Havvr2dExportInput<'_>,
+    out_zip: &Path,
+) -> Result<HavvrPackageExportResult, IoError> {
+    let final_path = apply_gps_zip_suffix(out_zip, input.geo_ref.is_some());
+    let effective_slug =
+        resolve_package_slug(input.slug, input.title, "Export 2D", Some(&final_path));
+    let resolved_input = Havvr2dExportInput {
+        title: input.title,
+        slug: Some(effective_slug.as_str()),
+        layers: input.layers,
+        geo_ref: input.geo_ref,
+    };
+    let (payload, item_count) = build_havvr_2d_payload(&resolved_input)?;
+    let json_bytes = serde_json::to_vec(&payload).map_err(|e| {
+        IoError::InvalidConfig(format!(
+            "failed to serialize {HAVVR_REFERENCE_MODEL_JSON}: {e}"
+        ))
+    })?;
+    let zip_bytes = pack_single_json_zip(HAVVR_REFERENCE_MODEL_JSON, &json_bytes)?;
+    safe_write_bytes_with_backup(&final_path, &zip_bytes, &SafeWriteOptions::default())?;
+
+    Ok(HavvrPackageExportResult {
+        zip_path: final_path,
+        zip_size_bytes: zip_bytes.len(),
+        item_count,
+        included_gps: input.geo_ref.is_some(),
+        warnings: Vec::new(),
+    })
+}
+
+/// Single TIN surface entry for standalone Havvr 3D package export (`havvr-3d/1`).
+pub struct Havvr3dSurfaceInput<'a> {
+    pub name: &'a str,
+    pub color_hex: &'a str,
+    pub dash: OverlayDashStyle,
+    pub group: Option<&'a str>,
+    pub tin: &'a TinMesh,
+}
+
+/// Input for exporting a standalone Havvr 3D TIN package (`havvr-3d/1`).
+pub struct Havvr3dExportInput<'a> {
+    pub title: &'a str,
+    pub slug: Option<&'a str>,
+    pub surfaces: &'a [Havvr3dSurfaceInput<'a>],
+    pub geo_ref: Option<&'a GeoRefCalibration>,
+}
+
+/// Build the `havvr-3d/1` JSON payload for standalone 3D TIN surface packages.
+pub fn build_havvr_3d_payload(
+    input: &Havvr3dExportInput<'_>,
+) -> Result<(Value, usize, Vec<String>), IoError> {
+    if input.surfaces.is_empty() {
+        return Err(IoError::InvalidConfig(
+            "pilih minimal satu surface TIN untuk di-export".to_string(),
+        ));
+    }
+
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    let mut min_z = f64::INFINITY;
+    let mut max_z = f64::NEG_INFINITY;
+    let mut surfaces_json: Vec<Value> = Vec::with_capacity(input.surfaces.len());
+    let mut warnings: Vec<String> = Vec::new();
+    let mut used_ids: HashSet<String> = HashSet::with_capacity(input.surfaces.len());
+
+    for surf in input.surfaces {
+        match encode_tin_u16_zlib(surf.tin, None)? {
+            Some(enc) => {
+                let bb = surf.tin.aabb;
+                if bb.min.x.is_finite()
+                    && bb.min.y.is_finite()
+                    && bb.min.z.is_finite()
+                    && bb.max.x.is_finite()
+                    && bb.max.y.is_finite()
+                    && bb.max.z.is_finite()
+                {
+                    min_x = min_x.min(bb.min.x);
+                    min_y = min_y.min(bb.min.y);
+                    max_x = max_x.max(bb.max.x);
+                    max_y = max_y.max(bb.max.y);
+                    min_z = min_z.min(bb.min.z);
+                    max_z = max_z.max(bb.max.z);
+                } else {
+                    for v in &surf.tin.vertices {
+                        if v[0].is_finite() && v[1].is_finite() && v[2].is_finite() {
+                            min_x = min_x.min(v[0]);
+                            min_y = min_y.min(v[1]);
+                            max_x = max_x.max(v[0]);
+                            max_y = max_y.max(v[1]);
+                            min_z = min_z.min(v[2]);
+                            max_z = max_z.max(v[2]);
+                        }
+                    }
+                }
+                let id = make_unique_stable_id(surf.name, &mut used_ids);
+                let safe_color = ensure_contrast_hex_on_white(surf.color_hex);
+                let mut entry = serde_json::Map::new();
+                entry.insert("id".to_string(), json!(id));
+                entry.insert("name".to_string(), json!(surf.name));
+                entry.insert("color".to_string(), json!(safe_color));
+                entry.insert("dash".to_string(), json!(surf.dash.as_str()));
+                if let Some(grp) = surf.group.map(str::trim).filter(|g| !g.is_empty()) {
+                    entry.insert("group".to_string(), json!(grp));
+                }
+                entry.insert("tin".to_string(), json!(enc));
+                surfaces_json.push(Value::Object(entry));
+            }
+            None => {
+                let nv = surf.tin.vertices.len();
+                let reason = if nv > 65_535 {
+                    format!("jumlah vertex ({nv}) melebihi batas 65.535 pada tin-u16-zlib-v1")
+                } else {
+                    "mesh kosong atau < 3 vertex".to_string()
+                };
+                warnings.push(format!("Surface '{}' dilewati: {reason}", surf.name));
+            }
+        }
+    }
+
+    if surfaces_json.is_empty() || !min_x.is_finite() {
+        let detail = if warnings.is_empty() {
+            "tidak ada surface TIN valid untuk di-export".to_string()
+        } else {
+            warnings.join("; ")
+        };
+        return Err(IoError::InvalidConfig(detail));
+    }
+
+    let count = surfaces_json.len();
+    let title = if input.title.trim().is_empty() {
+        "Export 3D"
+    } else {
+        input.title.trim()
+    };
+    let slug = resolve_package_slug(input.slug, title, "Export 3D", None);
+
+    let mut payload = json!({
+        "schema": "havvr-3d/1",
+        "title": title,
+        "slug": slug,
+        "updated_at_utc": utc_iso_z_now(),
+        "extent": [round_n(min_x, 3), round_n(min_y, 3), round_n(max_x, 3), round_n(max_y, 3)],
+        "z_range": [round_n(min_z, 3), round_n(max_z, 3)],
+        "encoding": "tin-u16-zlib-v1",
+        "surfaces": surfaces_json,
+    });
+
+    if let Some(geo) = input.geo_ref {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("geo_ref".to_string(), build_geo_ref_json(geo)?);
+        }
+    }
+
+    Ok((payload, count, warnings))
+}
+
+/// Export a standalone Havvr 3D TIN package (`reference_model.json` inside `.zip`).
+pub fn export_havvr_3d_zip(
+    input: &Havvr3dExportInput<'_>,
+    out_zip: &Path,
+) -> Result<HavvrPackageExportResult, IoError> {
+    let final_path = apply_gps_zip_suffix(out_zip, input.geo_ref.is_some());
+    let effective_slug =
+        resolve_package_slug(input.slug, input.title, "Export 3D", Some(&final_path));
+    let resolved_input = Havvr3dExportInput {
+        title: input.title,
+        slug: Some(effective_slug.as_str()),
+        surfaces: input.surfaces,
+        geo_ref: input.geo_ref,
+    };
+    let (payload, item_count, warnings) = build_havvr_3d_payload(&resolved_input)?;
+    let json_bytes = serde_json::to_vec(&payload).map_err(|e| {
+        IoError::InvalidConfig(format!(
+            "failed to serialize {HAVVR_REFERENCE_MODEL_JSON}: {e}"
+        ))
+    })?;
+    let zip_bytes = pack_single_json_zip(HAVVR_REFERENCE_MODEL_JSON, &json_bytes)?;
+    safe_write_bytes_with_backup(&final_path, &zip_bytes, &SafeWriteOptions::default())?;
+
+    Ok(HavvrPackageExportResult {
+        zip_path: final_path,
+        zip_size_bytes: zip_bytes.len(),
+        item_count,
+        included_gps: input.geo_ref.is_some(),
+        warnings,
+    })
 }

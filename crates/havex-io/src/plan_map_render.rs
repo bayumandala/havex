@@ -1518,8 +1518,11 @@ pub fn render_presentation_map_png(
         }
     }
 
-    // Custom 2D overlays.
+    // Custom 2D overlays (polygons and open polylines/lines).
     for ov in options.custom_overlays {
+        if ov.paths.is_empty() {
+            continue;
+        }
         let color = parse_hex_color(&ov.color_hex, 255);
         let stroke = stroke_for_dash(2.2, ov.dash);
         for path in &ov.paths {

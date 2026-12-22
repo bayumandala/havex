@@ -323,6 +323,13 @@ fn end_to_end_report_and_viewer_zip_cut_and_fill_with_gps_and_overlays() {
         assert_eq!(vp["overlays"]["custom"].as_array().unwrap().len(), 1);
         assert_eq!(vp["overlays"]["custom"][0]["name"], "Batas LOM");
         assert_eq!(vp["overlays"]["custom"][0]["dash"], "dashed");
+        assert_eq!(
+            vp["overlays"]["custom"][0]["paths"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
 
         // Verify raster PNG signature & dimensions match raster metadata.
         let png_b64 = vp["raster"]["png_base64"].as_str().unwrap();

@@ -70,9 +70,15 @@ pub use dxf_writer::{
 pub use error::IoError;
 pub use gps_presets_io::{default_gps_presets_path, load_gps_presets, save_gps_presets};
 pub use havvr_payload::{
-    build_viewer_payload, decode_mask_zlib, decode_q16_zlib, decode_tin_u16_zlib, encode_mask_zlib,
-    encode_q16_zlib, encode_tin_u16_zlib, slugify_label, ExtraSectionSurfaceInput, Q16ZlibArray,
-    TinU16ZlibSurface, ViewerPayloadInput, Q16_DEFAULT_SCALE_M, Q16_MAX_INT, Q16_NAN_SENTINEL,
+    build_havvr_2d_payload, build_havvr_3d_payload, build_viewer_payload, decode_mask_zlib,
+    decode_q16_zlib, decode_tin_u16_zlib, encode_mask_zlib, encode_q16_zlib, encode_tin_u16_zlib,
+    ensure_contrast_hex_on_white, export_havvr_2d_zip, export_havvr_3d_zip, havvr_today_yymmdd,
+    parse_havvr_package_date_seq, sanitize_havvr_slug, slugify_label,
+    suggest_havvr_package_zip_filename, suggest_havvr_package_zip_filename_for_date,
+    ExtraSectionSurfaceInput, Havvr2dExportInput, Havvr2dLayerSpec, Havvr3dExportInput,
+    Havvr3dSurfaceInput, HavvrPackageExportResult, Q16ZlibArray, TinU16ZlibSurface,
+    ViewerPayloadInput, HAVVR_REFERENCE_MODEL_JSON, Q16_DEFAULT_SCALE_M, Q16_MAX_INT,
+    Q16_NAN_SENTINEL,
 };
 pub use hvxbin::{
     read_hvxbin_file, read_hvxbin_reader, write_hvxbin_file, write_hvxbin_file_with_options,
@@ -102,9 +108,9 @@ pub use plan_map_render::{
 };
 pub use plan_review_writer::{
     apply_gps_zip_suffix, build_block_summary_csv, build_review_summary_json,
-    build_review_summary_markdown, export_plan_review_zip, suggest_plan_review_zip_filename,
-    PlanReviewExportInput, PlanReviewExportResult, ZIP_BUDGET_HARD_MAX_BYTES,
-    ZIP_BUDGET_TARGET_BYTES,
+    build_review_summary_markdown, export_plan_review_zip, extract_colored_design_lines_from_raw,
+    suggest_plan_review_zip_filename, PlanReviewExportInput, PlanReviewExportResult,
+    DEFAULT_DESIGN_LINE_COLOR_HEX, ZIP_BUDGET_HARD_MAX_BYTES, ZIP_BUDGET_TARGET_BYTES,
 };
 pub use project_io::{
     adopt_dgn_as_hvxgrp, adopt_external_asset, compute_bytes_sha256, compute_file_sha256,

@@ -157,15 +157,23 @@ fn load_custom_overlay(parsed: &ParsedOverlayArg) -> Result<CustomOverlaySpec, S
         if poly.vertices.len() < 2 {
             continue;
         }
-        let mut pts: Vec<[f64; 2]> = poly.vertices.iter().map(|v| [v.x, v.y]).collect();
-        if poly.closed {
-            if let Some(&first) = pts.first() {
-                pts.push(first);
+        let mut pts: Vec<[f64; 2]> = poly
+            .vertices
+            .iter()
+            .filter(|v| v.x.is_finite() && v.y.is_finite())
+            .map(|v| [v.x, v.y])
+            .collect();
+        if poly.closed && pts.len() >= 3 {
+            if let (Some(&first), Some(&last)) = (pts.first(), pts.last()) {
+                if (first[0] - last[0]).abs() > 1e-9 || (first[1] - last[1]).abs() > 1e-9 {
+                    pts.push(first);
+                }
             }
         }
-        paths.push(pts);
+        if pts.len() >= 2 {
+            paths.push(pts);
+        }
     }
-
     Ok(CustomOverlaySpec {
         name: parsed.name.clone(),
         color_hex: parsed.color_hex.clone(),
@@ -294,6 +302,21 @@ pub fn run_plan_review(args: &PlanReviewArgs) -> Result<(), String> {
             input_filenames.insert("blocks".to_string(), b.display().to_string());
         }
 
+        let design_lines: Vec<(Vec<[f64; 2]>, String)> = load_input(
+            &args.design,
+            InputFormat::Auto,
+            0.05,
+            &AsciiOverrideArgs::default(),
+        )
+        .map(|(raw, _)| {
+            havex_io::extract_colored_design_lines_from_raw(
+                &raw,
+                havex_io::DEFAULT_DESIGN_LINE_COLOR_HEX,
+                true,
+            )
+        })
+        .unwrap_or_default();
+
         let export_input = PlanReviewExportInput {
             report: &report,
             topo_prev: &topo_prev,
@@ -311,7 +334,7 @@ pub fn run_plan_review(args: &PlanReviewArgs) -> Result<(), String> {
             show_block_labels: true,
             show_kpi_box: true,
             design_boundary_rings: &[],
-            design_lines: &[],
+            design_lines: &design_lines,
             eval_boundary: None,
             master_blocks: &master_blocks,
             custom_overlays: &custom_overlays,

@@ -1,6 +1,7 @@
 //! Plan Review report writers (`review_summary.json` v1.0, `review_summary.md`, `block_summary.csv`)
 //! and adaptive ZIP bundler (`<= 10 MB` hard budget) for 4-file Report & 5-file Havvr Viewer bundles.
 
+use crate::dxf_reader::RawImportData;
 use crate::error::IoError;
 use crate::havvr_payload::{
     build_viewer_payload, slugify_label, ExtraSectionSurfaceInput, ViewerPayloadInput,
@@ -118,6 +119,32 @@ fn utc_timestamps_now() -> (String, String) {
     let iso = format!("{year:04}-{month:02}-{day:02}T{hour:02}:{min:02}:{sec:02}+00:00");
     let compact = format!("{year:04}{month:02}{day:02}_{hour:02}{min:02}{sec:02}");
     (iso, compact)
+}
+
+/// Format current UTC timestamp as ISO-8601 with `Z` suffix (`YYYY-MM-DDTHH:MM:SSZ`).
+pub(crate) fn utc_iso_z_now() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hour = rem / 3600;
+    let min = (rem % 3600) / 60;
+    let sec = rem % 60;
+    let (year, month, day) = civil_from_days(days);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{min:02}:{sec:02}Z")
+}
+
+/// Format current UTC date as `YYMMDD` (e.g. `261222`).
+pub(crate) fn utc_yymmdd_now() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let days = (secs / 86_400) as i64;
+    let (year, month, day) = civil_from_days(days);
+    format!("{:02}{:02}{:02}", year.rem_euclid(100), month, day)
 }
 
 /// Howard Hinnant's civil-from-days algorithm (days since 1970-01-01 -> `(year, month, day)`).
@@ -844,7 +871,61 @@ fn pack_bundle_zip(
 }
 
 /// Default stroke color for auto-extracted pit design breaklines (`Garis Desain`).
-const DEFAULT_DESIGN_LINE_COLOR_HEX: &str = "#1D4ED8";
+pub const DEFAULT_DESIGN_LINE_COLOR_HEX: &str = "#1D4ED8";
+
+#[inline]
+fn rgba_f32_to_hex(rgba: [f32; 4]) -> String {
+    let r = (rgba[0].clamp(0.0, 1.0) * 255.0).round() as u8;
+    let g = (rgba[1].clamp(0.0, 1.0) * 255.0).round() as u8;
+    let b = (rgba[2].clamp(0.0, 1.0) * 255.0).round() as u8;
+    format!("#{r:02X}{g:02X}{b:02X}")
+}
+
+/// Extract 2D pit design lines from raw CAD data while preserving per-entity and per-layer colors.
+pub fn extract_colored_design_lines_from_raw(
+    raw: &RawImportData,
+    fallback_color_hex: &str,
+    use_entity_styles: bool,
+) -> Vec<(Vec<[f64; 2]>, String)> {
+    let mut out = Vec::new();
+    for (idx, poly) in raw.strings.polylines.iter().enumerate() {
+        if poly.vertices.len() < 2 {
+            continue;
+        }
+        let mut pts: Vec<[f64; 2]> = poly
+            .vertices
+            .iter()
+            .filter(|v| v.x.is_finite() && v.y.is_finite())
+            .map(|v| [v.x, v.y])
+            .collect();
+        if poly.closed && pts.len() >= 3 {
+            if let (Some(&first), Some(&last)) = (pts.first(), pts.last()) {
+                if (first[0] - last[0]).abs() > 1e-9 || (first[1] - last[1]).abs() > 1e-9 {
+                    pts.push(first);
+                }
+            }
+        }
+        if pts.len() < 2 {
+            continue;
+        }
+
+        let entity_color = if use_entity_styles {
+            raw.polyline_styles
+                .get(idx)
+                .and_then(|s| s.as_ref())
+                .and_then(|s| s.color)
+        } else {
+            None
+        };
+        let layer_color = raw.layer_styles.get(&poly.layer).and_then(|ls| ls.color);
+        let color_hex = entity_color
+            .or(layer_color)
+            .map(rgba_f32_to_hex)
+            .unwrap_or_else(|| fallback_color_hex.to_string());
+        out.push((pts, color_hex));
+    }
+    out
+}
 
 #[inline]
 fn aabb_overlaps_extent(min_x: f64, min_y: f64, max_x: f64, max_y: f64, ext: [f64; 4]) -> bool {
