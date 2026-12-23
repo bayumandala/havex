@@ -401,3 +401,77 @@ Menyelesaikan antarmuka operasional harian di `havex-app` (panel *Diagnostic Rep
 #### Kriteria Lolos
 - **Automated Test (`cargo`):** `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --workspace` lolos 100%.
 - **Validasi Manual (End-to-End Offline):** Uji pada mesin Windows offline bersih (tanpa Rust toolchain): jalankan executable portable → import data `test_data/` → cek *Diagnostic Report* & *zoom-to-issue* → build TIN → hitung Multi-Seam SR & *Overdig/Underdig* → buat *batch cross-section* 50 m → simpan `.havex/` → tutup & buka ulang proyek → ekspor DXF & CSV → buka hasil DXF di MineScape/CAD untuk validasi akhir.
+
+---
+
+## Fondasi Pra-Edit Geometri (F1–F4)
+
+Tahap persiapan wajib sebelum masuk ke command stack undo/redo dan fitur edit geometri interaktif (`DEC-018`). Spesifikasi detail F1–F3 berada di `docs/specs/trash-safe-mutation.md`.
+
+### F1 — Project Trash Headless (`havex-io`)
+
+#### Tujuan & Scope
+Menyediakan *soft delete* per proyek (`.havex/trash/`) berbasis raw-chunk passthrough tanpa re-encode untuk layer/surface maupun file group utuh, lengkap dengan verifikasi SHA-256 dan proteksi *origin* UTM `f64`.
+
+- `havex-io`:
+  - `hvxgrp.rs` & `hvxsfc.rs`: tambah `extract_raw_layer`/`insert_raw_layer` dan `extract_raw_surface`/`insert_raw_surface` (bit-exact passthrough saat `origin` sama, fallback decode/re-encode jika `origin` berbeda).
+  - `trash.rs`: `trash_layer`, `trash_container_file`, `list_trash`, `restore_from_trash`, `purge_trash_entry`, `empty_trash`, plus varian error terstruktur di `error.rs` dan konstanta `PROJECT_TRASH_DIR`.
+
+#### Batasan Eksplisit (DILARANG di F1)
+- DILARANG membangun command stack undo/redo, edit vertex, atau mengubah algoritma CDT/volume.
+- DILARANG menyentuh UI `havex-app` atau menjalankan test terhadap `test_data/`.
+
+#### Kriteria Lolos
+- Quality Gate penuh + test suite `crates/havex-io/tests/project_trash.rs` (**T1–T9**).
+
+---
+
+### F2 — Safe Mutation di `havex-app`
+
+#### Tujuan & Scope
+Menutup bug laten mutasi disk di `crates/havex-app/src/state.rs` agar seluruh penulisan container aman dari konflik eksternal dan kegagalan parsial.
+
+- Helper tunggal `safe_write_opts_for(&self, path)` untuk mengganti blok `expected_fingerprint: None` (kecuali pengecualian sah yang terdokumentasi).
+- Penanganan `IoError::ExternalModificationConflict` tanpa merusak state memori.
+- Balik urutan operasi delete menjadi **disk dulu → baru unload memori**.
+- Rollback/pelaporan eksplisit jika hapus sumber gagal setelah target ditulis saat *move* (`transfer_*`).
+- Agregasi error pada `DeleteConfirmTarget::Batch` agar tidak berhenti diam-diam di kegagalan pertama.
+
+#### Batasan Eksplisit (DILARANG di F2)
+- DILARANG membangun command stack undo/redo, edit vertex, atau mengubah `havex-geom`.
+
+#### Kriteria Lolos
+- Quality Gate penuh + test suite `crates/havex-app/tests/safe_mutation.rs` (**T10–T13**).
+
+---
+
+### F3 — Wiring Project Trash ke UI (`havex-app`)
+
+#### Tujuan & Scope
+Menghubungkan Project Trash ke seluruh jalur delete & transfer group internal, serta menyediakan UI pemulihan di `Project Explorer › Trash`.
+
+- Routing `execute_delete_confirm_target` dan `transfer_*_groups_to_group_batch` ke `trash_layer` / `trash_container_file` (mengganti `std::fs::remove_file`), sambil mempertahankan perilaku memory-only & read-only untuk data external/sidecar.
+- Pembaruan teks modal konfirmasi & status bar.
+- Panel/section `Trash` di `panels/project_explorer.rs`: daftar item + aksi **Restore**, **Delete Permanently**, dan **Empty Trash** (dengan konfirmasi *irreversible* + eksekusi `worker.rs` untuk payload besar).
+
+#### Batasan Eksplisit (DILARANG di F3)
+- DILARANG menghubungkan `Ctrl+Z` ke operasi trash/layer (`DEC-018`) atau memulai edit geometri.
+
+#### Kriteria Lolos
+- Quality Gate penuh + test suite `crates/havex-app/tests/project_trash_ui.rs` (**T14–T17**).
+
+---
+
+### F4 — Prasyarat Undo Geometri (Modularisasi `state.rs` & Stable `entity_id` `.hvxgrp` v2)
+
+#### Tujuan & Scope
+Menyiapkan kebersihan struktur kode dan identitas entity stabil yang dibutuhkan oleh command stack undo/redo geometri.
+
+- **F4.1 (`havex-app`):** Pecah `crates/havex-app/src/state.rs` (refactor murni tanpa ubah perilaku) ke `state/storage_ops.rs` dan `state/project_io.rs`.
+- **F4.2 (`havex-io`):** Bump `HVXGRP_SCHEMA_VERSION` 1 → 2 dengan `entity_id: u64` monotonik per entity + `next_entity_id` di entry; reader v1 tetap didukung (assign ID berurutan saat load), penulisan selalu v2; catat sebagai `DEC-019`.
+
+#### Batasan Eksplisit (DILARANG di F4)
+- DILARANG membangun command stack undo/redo atau tool edit viewport di F4 (masuk slice E1 setelah F4 selesai).
+
+#### Kriteria Lolos
+- Quality Gate penuh; seluruh test lama lulus tanpa perubahan perilaku untuk F4.1; test round-trip v1→v2 & stabilitas `entity_id` saat delete entity tengah untuk F4.2.
