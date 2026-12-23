@@ -301,7 +301,8 @@ impl Camera64 {
         self.pitch_rad = MAX_PITCH_RAD;
     }
 
-    /// Frame a world-space `Aabb3` cleanly inside the viewport and adjust `near`/`far`.
+    /// Frame a world-space `Aabb3` tightly inside the viewport with a thin margin and adjust
+    /// `near`/`far` using the camera's current orientation.
     pub fn fit_to_bounds(&mut self, world_aabb: Aabb3, aspect: f64) -> Result<(), RenderError> {
         if !aspect.is_finite() || aspect <= 0.0 {
             return Err(RenderError::InvalidCameraParameter(
@@ -323,18 +324,41 @@ impl Camera64 {
             center_world.z - self.project_origin[2],
         );
 
-        let extents = DVec3::new(
-            (world_aabb.max.x - world_aabb.min.x).abs(),
-            (world_aabb.max.y - world_aabb.min.y).abs(),
-            (world_aabb.max.z - world_aabb.min.z).abs(),
+        let half = DVec3::new(
+            0.5 * (world_aabb.max.x - world_aabb.min.x).abs(),
+            0.5 * (world_aabb.max.y - world_aabb.min.y).abs(),
+            0.5 * (world_aabb.max.z - world_aabb.min.z).abs(),
         );
-        let radius = (0.5 * extents.length()).max(1.0);
-        let half_fov_y = 0.5 * self.fov_y_rad;
-        let half_fov_x = (half_fov_y.tan() * aspect).atan();
-        let min_half_fov = half_fov_y.min(half_fov_x).max(0.05);
+        let radius = half.length().max(1.0);
+        let near = (radius * 0.001).clamp(0.05, 5.0);
+        let tan_half_y = (0.5 * self.fov_y_rad).tan().max(1e-4);
+        let tan_half_x = (tan_half_y * aspect).max(1e-4);
+        let (forward, right, up) = self.basis_rtc();
+        let back = -forward;
 
-        self.distance = ((radius / min_half_fov.sin()) * 1.15).max(MIN_CAMERA_DISTANCE);
-        self.near = (radius * 0.001).clamp(0.05, 5.0);
+        // Thin 5% viewport buffer so all 8 AABB corners fit tightly inside the frustum.
+        const FIT_BUFFER: f64 = 1.05;
+        let mut required_dist = if half.length() < 1e-6 {
+            (1.0 / tan_half_y.min(tan_half_x)) * FIT_BUFFER
+        } else {
+            MIN_CAMERA_DISTANCE
+        };
+
+        for sx in [-1.0_f64, 1.0_f64] {
+            for sy in [-1.0_f64, 1.0_f64] {
+                for sz in [-1.0_f64, 1.0_f64] {
+                    let offset = DVec3::new(sx * half.x, sy * half.y, sz * half.z);
+                    let rx = offset.dot(right).abs();
+                    let ry = offset.dot(up).abs();
+                    let rz = offset.dot(back);
+                    let d_xy = (rx / tan_half_x).max(ry / tan_half_y) * FIT_BUFFER;
+                    required_dist = required_dist.max(rz + d_xy.max(near * 1.2));
+                }
+            }
+        }
+
+        self.distance = required_dist.max(MIN_CAMERA_DISTANCE);
+        self.near = near;
         self.far = (self.distance + radius * 10.0).max(self.near + 100.0);
         Ok(())
     }

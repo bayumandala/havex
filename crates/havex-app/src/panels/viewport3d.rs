@@ -14,6 +14,19 @@ pub struct ViewportFrameOutput {
     pub aspect: f64,
 }
 
+/// Compute symmetric multiplicative zoom factor from egui `smooth_scroll_delta.y`.
+///
+/// Uses an exponential step (`0.003` per scroll unit, ~2x faster than `0.0015`) so equal
+/// zoom-in and zoom-out scrolls cancel exactly (`factor(+d) * factor(-d) == 1.0`).
+#[inline]
+pub fn scroll_zoom_factor(scroll_y: f64) -> f64 {
+    const SCROLL_ZOOM_RATE: f64 = 0.003;
+    if !scroll_y.is_finite() {
+        return 1.0;
+    }
+    (-scroll_y * SCROLL_ZOOM_RATE).exp().clamp(0.25, 4.0)
+}
+
 /// Render the interactive 3D viewport panel, handle `Camera64` orbit/pan/zoom, trigger `f64`
 /// CPU raycast picking on hover/click, and draw 3D measurement HUD markers.
 pub fn show_viewport3d(
@@ -87,7 +100,7 @@ pub fn show_viewport3d(
     if response.hovered() {
         let scroll_y = ui.input(|i| i.smooth_scroll_delta.y);
         if scroll_y.abs() > 0.01 {
-            let factor = (1.0 - f64::from(scroll_y) * 0.0015).clamp(0.25, 4.0);
+            let factor = scroll_zoom_factor(f64::from(scroll_y));
             state.camera.zoom(factor);
         }
     }

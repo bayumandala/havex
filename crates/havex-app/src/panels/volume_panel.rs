@@ -30,7 +30,7 @@ pub fn show_volume_panel(ui: &mut egui::Ui, state: &mut AppState) {
         ui.selectable_value(
             &mut state.volume.active_tab,
             VolumeCalcTab::Overdig,
-            "Overdig (Â±Ï„)",
+            "Overdig (+/-tau)",
         );
     });
     ui.separator();
@@ -152,7 +152,7 @@ pub(crate) fn show_boundary_calc_section(
             {
                 clear_all = true;
             }
-            if ui.small_button("Ã— Remove").clicked() {
+            if ui.small_button("Remove").clicked() {
                 disable_section = true;
             }
         });
@@ -167,6 +167,7 @@ pub(crate) fn show_boundary_calc_section(
             );
         } else {
             ui.add_space(4.0);
+            let name_width = (ui.available_width() - 120.0).max(220.0);
             Grid::new(format!("vol_bnd_list_{tab_tag}"))
                 .num_columns(3)
                 .striped(true)
@@ -193,10 +194,10 @@ pub(crate) fn show_boundary_calc_section(
                         ui.monospace(id_label);
                         ui.add(
                             egui::TextEdit::singleline(&mut entry.name)
-                                .desired_width(140.0)
+                                .desired_width(name_width)
                                 .hint_text("Polygon name"),
                         );
-                        if ui.small_button("Ã—").clicked() {
+                        if ui.small_button("x").clicked() {
                             remove_idx = Some(idx);
                         }
                         ui.end_row();
@@ -252,7 +253,7 @@ fn show_overlap_warnings(ui: &mut egui::Ui, warnings: &[String]) {
             "Warning: Overlapping boundary polygons detected (all polygons will still be calculated):",
         );
         for w in warnings {
-            ui.colored_label(amber, format!("  â€¢ {w}"));
+            ui.colored_label(amber, format!("  - {w}"));
         }
     });
 }
@@ -331,7 +332,7 @@ fn show_cut_fill_tab(ui: &mut egui::Ui, state: &mut AppState, surf_options: &[(S
                         format!("Total (Sum of {} Polygons)", disp.rows.len())
                     } else {
                         format!(
-                            "Total (Arithmetic Sum of {} Polygons â€” includes overlap)",
+                            "Total (Arithmetic Sum of {} Polygons - includes overlap)",
                             disp.rows.len()
                         )
                     };
@@ -392,7 +393,7 @@ fn show_cut_fill_metrics(
             ui.colored_label(
                 Color32::from_rgb(240, 170, 60),
                 format!(
-                    "Warning: Covered Area ({}) > Boundary Area ({}) â€” overlapping 2D triangles detected in input surface TIN.",
+                    "Warning: Covered Area ({}) > Boundary Area ({}) - overlapping 2D triangles detected in input surface TIN.",
                     units.format_area(r.covered_area_m2),
                     units.format_area(ba),
                 ),
@@ -431,7 +432,7 @@ fn show_multi_seam_tab(ui: &mut egui::Ui, state: &mut AppState, surf_options: &[
 
     ui.add_space(6.0);
     ui.horizontal(|ui| {
-        ui.strong("Coal Seams (Top â†’ Bottom):");
+        ui.strong("Coal Seams (Top -> Bottom):");
         if ui.small_button("+ Add Seam").clicked() {
             state.add_sr_seam_row();
         }
@@ -447,13 +448,13 @@ fn show_multi_seam_tab(ui: &mut egui::Ui, state: &mut AppState, surf_options: &[
             ui.horizontal(|ui| {
                 ui.label(format!("#{}:", idx + 1));
                 ui.add(egui::TextEdit::singleline(&mut row.name).desired_width(92.0));
-                if idx > 0 && ui.small_button("â†‘").clicked() {
+                if idx > 0 && ui.small_button("^").clicked() {
                     move_up_idx = Some(idx);
                 }
-                if idx + 1 < seam_len && ui.small_button("â†“").clicked() {
+                if idx + 1 < seam_len && ui.small_button("v").clicked() {
                     move_down_idx = Some(idx);
                 }
-                if ui.small_button("Ã—").clicked() {
+                if ui.small_button("x").clicked() {
                     remove_idx = Some(idx);
                 }
             });
@@ -489,7 +490,7 @@ fn show_multi_seam_tab(ui: &mut egui::Ui, state: &mut AppState, surf_options: &[
                     egui::DragValue::new(&mut row.sg)
                         .speed(0.01)
                         .range(0.1..=5.0)
-                        .suffix(" t/mÂ³"),
+                        .suffix(" t/m3"),
                 );
                 ui.label("Rec:");
                 ui.add(
@@ -541,7 +542,7 @@ fn show_multi_seam_tab(ui: &mut egui::Ui, state: &mut AppState, surf_options: &[
     if let Some(ref disp) = state.volume.last_multi_seam {
         ui.separator();
         ui.strong(format!(
-            "Multi-Seam SR: {} â†’ {} ({:.1} ms)",
+            "Multi-Seam SR: {} -> {} ({:.1} ms)",
             disp.topo_name, disp.pit_base_name, disp.elapsed_ms
         ));
         show_overlap_warnings(ui, &disp.overlap_warnings);
@@ -573,7 +574,7 @@ fn show_multi_seam_tab(ui: &mut egui::Ui, state: &mut AppState, surf_options: &[
                         format!("Total (Sum of {} Polygons)", disp.rows.len())
                     } else {
                         format!(
-                            "Total (Arithmetic Sum of {} Polygons â€” includes overlap)",
+                            "Total (Arithmetic Sum of {} Polygons - includes overlap)",
                             disp.rows.len()
                         )
                     };
@@ -662,7 +663,7 @@ fn show_multi_seam_metrics(
                         metric_row(ui, "Coal Tonnage", &units.format_mass(s.coal_tonnage_mt));
                         metric_row(
                             ui,
-                            "Below-CoT (â†’ Waste)",
+                            "Below-CoT (-> Waste)",
                             &units.format_volume(s.below_cot_volume_bcm),
                         );
                         metric_row(
@@ -739,7 +740,7 @@ fn show_overdig_tab(ui: &mut egui::Ui, state: &mut AppState, surf_options: &[(St
             );
             ui.end_row();
 
-            ui.label("Tolerance (Â±Ï„):");
+            ui.label("Tolerance (+/-tau):");
             let mut tol_disp = state
                 .project_settings
                 .units
@@ -777,7 +778,7 @@ fn show_overdig_tab(ui: &mut egui::Ui, state: &mut AppState, surf_options: &[(St
         let units = &state.project_settings.units;
         ui.separator();
         ui.strong(format!(
-            "Overdig/Underdig: {} vs {} (Â±{}, {:.1} ms)",
+            "Overdig/Underdig: {} vs {} (+/-{}, {:.1} ms)",
             disp.actual_name,
             disp.design_name,
             units.format_length(disp.result.tolerance_m),
@@ -808,7 +809,7 @@ fn show_overdig_tab(ui: &mut egui::Ui, state: &mut AppState, surf_options: &[(St
                         format!("Total (Sum of {} Polygons)", disp.rows.len())
                     } else {
                         format!(
-                            "Total (Arithmetic Sum of {} Polygons â€” includes overlap)",
+                            "Total (Arithmetic Sum of {} Polygons - includes overlap)",
                             disp.rows.len()
                         )
                     };
@@ -835,18 +836,18 @@ fn show_overdig_metrics(
         .show(ui, |ui| {
             metric_row(
                 ui,
-                "Overdig Vol (dZ < -Ï„)",
+                "Overdig Vol (dZ < -tau)",
                 &units.format_volume(r.overdig_volume_bcm),
             );
             metric_row(
                 ui,
-                "Overdig Excess (> Ï„)",
+                "Overdig Excess (> tau)",
                 &units.format_volume(r.overdig_excess_beyond_tol_bcm),
             );
             metric_row(ui, "Overdig Area", &units.format_area(r.overdig_area_m2));
             metric_row(
                 ui,
-                "On-Grade Area (|dZ| â‰¤ Ï„)",
+                "On-Grade Area (|dZ| <= tau)",
                 &units.format_area(r.on_grade_area_m2),
             );
             metric_row(
@@ -856,12 +857,12 @@ fn show_overdig_metrics(
             );
             metric_row(
                 ui,
-                "Underdig Vol (dZ > +Ï„)",
+                "Underdig Vol (dZ > +tau)",
                 &units.format_volume(r.underdig_volume_bcm),
             );
             metric_row(
                 ui,
-                "Underdig Excess (> Ï„)",
+                "Underdig Excess (> tau)",
                 &units.format_volume(r.underdig_excess_beyond_tol_bcm),
             );
             metric_row(ui, "Underdig Area", &units.format_area(r.underdig_area_m2));

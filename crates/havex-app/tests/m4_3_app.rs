@@ -1061,3 +1061,176 @@ fn display_order_up_down_and_lamp_toggle_preserve_layer_tree_and_vram() {
             .visible
     );
 }
+
+#[test]
+fn scroll_zoom_factor_is_faster_symmetric_and_clamped() {
+    use havex_app::panels::viewport3d::scroll_zoom_factor;
+
+    let zoom_in = scroll_zoom_factor(50.0);
+    let zoom_out = scroll_zoom_factor(-50.0);
+    assert!(zoom_in < 1.0 && zoom_out > 1.0);
+    // Exact multiplicative symmetry: zoom in then zoom out returns to original distance.
+    assert!((zoom_in * zoom_out - 1.0).abs() < 1e-12);
+    // ~2x faster than previous 0.0015 per scroll unit (old step at 50 was 0.075).
+    let delta_in = 1.0 - zoom_in;
+    assert!(
+        delta_in > 0.13 && delta_in < 0.16,
+        "expected ~2x faster zoom step, got {delta_in}"
+    );
+    // Safe clamps on extreme scroll deltas.
+    assert!((scroll_zoom_factor(10_000.0) - 0.25).abs() < 1e-12);
+    assert!((scroll_zoom_factor(-10_000.0) - 4.0).abs() < 1e-12);
+    assert!((scroll_zoom_factor(f64::NAN) - 1.0).abs() < 1e-12);
+
+    let mut cam = havex_render::Camera64::new([UTM_E, UTM_N, 100.0]).unwrap();
+    let d0 = cam.distance;
+    cam.zoom(zoom_in);
+    cam.zoom(zoom_out);
+    assert!((cam.distance - d0).abs() < 1e-9);
+    for _ in 0..50 {
+        cam.zoom(0.25);
+    }
+    assert!((cam.distance - havex_render::MIN_CAMERA_DISTANCE).abs() < 1e-12);
+}
+
+#[test]
+fn hotkey_c_pivot_does_not_shift_camera_target_and_still_orbits_around_pivot() {
+    let mut state = AppState::new();
+    let tin = build_plane_tin(UTM_E, UTM_N, 100.0, |x, _y| 100.0 + 0.1 * x);
+    let off_center_vertex = Vec3::new(tin.vertices[0][0], tin.vertices[0][1], tin.vertices[0][2]);
+    let _id = state.add_surface_tin("Slope", tin, None).unwrap();
+    let vw = 1280.0;
+    let vh = 720.0;
+    state.fit_camera_to_visible(vw / vh).unwrap();
+
+    let target_before = state.camera.target_rtc;
+    let eye_before = state.camera.eye_world();
+    let dist_before = state.camera.distance;
+
+    let (vx, vy) = state
+        .project_world_to_screen(off_center_vertex, vw, vh)
+        .unwrap();
+    let snapped = state
+        .set_pivot_from_screen_f64(f64::from(vx), f64::from(vy), vw, vh)
+        .unwrap();
+    assert!(snapped.distance_3d(off_center_vertex) < 1e-12);
+    assert!(state.active_pivot_world().distance_3d(off_center_vertex) < 1e-12);
+
+    // Camera view must NOT shift when setting pivot with C.
+    assert!((state.camera.target_rtc - target_before).length() < 1e-12);
+    assert!(state.camera.eye_world().distance_3d(eye_before) < 1e-12);
+    assert!((state.camera.distance - dist_before).abs() < 1e-12);
+
+    // Subsequent orbiting must rigidly rotate around the off-center pivot.
+    let pivot_px_before = state
+        .project_world_to_screen(off_center_vertex, vw, vh)
+        .unwrap();
+    let eye_to_pivot_before = state.camera.eye_world().distance_3d(off_center_vertex);
+    state.orbit_camera_around_pivot(0.45, -0.15);
+    let pivot_px_after = state
+        .project_world_to_screen(off_center_vertex, vw, vh)
+        .unwrap();
+    let eye_to_pivot_after = state.camera.eye_world().distance_3d(off_center_vertex);
+
+    assert!((eye_to_pivot_after - eye_to_pivot_before).abs() < 1e-9);
+    assert!(
+        (pivot_px_after.0 - pivot_px_before.0).abs() < 0.05
+            && (pivot_px_after.1 - pivot_px_before.1).abs() < 0.05,
+        "pivot drifted on screen during orbit: {pivot_px_before:?} -> {pivot_px_after:?}"
+    );
+}
+
+#[test]
+fn hotkey_f_tight_fit_excludes_hidden_and_lamp_off_layers_utm() {
+    let mut state = AppState::new();
+    let vis_tin = build_plane_tin(UTM_E, UTM_N, 100.0, |_, _| 100.0);
+    let vis_id = state.add_surface_tin("VisiblePit", vis_tin, None).unwrap();
+
+    // Faraway hidden surface (visible = false).
+    let hidden_tin = build_plane_tin(UTM_E + 5_000.0, UTM_N + 5_000.0, 200.0, |_, _| 200.0);
+    let hidden_id = state
+        .add_surface_tin("HiddenFar", hidden_tin, None)
+        .unwrap();
+    state
+        .surfaces
+        .iter_mut()
+        .find(|s| s.id == hidden_id)
+        .unwrap()
+        .visible = false;
+    state.sync_surface_layer(&hidden_id).unwrap();
+
+    // Faraway CAD boundary with Layer Tree visible=true but Display lamp OFF (display_visible=false).
+    let far_poly = BoundaryPolygon {
+        exterior: vec![
+            Vec2::new(UTM_E + 8_000.0, UTM_N + 8_000.0),
+            Vec2::new(UTM_E + 8_500.0, UTM_N + 8_000.0),
+            Vec2::new(UTM_E + 8_500.0, UTM_N + 8_500.0),
+            Vec2::new(UTM_E + 8_000.0, UTM_N + 8_500.0),
+        ],
+        holes: Vec::new(),
+    };
+    let far_feat = BoundaryFeature {
+        id: 1,
+        label: "FAR_OFF".to_string(),
+        source_layer: "BND".to_string(),
+        aabb: far_poly.aabb().unwrap(),
+        area_2d: far_poly.area_2d(),
+        polygon: far_poly,
+        exterior_z: Vec::new(),
+        holes_z: Vec::new(),
+    };
+    let lamp_off_bnd_id = state
+        .add_boundary_features("LampOffFar", vec![far_feat], None)
+        .unwrap();
+    state
+        .set_layer_display_visible(&lamp_off_bnd_id, false)
+        .unwrap();
+
+    let aspect = 16.0 / 9.0;
+    state.set_top_view_north_up();
+    state.fit_camera_to_visible(aspect).unwrap();
+
+    // Target must center strictly on the 100x100 visible pit, ignoring hidden & lamp-off layers.
+    let target = state.camera.target_world();
+    assert!((target.x - (UTM_E + 50.0)).abs() < 1e-6);
+    assert!((target.y - (UTM_N + 50.0)).abs() < 1e-6);
+
+    // Tight fit check: all 4 corners fit inside NDC [-1, 1] and fill ~90-98% of vertical FOV.
+    let vp = state.camera.view_proj_reverse_z_f64(aspect).unwrap();
+    let origin = state.camera.project_origin;
+    let corners = [
+        Vec3::new(UTM_E, UTM_N, 100.0),
+        Vec3::new(UTM_E + 100.0, UTM_N, 100.0),
+        Vec3::new(UTM_E + 100.0, UTM_N + 100.0, 100.0),
+        Vec3::new(UTM_E, UTM_N + 100.0, 100.0),
+    ];
+    let mut max_abs_ndc_y = 0.0_f64;
+    for c in corners {
+        let clip = vp * glam::DVec4::new(c.x - origin[0], c.y - origin[1], c.z - origin[2], 1.0);
+        let ndc_x = (clip.x / clip.w).abs();
+        let ndc_y = (clip.y / clip.w).abs();
+        assert!(
+            ndc_x < 1.0 && ndc_y < 1.0,
+            "corner clipped: ({ndc_x}, {ndc_y})"
+        );
+        max_abs_ndc_y = max_abs_ndc_y.max(ndc_y);
+    }
+    assert!(
+        max_abs_ndc_y > 0.88 && max_abs_ndc_y < 0.99,
+        "expected tight fit (~95% of limiting axis), got max |ndc_y| = {max_abs_ndc_y}"
+    );
+
+    // When ALL layers are hidden, F must NOT fall back to hidden layer bounds.
+    state
+        .surfaces
+        .iter_mut()
+        .find(|s| s.id == vis_id)
+        .unwrap()
+        .visible = false;
+    state.sync_surface_layer(&vis_id).unwrap();
+    let target_saved = state.camera.target_rtc;
+    let dist_saved = state.camera.distance;
+    state.fit_camera_to_visible(aspect).unwrap();
+    assert!((state.camera.target_rtc - target_saved).length() < 1e-12);
+    assert!((state.camera.distance - dist_saved).abs() < 1e-12);
+}

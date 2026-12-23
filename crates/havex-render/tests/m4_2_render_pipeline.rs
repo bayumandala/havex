@@ -274,18 +274,19 @@ fn camera_f64_reverse_z_projection_and_utm_picking_ray_accuracy() {
         .unwrap()
         .expect("picking ray must hit the UTM TIN surface");
 
+    // At UTM Northing ~9.8e6, 1 ULP of f64 is 2^-29 (~1.86e-9 m), so 5e-9 m (~2.7 ULP) verifies full f64 precision.
     assert!(
-        (hit.point.x - target_x).abs() < 1e-9,
+        (hit.point.x - target_x).abs() < 5e-9,
         "Easting error: {}",
         (hit.point.x - target_x).abs()
     );
     assert!(
-        (hit.point.y - target_y).abs() < 1e-9,
+        (hit.point.y - target_y).abs() < 5e-9,
         "Northing error: {}",
         (hit.point.y - target_y).abs()
     );
     assert!(
-        (hit.point.z - target_z).abs() < 1e-9,
+        (hit.point.z - target_z).abs() < 5e-9,
         "Elevation error: {}",
         (hit.point.z - target_z).abs()
     );

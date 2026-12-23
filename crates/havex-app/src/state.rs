@@ -5520,7 +5520,7 @@ impl AppState {
         }
     }
 
-    /// Set the 3D orbit pivot to an exact `f64` world point and center the camera on it.
+    /// Set the 3D orbit pivot to an exact `f64` world point without shifting the current camera view.
     pub fn set_pivot_center_world(&mut self, world: Vec3) {
         self.set_pivot_center_world_with_kind(world, "point");
     }
@@ -5531,17 +5531,11 @@ impl AppState {
         }
         let was_unset = self.pivot_world.is_none();
         self.pivot_world = Some(world);
-        let origin = self.camera.project_origin;
-        self.camera.target_rtc = glam::DVec3::new(
-            world.x - origin[0],
-            world.y - origin[1],
-            world.z - origin[2],
-        );
         if was_unset {
             self.show_pivot_axis = true;
         }
         self.status_message = format!(
-            "Centre pivot ({snap_kind}): E={:.3} m, N={:.3} m, Z={:.3} m",
+            "Pivot set ({snap_kind}): E={:.3} m, N={:.3} m, Z={:.3} m",
             world.x, world.y, world.z
         );
     }
@@ -7022,7 +7016,9 @@ impl AppState {
         Ok(())
     }
 
-    /// Fit camera to the union AABB of all visible surfaces and boundaries (or all loaded data if none visible).
+    /// Fit camera tightly to the union AABB of active/visible surfaces and boundaries only.
+    ///
+    /// Hidden layers (unchecked in Layer Tree or lamp-disabled in Display) are never included.
     pub fn fit_camera_to_visible(&mut self, aspect: f64) -> Result<(), AppError> {
         let mut union: Option<Aabb3> = None;
         let expand_union = |union: &mut Option<Aabb3>, a: Aabb3| {
@@ -7035,31 +7031,22 @@ impl AppState {
             });
         };
 
-        for surf in self.surfaces.iter().filter(|s| s.visible) {
+        for surf in self.surfaces.iter().filter(|s| s.is_displayed()) {
             if let Some(bb) = surf.bounds_aabb() {
                 expand_union(&mut union, bb);
             }
         }
-        for bnd in self.boundaries.iter().filter(|b| b.visible) {
+        for bnd in self.boundaries.iter().filter(|b| b.is_displayed()) {
             if let Some(bb) = bnd.aabb_3d() {
                 expand_union(&mut union, bb);
             }
         }
-        if union.is_none() {
-            for surf in &self.surfaces {
-                if let Some(bb) = surf.bounds_aabb() {
-                    expand_union(&mut union, bb);
-                }
-            }
-            for bnd in &self.boundaries {
-                if let Some(bb) = bnd.aabb_3d() {
-                    expand_union(&mut union, bb);
-                }
-            }
-        }
+
         if let Some(bounds) = union {
             self.camera.fit_to_bounds(bounds, aspect)?;
-            self.status_message = "Zoom extents fitted to active data.".to_string();
+            self.status_message = "Zoom extents fitted to visible layers.".to_string();
+        } else {
+            self.status_message = "No visible layers to fit.".to_string();
         }
         Ok(())
     }
