@@ -734,3 +734,17 @@ fn boundary_peel_removes_concave_bridge_triangles_without_interior_holes_utm() {
         "AllTriangles at 25m should drop triangles with 28.28m interior diagonals"
     );
 }
+
+#[test]
+fn build_cdt_remaps_duplicate_xy_vertex_referenced_by_breakline() {
+    let pts = vec![
+        Vec3::new(0.0, 0.0, 10.0) + UTM_SHIFT,
+        Vec3::new(10.0, 0.0, 10.0) + UTM_SHIFT,
+        Vec3::new(0.0, 10.0, 10.0) + UTM_SHIFT,
+        Vec3::new(10.0, 10.0, 10.0) + UTM_SHIFT,
+        Vec3::new(0.0, 0.0, 12.0) + UTM_SHIFT, // duplicate XY of vertex 0
+    ];
+    let mesh = build_cdt(&pts, &[[4, 3]], 1e-10).unwrap();
+    assert_all_ccw_and_valid(&mesh, 1e-10);
+    assert!(!mesh.breakline_edges.is_empty());
+}

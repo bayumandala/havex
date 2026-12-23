@@ -42,6 +42,7 @@ struct Triangulation {
     pts: Vec<Vec2>,
     tris: Vec<Tri>,
     vertex_to_tri: Vec<u32>,
+    dup_remap: Vec<u32>,
     flip_stack: Vec<(u32, usize)>,
 }
 
@@ -56,6 +57,7 @@ impl Triangulation {
         vertex_to_tri[n as usize] = 0;
         vertex_to_tri[(n + 1) as usize] = 0;
         vertex_to_tri[(n + 2) as usize] = 0;
+        let dup_remap: Vec<u32> = (0..local_pts.len() as u32).collect();
 
         let tris = vec![Tri {
             v: [n, n + 1, n + 2],
@@ -66,6 +68,7 @@ impl Triangulation {
             pts: local_pts,
             tris,
             vertex_to_tri,
+            dup_remap,
             flip_stack: Vec::with_capacity(64),
         }
     }
@@ -166,8 +169,17 @@ impl Triangulation {
         let p1 = self.pts[t.v[1] as usize];
         let p2 = self.pts[t.v[2] as usize];
 
-        // Skip exact duplicate XY points.
-        if p == p0 || p == p1 || p == p2 {
+        // Skip exact duplicate XY points, recording canonical remap for breaklines.
+        if p == p0 {
+            self.dup_remap[vi as usize] = t.v[0];
+            return Ok(t_idx);
+        }
+        if p == p1 {
+            self.dup_remap[vi as usize] = t.v[1];
+            return Ok(t_idx);
+        }
+        if p == p2 {
+            self.dup_remap[vi as usize] = t.v[2];
             return Ok(t_idx);
         }
 
@@ -907,7 +919,19 @@ pub fn build_cdt(
     let constrained_edges = if breaklines.is_empty() {
         Vec::new()
     } else {
-        tri_state.recover_constraints(breaklines)?
+        let remapped: Vec<[u32; 2]> = breaklines
+            .iter()
+            .filter_map(|&[u, v]| {
+                let ru = tri_state.dup_remap.get(u as usize).copied().unwrap_or(u);
+                let rv = tri_state.dup_remap.get(v as usize).copied().unwrap_or(v);
+                (ru != rv).then_some([ru, rv])
+            })
+            .collect();
+        if remapped.is_empty() {
+            Vec::new()
+        } else {
+            tri_state.recover_constraints(&remapped)?
+        }
     };
 
     // Strip super-triangle vertices and filter degenerate triangles.
@@ -949,19 +973,21 @@ pub fn build_cdt(
     triangles.dedup();
 
     // Verify all constrained edges are present in the final triangle topology.
-    let mut present_edges: BTreeSet<[u32; 2]> = BTreeSet::new();
-    for &[a, b, c] in &triangles {
-        present_edges.insert(canonical_edge(a, b));
-        present_edges.insert(canonical_edge(b, c));
-        present_edges.insert(canonical_edge(c, a));
-    }
-    for &edge in &constrained_edges {
-        if !present_edges.contains(&edge) {
-            return Err(GeomError::ConstraintRecoveryFailed {
-                u: edge[0],
-                v: edge[1],
-                reason: "constraint edge missing from final triangulated mesh".to_string(),
-            });
+    if !constrained_edges.is_empty() {
+        let mut present_edges: BTreeSet<[u32; 2]> = BTreeSet::new();
+        for &[a, b, c] in &triangles {
+            present_edges.insert(canonical_edge(a, b));
+            present_edges.insert(canonical_edge(b, c));
+            present_edges.insert(canonical_edge(c, a));
+        }
+        for &edge in &constrained_edges {
+            if !present_edges.contains(&edge) {
+                return Err(GeomError::ConstraintRecoveryFailed {
+                    u: edge[0],
+                    v: edge[1],
+                    reason: "constraint edge missing from final triangulated mesh".to_string(),
+                });
+            }
         }
     }
 

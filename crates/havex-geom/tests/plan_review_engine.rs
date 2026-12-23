@@ -519,3 +519,49 @@ fn adaptive_grid_sampler_covers_dz_design_mask_and_nan_outside() {
     assert!(grid.z_actual[idx_nan].is_nan());
     assert!(grid.dz[idx_nan].is_nan());
 }
+
+#[test]
+fn build_dz_bins_guards_non_finite_and_tolerance_below_0_05_matches_totals() {
+    // Non-finite and huge spans must never hang or OOM.
+    let bins_inf = build_dz_bins(PlanReviewMode::Cut, f64::NEG_INFINITY, 5.0, 1.0, 0.5);
+    assert!(!bins_inf.is_empty());
+    let bins_huge = build_dz_bins(PlanReviewMode::Cut, -1e17, 5.0, 1.0, 0.5);
+    assert!(bins_huge.len() <= havex_geom::plan_review::MAX_DZ_BINS + 3);
+
+    // tolerance_m = 0.0 must match between totals.on_design_area_m2 and On-Design bin.
+    let topo_prev = make_grid_tin(0.0, 10.0, 0.0, 10.0, 2, 2, |_, _| 100.0);
+    let design = make_grid_tin(0.0, 10.0, 0.0, 10.0, 2, 2, |_, _| 90.0);
+    let topo_actual = make_grid_tin(0.0, 10.0, 0.0, 10.0, 2, 2, |_, _| 90.03);
+    let opts = PlanReviewOptions {
+        mode: PlanReviewMode::Cut,
+        tolerance_m: 0.0,
+        dz_interval_m: 1.0,
+        dz_min_m: -5.0,
+        dz_max_m: 5.0,
+        eval_boundary: None,
+        blocks: &[],
+        hotspot_min_sep_m: 50.0,
+        max_hotspots_per_kind: 5,
+    };
+    let res = compute_plan_review(&topo_prev, &design, &topo_actual, &opts).unwrap();
+    let on_bin_area: f64 = res
+        .elevation_classes
+        .iter()
+        .filter(|c| c.bin.category == DzBinCategory::OnDesign)
+        .map(|c| c.area_m2)
+        .sum();
+    let PlanReviewZoneGeomMetrics::Cut { in_design, .. } = res.totals else {
+        panic!("expected Cut metrics");
+    };
+    assert!((in_design.on_design_area_m2 - on_bin_area).abs() < 1e-6);
+    assert!(in_design.on_design_area_m2 < 1e-6);
+
+    // Excessive bin count is rejected cleanly.
+    let bad_opts = PlanReviewOptions {
+        dz_min_m: -1e9,
+        dz_max_m: 1e9,
+        dz_interval_m: 0.1,
+        ..opts
+    };
+    assert!(compute_plan_review(&topo_prev, &design, &topo_actual, &bad_opts).is_err());
+}

@@ -89,15 +89,23 @@ pub fn clip_tin_to_boundaries(
     let boundary_bvh = FlatBvh::build_from_aabbs(&boundary_tri_aabbs);
 
     let mut all_boundary_edges_local: Vec<(Vec2, Vec2, Aabb2)> = Vec::new();
-    let mut all_boundary_pts_local: Vec<Vec2> = Vec::new();
     for (ext_local, holes_local, _) in &union.polygons_local {
         push_ring_edges(ext_local, &mut all_boundary_edges_local);
-        all_boundary_pts_local.extend_from_slice(ext_local);
         for h in holes_local {
             push_ring_edges(h, &mut all_boundary_edges_local);
-            all_boundary_pts_local.extend_from_slice(h);
         }
     }
+    let boundary_edge_aabbs: Vec<Aabb3> = all_boundary_edges_local
+        .iter()
+        .map(|(_, _, bb)| {
+            Aabb3::new(
+                Vec3::new(bb.min.x, bb.min.y, 0.0),
+                Vec3::new(bb.max.x, bb.max.y, 0.0),
+            )
+        })
+        .collect();
+    let boundary_edge_bvh = FlatBvh::build_from_aabbs(&boundary_edge_aabbs);
+    let mut edge_cands: Vec<u32> = Vec::with_capacity(32);
 
     // Filter candidate TIN triangles overlapping the union boundary AABB via BVH.
     bvh.query_aabb_2d(union.union_aabb, &mut cand_tris);
@@ -142,13 +150,14 @@ pub fn clip_tin_to_boundaries(
             }
         }
 
-        let strictly_inside = !triangle_touches_boundary(
+        let strictly_inside = !triangle_touches_boundary_indexed(
             la,
             lb,
             lc,
             tri_local_bb,
             &all_boundary_edges_local,
-            &all_boundary_pts_local,
+            &boundary_edge_bvh,
+            &mut edge_cands,
         ) && union.polygons_local.iter().any(|(ext_l, holes_l, bb_l)| {
             bb_l.contains_point(la)
                 && bb_l.contains_point(lb)
@@ -876,16 +885,26 @@ fn triangle_aabb2(a: Vec2, b: Vec2, c: Vec2) -> Aabb2 {
     bb
 }
 
-fn triangle_touches_boundary(
+fn triangle_touches_boundary_indexed(
     a: Vec2,
     b: Vec2,
     c: Vec2,
     tri_bb: Aabb2,
     edges: &[(Vec2, Vec2, Aabb2)],
-    pts: &[Vec2],
+    edge_bvh: &FlatBvh,
+    edge_cands: &mut Vec<u32>,
 ) -> bool {
+    edge_cands.clear();
+    edge_bvh.query_aabb_2d(tri_bb, edge_cands);
+    if edge_cands.is_empty() {
+        return false;
+    }
     let tri_edges = [(a, b), (b, c), (c, a)];
-    for &(ea, eb, ebb) in edges {
+    let zero_frame = LocalFrame::new(Vec3::ZERO);
+    for &ei in edge_cands.iter() {
+        let Some(&(ea, eb, ebb)) = edges.get(ei as usize) else {
+            continue;
+        };
         if !tri_bb.intersects(ebb) {
             continue;
         }
@@ -899,10 +918,9 @@ fn triangle_touches_boundary(
                 return true;
             }
         }
-    }
-    let zero_frame = LocalFrame::new(Vec3::ZERO);
-    for &p in pts {
-        if tri_bb.contains_point(p) && point_in_triangle_2d(p, a, b, c, zero_frame) {
+        if (tri_bb.contains_point(ea) && point_in_triangle_2d(ea, a, b, c, zero_frame))
+            || (tri_bb.contains_point(eb) && point_in_triangle_2d(eb, a, b, c, zero_frame))
+        {
             return true;
         }
     }

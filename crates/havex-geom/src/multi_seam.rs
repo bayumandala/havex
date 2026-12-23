@@ -874,118 +874,126 @@ pub fn compute_multi_seam_sr(
         .collect();
 
     let seam_count = prepared_seams.len();
+    const MULTI_SEAM_CHUNK_SIZE: usize = 512;
+    let tri_count = topo.triangles.len();
+    let num_chunks = tri_count.div_ceil(MULTI_SEAM_CHUNK_SIZE);
 
-    // Parallel per-triangle evaluation collected in deterministic triangle index order.
-    let per_tri: Vec<MultiSeamTriAccum> = (0..topo.triangles.len())
+    // Parallel fixed-chunk evaluation collected in deterministic chunk order.
+    let per_chunk: Vec<MultiSeamTriAccum> = (0..num_chunks)
         .into_par_iter()
-        .map_init(WorkerScratch::new, |scratch, ti| {
+        .map_init(WorkerScratch::new, |scratch, chunk_idx| {
+            let start = chunk_idx * MULTI_SEAM_CHUNK_SIZE;
+            let end = (start + MULTI_SEAM_CHUNK_SIZE).min(tri_count);
             let mut acc = MultiSeamTriAccum::new(seam_count);
-            let &[i0, i1, i2] = &topo.triangles[ti];
-            let (Some(a0), Some(a1), Some(a2)) = (
-                topo.vertex_vec3(i0),
-                topo.vertex_vec3(i1),
-                topo.vertex_vec3(i2),
-            ) else {
-                return acc;
-            };
 
-            let tri_topo_bb = triangle_aabb2(a0.xy(), a1.xy(), a2.xy());
-            if !tri_topo_bb.intersects(base_aabb_xy) {
-                return acc;
-            }
-            if let Some(mask) = &boundary_mask {
-                if !tri_topo_bb.intersects(mask.aabb) {
-                    return acc;
-                }
-            }
-
-            scratch.base_cands.clear();
-            base_bvh.query_aabb_2d(tri_topo_bb, &mut scratch.base_cands);
-            if scratch.base_cands.is_empty() {
-                return acc;
-            }
-
-            let frame = LocalFrame::new(a0);
-            let tl0 = Vec3::ZERO;
-            let tl1 = frame.to_local(a1);
-            let tl2 = frame.to_local(a2);
-            let Some(plane_topo) = PlaneZ::from_triangle_local(tl0, tl1, tl2) else {
-                return acc;
-            };
-            let topo_poly = StackPoly2D::from_triangle(tl0.xy(), tl1.xy(), tl2.xy());
-
-            for bi_idx in 0..scratch.base_cands.len() {
-                let bi = scratch.base_cands[bi_idx];
-                let Some(&[j0, j1, j2]) = pit_base.triangles.get(bi as usize) else {
-                    continue;
-                };
-                let (Some(b0), Some(b1), Some(b2)) = (
-                    pit_base.vertex_vec3(j0),
-                    pit_base.vertex_vec3(j1),
-                    pit_base.vertex_vec3(j2),
+            for ti in start..end {
+                let &[i0, i1, i2] = &topo.triangles[ti];
+                let (Some(a0), Some(a1), Some(a2)) = (
+                    topo.vertex_vec3(i0),
+                    topo.vertex_vec3(i1),
+                    topo.vertex_vec3(i2),
                 ) else {
                     continue;
                 };
 
-                let tri_base_bb = triangle_aabb2(b0.xy(), b1.xy(), b2.xy());
-                let Some(pair_bb) = aabb2_intersection(tri_topo_bb, tri_base_bb) else {
+                let tri_topo_bb = triangle_aabb2(a0.xy(), a1.xy(), a2.xy());
+                if !tri_topo_bb.intersects(base_aabb_xy) {
                     continue;
-                };
+                }
                 if let Some(mask) = &boundary_mask {
-                    if !pair_bb.intersects(mask.aabb) {
+                    if !tri_topo_bb.intersects(mask.aabb) {
                         continue;
                     }
                 }
 
-                let bl0 = frame.to_local(b0);
-                let bl1 = frame.to_local(b1);
-                let bl2 = frame.to_local(b2);
-                let Some(plane_base) = PlaneZ::from_triangle_local(bl0, bl1, bl2) else {
-                    continue;
-                };
-
-                let base_poly = StackPoly2D::from_triangle(bl0.xy(), bl1.xy(), bl2.xy());
-                let overlap = clip_convex_by_convex_local(&topo_poly, &base_poly);
-                if overlap.is_empty() {
+                scratch.base_cands.clear();
+                base_bvh.query_aabb_2d(tri_topo_bb, &mut scratch.base_cands);
+                if scratch.base_cands.is_empty() {
                     continue;
                 }
 
-                if let Some(mask) = &boundary_mask {
-                    scratch.bnd_cands.clear();
-                    mask.bvh.query_aabb_2d(pair_bb, &mut scratch.bnd_cands);
-                    for bk_idx in 0..scratch.bnd_cands.len() {
-                        let bk = scratch.bnd_cands[bk_idx];
-                        let Some(&[w0, w1, w2]) = mask.triangles.get(bk as usize) else {
+                let frame = LocalFrame::new(a0);
+                let tl0 = Vec3::ZERO;
+                let tl1 = frame.to_local(a1);
+                let tl2 = frame.to_local(a2);
+                let Some(plane_topo) = PlaneZ::from_triangle_local(tl0, tl1, tl2) else {
+                    continue;
+                };
+                let topo_poly = StackPoly2D::from_triangle(tl0.xy(), tl1.xy(), tl2.xy());
+
+                for bi_idx in 0..scratch.base_cands.len() {
+                    let bi = scratch.base_cands[bi_idx];
+                    let Some(&[j0, j1, j2]) = pit_base.triangles.get(bi as usize) else {
+                        continue;
+                    };
+                    let (Some(b0), Some(b1), Some(b2)) = (
+                        pit_base.vertex_vec3(j0),
+                        pit_base.vertex_vec3(j1),
+                        pit_base.vertex_vec3(j2),
+                    ) else {
+                        continue;
+                    };
+
+                    let tri_base_bb = triangle_aabb2(b0.xy(), b1.xy(), b2.xy());
+                    let Some(pair_bb) = aabb2_intersection(tri_topo_bb, tri_base_bb) else {
+                        continue;
+                    };
+                    if let Some(mask) = &boundary_mask {
+                        if !pair_bb.intersects(mask.aabb) {
                             continue;
-                        };
-                        let bnd_poly = StackPoly2D::from_triangle(
-                            frame.to_local_2d(w0),
-                            frame.to_local_2d(w1),
-                            frame.to_local_2d(w2),
-                        );
-                        let clipped = clip_convex_by_convex_local(&overlap, &bnd_poly);
-                        if !clipped.is_empty() {
-                            handle_global_overlap(
-                                &clipped,
-                                plane_topo,
-                                plane_base,
-                                frame,
-                                &prepared_seams,
-                                scratch,
-                                &mut acc,
-                            );
                         }
                     }
-                } else {
-                    handle_global_overlap(
-                        &overlap,
-                        plane_topo,
-                        plane_base,
-                        frame,
-                        &prepared_seams,
-                        scratch,
-                        &mut acc,
-                    );
+
+                    let bl0 = frame.to_local(b0);
+                    let bl1 = frame.to_local(b1);
+                    let bl2 = frame.to_local(b2);
+                    let Some(plane_base) = PlaneZ::from_triangle_local(bl0, bl1, bl2) else {
+                        continue;
+                    };
+
+                    let base_poly = StackPoly2D::from_triangle(bl0.xy(), bl1.xy(), bl2.xy());
+                    let overlap = clip_convex_by_convex_local(&topo_poly, &base_poly);
+                    if overlap.is_empty() {
+                        continue;
+                    }
+
+                    if let Some(mask) = &boundary_mask {
+                        scratch.bnd_cands.clear();
+                        mask.bvh.query_aabb_2d(pair_bb, &mut scratch.bnd_cands);
+                        for bk_idx in 0..scratch.bnd_cands.len() {
+                            let bk = scratch.bnd_cands[bk_idx];
+                            let Some(&[w0, w1, w2]) = mask.triangles.get(bk as usize) else {
+                                continue;
+                            };
+                            let bnd_poly = StackPoly2D::from_triangle(
+                                frame.to_local_2d(w0),
+                                frame.to_local_2d(w1),
+                                frame.to_local_2d(w2),
+                            );
+                            let clipped = clip_convex_by_convex_local(&overlap, &bnd_poly);
+                            if !clipped.is_empty() {
+                                handle_global_overlap(
+                                    &clipped,
+                                    plane_topo,
+                                    plane_base,
+                                    frame,
+                                    &prepared_seams,
+                                    scratch,
+                                    &mut acc,
+                                );
+                            }
+                        }
+                    } else {
+                        handle_global_overlap(
+                            &overlap,
+                            plane_topo,
+                            plane_base,
+                            frame,
+                            &prepared_seams,
+                            scratch,
+                            &mut acc,
+                        );
+                    }
                 }
             }
 
@@ -1006,7 +1014,7 @@ pub fn compute_multi_seam_sr(
     let mut seam_inverted = vec![NeumaierSum::default(); seam_count];
     let mut seam_overlap = vec![NeumaierSum::default(); seam_count];
 
-    for acc in per_tri {
+    for acc in per_chunk {
         total_excav.add(acc.excavation_vol);
         cut_footprint.add(acc.cut_footprint_area);
         global_covered.add(acc.global_covered_area);

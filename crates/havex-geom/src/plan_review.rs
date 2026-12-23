@@ -241,8 +241,11 @@ fn fmt_g(val: f64) -> String {
     }
 }
 
+/// Maximum total ΔZ bins accepted by `compute_plan_review` and `build_dz_bins`.
+pub const MAX_DZ_BINS: usize = 4096;
+
 /// Build ordered ΔZ bins from extreme overdig/overfill (`-inf`) to extreme underdig/underfill (`+inf`),
-/// matching `havvr-desktop-havlabs/src/rainbow_contour/metrics.py::build_dz_bins` 100%.
+/// matching `havvr-desktop-havlabs/src/rainbow_contour/metrics.py::build_dz_bins`.
 pub fn build_dz_bins(
     mode: PlanReviewMode,
     dz_min: f64,
@@ -250,10 +253,25 @@ pub fn build_dz_bins(
     dz_interval: f64,
     tolerance: f64,
 ) -> Vec<DzBinSpec> {
-    let tol = tolerance.abs().max(0.05);
-    let step = dz_interval.max(0.1);
-    let lo_bound = dz_min.min(-tol - step);
-    let hi_bound = dz_max.max(tol + step);
+    let tol = if tolerance.is_finite() {
+        let t = tolerance.abs();
+        if t == 0.0 {
+            0.0
+        } else {
+            t
+        }
+    } else {
+        0.5
+    };
+    let step = if dz_interval.is_finite() {
+        dz_interval.max(0.1)
+    } else {
+        1.0
+    };
+    let lo_raw = if dz_min.is_finite() { dz_min } else { -5.0 };
+    let hi_raw = if dz_max.is_finite() { dz_max } else { 5.0 };
+    let lo_bound = lo_raw.min(-tol - step);
+    let hi_bound = hi_raw.max(tol + step);
 
     let (neg_label, pos_label, neg_cat, pos_cat) = match mode {
         PlanReviewMode::Cut => (
@@ -270,19 +288,28 @@ pub fn build_dz_bins(
         ),
     };
 
-    let mut neg_edges = vec![-tol];
+    let max_per_side = MAX_DZ_BINS / 2;
+    let mut neg_edges = vec![if tol == 0.0 { 0.0 } else { -tol }];
     let mut cur = -tol - step;
-    while cur > lo_bound - 1e-9 {
+    while cur > lo_bound - 1e-9 && neg_edges.len() < max_per_side {
         neg_edges.push((cur * 1e6).round() / 1e6);
-        cur -= step;
+        let next = cur - step;
+        if next >= cur {
+            break;
+        }
+        cur = next;
     }
     neg_edges.reverse();
 
     let mut pos_edges = vec![tol];
     let mut cur = tol + step;
-    while cur < hi_bound + 1e-9 {
+    while cur < hi_bound + 1e-9 && pos_edges.len() < max_per_side {
         pos_edges.push((cur * 1e6).round() / 1e6);
-        cur += step;
+        let next = cur + step;
+        if next <= cur {
+            break;
+        }
+        cur = next;
     }
 
     let mut bins = Vec::with_capacity(neg_edges.len() + pos_edges.len() + 1);
@@ -565,8 +592,8 @@ struct TriPlanAccum {
     bins: Vec<BinAccum>,
     blocks: Vec<ZoneAccum>, // len == blocks.len() + 1 (last is "Outside Master Block") if blocks non-empty
     new_cleared_area: f64,
-    best_neg_hotspot: Option<HotspotCandidate>,
-    best_pos_hotspot: Option<HotspotCandidate>,
+    neg_hotspots: Vec<HotspotCandidate>,
+    pos_hotspots: Vec<HotspotCandidate>,
 }
 
 impl TriPlanAccum {
@@ -577,8 +604,8 @@ impl TriPlanAccum {
             bins: vec![BinAccum::default(); bin_count],
             blocks: vec![ZoneAccum::default(); block_slots],
             new_cleared_area: 0.0,
-            best_neg_hotspot: None,
-            best_pos_hotspot: None,
+            neg_hotspots: Vec::new(),
+            pos_hotspots: Vec::new(),
         }
     }
 }
@@ -1397,6 +1424,14 @@ pub fn compute_plan_review(
             options.dz_min_m, options.dz_max_m
         )));
     }
+    let effective_step = options.dz_interval_m.max(0.1);
+    let est_bins = ((options.dz_max_m - options.dz_min_m) / effective_step).ceil();
+    if !est_bins.is_finite() || est_bins > MAX_DZ_BINS as f64 {
+        return Err(GeomError::InvalidParameter(format!(
+            "dz range [{}..{}] with interval {} exceeds maximum {} bins",
+            options.dz_min_m, options.dz_max_m, options.dz_interval_m, MAX_DZ_BINS
+        )));
+    }
     if !options.hotspot_min_sep_m.is_finite() || options.hotspot_min_sep_m < 0.0 {
         return Err(GeomError::InvalidParameter(format!(
             "hotspot_min_sep_m must be finite and >= 0, got {}",
@@ -1439,7 +1474,11 @@ pub fn compute_plan_review(
     let bin_count = bins.len();
     let block_count = block_masks.len();
 
-    let per_tri: Vec<TriPlanAccum> = (0..topo_actual.triangles.len())
+    const PLAN_REVIEW_CHUNK_SIZE: usize = 512;
+    let tri_count = topo_actual.triangles.len();
+    let num_chunks = tri_count.div_ceil(PLAN_REVIEW_CHUNK_SIZE);
+
+    let per_chunk: Vec<TriPlanAccum> = (0..num_chunks)
         .into_par_iter()
         .map_init(
             || {
@@ -1468,248 +1507,266 @@ pub fn compute_plan_review(
                 in_des_pieces,
                 block_bufs,
             ),
-             ti| {
+             chunk_idx| {
+                let start = chunk_idx * PLAN_REVIEW_CHUNK_SIZE;
+                let end = (start + PLAN_REVIEW_CHUNK_SIZE).min(tri_count);
                 let mut acc = TriPlanAccum::new(bin_count, block_count);
-                let &[i0, i1, i2] = &topo_actual.triangles[ti];
-                let (Some(a0), Some(a1), Some(a2)) = (
-                    topo_actual.vertex_vec3(i0),
-                    topo_actual.vertex_vec3(i1),
-                    topo_actual.vertex_vec3(i2),
-                ) else {
-                    return acc;
-                };
 
-                let tri_act_bb = triangle_aabb2(a0.xy(), a1.xy(), a2.xy());
-                if let Some(mask) = &eval_mask {
-                    if !tri_act_bb.intersects(mask.aabb) {
-                        return acc;
-                    }
-                }
+                for ti in start..end {
+                    let mut tri_best_neg: Option<HotspotCandidate> = None;
+                    let mut tri_best_pos: Option<HotspotCandidate> = None;
 
-                let frame = LocalFrame::new(a0);
-                let al0 = Vec3::ZERO;
-                let al1 = frame.to_local(a1);
-                let al2 = frame.to_local(a2);
-                let Some(plane_actual) = PlaneZ::from_triangle_local(al0, al1, al2) else {
-                    return acc;
-                };
-                let act_tri_poly = clean_convex_poly_local(&StackPoly2D::from_triangle(
-                    al0.xy(),
-                    al1.xy(),
-                    al2.xy(),
-                ));
-                if act_tri_poly.is_empty() {
-                    return acc;
-                }
+                    let &[i0, i1, i2] = &topo_actual.triangles[ti];
+                    let (Some(a0), Some(a1), Some(a2)) = (
+                        topo_actual.vertex_vec3(i0),
+                        topo_actual.vertex_vec3(i1),
+                        topo_actual.vertex_vec3(i2),
+                    ) else {
+                        continue;
+                    };
 
-                // 1. Clip actual triangle by eval_boundary (if present) into `act_uncovered`.
-                act_uncovered.clear();
-                if let Some(mask) = &eval_mask {
-                    eval_cands.clear();
-                    mask.bvh.query_aabb_2d(tri_act_bb, eval_cands);
-                    for &ek in eval_cands.iter() {
-                        let Some(&[w0, w1, w2]) = mask.triangles.get(ek as usize) else {
+                    let tri_act_bb = triangle_aabb2(a0.xy(), a1.xy(), a2.xy());
+                    if let Some(mask) = &eval_mask {
+                        if !tri_act_bb.intersects(mask.aabb) {
                             continue;
-                        };
-                        let ep = StackPoly2D::from_triangle(
-                            frame.to_local_2d(w0),
-                            frame.to_local_2d(w1),
-                            frame.to_local_2d(w2),
-                        );
-                        let clipped = clip_convex_by_convex_local(&act_tri_poly, &ep);
-                        if !clipped.is_empty() {
-                            act_uncovered.push(clipped);
                         }
                     }
-                    if act_uncovered.is_empty() {
-                        return acc;
+
+                    let frame = LocalFrame::new(a0);
+                    let al0 = Vec3::ZERO;
+                    let al1 = frame.to_local(a1);
+                    let al2 = frame.to_local(a2);
+                    let Some(plane_actual) = PlaneZ::from_triangle_local(al0, al1, al2) else {
+                        continue;
+                    };
+                    let act_tri_poly = clean_convex_poly_local(&StackPoly2D::from_triangle(
+                        al0.xy(),
+                        al1.xy(),
+                        al2.xy(),
+                    ));
+                    if act_tri_poly.is_empty() {
+                        continue;
                     }
-                } else {
-                    act_uncovered.push(act_tri_poly);
-                }
 
-                // 2. Subtract topo_prev triangles from `act_uncovered`:
-                //    - inside pieces = `topo_actual ∩ topo_prev` -> evaluate In-Design vs Out-of-Design
-                //    - remaining pieces = `topo_actual \ topo_prev` -> `new_cleared_area_m2`
-                if tri_act_bb.intersects(prev_aabb_xy) {
-                    prev_cands.clear();
-                    prev_bvh.query_aabb_2d(tri_act_bb, prev_cands);
-
-                    for &pi in prev_cands.iter() {
-                        if act_uncovered.is_empty() {
-                            break;
-                        }
-                        let Some(&[p0i, p1i, p2i]) = topo_prev.triangles.get(pi as usize) else {
-                            continue;
-                        };
-                        let (Some(p0), Some(p1), Some(p2)) = (
-                            topo_prev.vertex_vec3(p0i),
-                            topo_prev.vertex_vec3(p1i),
-                            topo_prev.vertex_vec3(p2i),
-                        ) else {
-                            continue;
-                        };
-                        let tri_prev_bb = triangle_aabb2(p0.xy(), p1.xy(), p2.xy());
-                        let Some(pair_bb) = aabb2_intersection(tri_act_bb, tri_prev_bb) else {
-                            continue;
-                        };
-
-                        let pl0 = frame.to_local(p0);
-                        let pl1 = frame.to_local(p1);
-                        let pl2 = frame.to_local(p2);
-                        let Some(plane_prev) = PlaneZ::from_triangle_local(pl0, pl1, pl2) else {
-                            continue;
-                        };
-
-                        subtract_triangle_from_polys_local(
-                            act_uncovered,
-                            act_scratch,
-                            act_prev_pieces,
-                            [pl0.xy(), pl1.xy(), pl2.xy()],
-                        );
-                        if act_prev_pieces.is_empty() {
-                            continue;
-                        }
-
-                        // 3. Partition `act_prev_pieces` into In-Design vs Out-of-Design via design BVH.
-                        out_of_des_rem.clear();
-                        out_of_des_rem.extend_from_slice(act_prev_pieces);
-
-                        if pair_bb.intersects(design_aabb_xy) {
-                            des_cands.clear();
-                            design_bvh.query_aabb_2d(pair_bb, des_cands);
-
-                            for &di in des_cands.iter() {
-                                if out_of_des_rem.is_empty() {
-                                    break;
-                                }
-                                let Some(&[d0i, d1i, d2i]) = design.triangles.get(di as usize)
-                                else {
-                                    continue;
-                                };
-                                let (Some(d0), Some(d1), Some(d2)) = (
-                                    design.vertex_vec3(d0i),
-                                    design.vertex_vec3(d1i),
-                                    design.vertex_vec3(d2i),
-                                ) else {
-                                    continue;
-                                };
-                                let tri_des_bb = triangle_aabb2(d0.xy(), d1.xy(), d2.xy());
-                                if !pair_bb.intersects(tri_des_bb) {
-                                    continue;
-                                }
-
-                                let dl0 = frame.to_local(d0);
-                                let dl1 = frame.to_local(d1);
-                                let dl2 = frame.to_local(d2);
-                                let Some(plane_design) = PlaneZ::from_triangle_local(dl0, dl1, dl2)
-                                else {
-                                    continue;
-                                };
-
-                                subtract_triangle_from_polys_local(
-                                    out_of_des_rem,
-                                    out_of_des_scratch,
-                                    in_des_pieces,
-                                    [dl0.xy(), dl1.xy(), dl2.xy()],
-                                );
-
-                                for piece in in_des_pieces.iter() {
-                                    let mut ctx = BinHotspotCtx {
-                                        bin_edges: &bin_edges,
-                                        bins_acc: &mut acc.bins,
-                                        frame,
-                                        best_neg: &mut acc.best_neg_hotspot,
-                                        best_pos: &mut acc.best_pos_hotspot,
-                                    };
-                                    match mode {
-                                        PlanReviewMode::Cut => accumulate_cut_in_design_zone(
-                                            piece,
-                                            plane_actual,
-                                            plane_prev,
-                                            plane_design,
-                                            tolerance,
-                                            &mut acc.total.in_design,
-                                            Some(&mut ctx),
-                                        ),
-                                        PlanReviewMode::Fill => accumulate_fill_in_design_zone(
-                                            piece,
-                                            plane_actual,
-                                            plane_prev,
-                                            plane_design,
-                                            tolerance,
-                                            &mut acc.total.in_design,
-                                            Some(&mut ctx),
-                                        ),
-                                    }
-                                    if !block_masks.is_empty() {
-                                        distribute_to_blocks(
-                                            piece,
-                                            mode,
-                                            true,
-                                            plane_actual,
-                                            plane_prev,
-                                            Some(plane_design),
-                                            tolerance,
-                                            frame,
-                                            &block_masks,
-                                            &mut acc.blocks,
-                                            block_bufs,
-                                        );
-                                    }
-                                }
-                            }
-                        }
-
-                        // Remaining pieces in `out_of_des_rem` are exact Out-of-Design.
-                        for piece in out_of_des_rem.iter() {
-                            let mut ctx = BinHotspotCtx {
-                                bin_edges: &bin_edges,
-                                bins_acc: &mut acc.bins,
-                                frame,
-                                best_neg: &mut acc.best_neg_hotspot,
-                                best_pos: &mut acc.best_pos_hotspot,
+                    // 1. Clip actual triangle by eval_boundary (if present) into `act_uncovered`.
+                    act_uncovered.clear();
+                    if let Some(mask) = &eval_mask {
+                        eval_cands.clear();
+                        mask.bvh.query_aabb_2d(tri_act_bb, eval_cands);
+                        for &ek in eval_cands.iter() {
+                            let Some(&[w0, w1, w2]) = mask.triangles.get(ek as usize) else {
+                                continue;
                             };
-                            match mode {
-                                PlanReviewMode::Cut => accumulate_cut_out_of_design_zone(
-                                    piece,
-                                    plane_actual,
-                                    plane_prev,
-                                    tolerance,
-                                    &mut acc.total.out_of_design,
-                                    Some(&mut ctx),
-                                ),
-                                PlanReviewMode::Fill => accumulate_fill_out_of_design_zone(
-                                    piece,
-                                    plane_actual,
-                                    plane_prev,
-                                    tolerance,
-                                    &mut acc.total.out_of_design,
-                                    Some(&mut ctx),
-                                ),
+                            let ep = StackPoly2D::from_triangle(
+                                frame.to_local_2d(w0),
+                                frame.to_local_2d(w1),
+                                frame.to_local_2d(w2),
+                            );
+                            let clipped = clip_convex_by_convex_local(&act_tri_poly, &ep);
+                            if !clipped.is_empty() {
+                                act_uncovered.push(clipped);
                             }
-                            if !block_masks.is_empty() {
-                                distribute_to_blocks(
-                                    piece,
-                                    mode,
-                                    false,
-                                    plane_actual,
-                                    plane_prev,
-                                    None,
-                                    tolerance,
+                        }
+                        if act_uncovered.is_empty() {
+                            continue;
+                        }
+                    } else {
+                        act_uncovered.push(act_tri_poly);
+                    }
+
+                    // 2. Subtract topo_prev triangles from `act_uncovered`:
+                    //    - inside pieces = `topo_actual ∩ topo_prev` -> evaluate In-Design vs Out-of-Design
+                    //    - remaining pieces = `topo_actual \ topo_prev` -> `new_cleared_area_m2`
+                    if tri_act_bb.intersects(prev_aabb_xy) {
+                        prev_cands.clear();
+                        prev_bvh.query_aabb_2d(tri_act_bb, prev_cands);
+
+                        for &pi in prev_cands.iter() {
+                            if act_uncovered.is_empty() {
+                                break;
+                            }
+                            let Some(&[p0i, p1i, p2i]) = topo_prev.triangles.get(pi as usize)
+                            else {
+                                continue;
+                            };
+                            let (Some(p0), Some(p1), Some(p2)) = (
+                                topo_prev.vertex_vec3(p0i),
+                                topo_prev.vertex_vec3(p1i),
+                                topo_prev.vertex_vec3(p2i),
+                            ) else {
+                                continue;
+                            };
+                            let tri_prev_bb = triangle_aabb2(p0.xy(), p1.xy(), p2.xy());
+                            let Some(pair_bb) = aabb2_intersection(tri_act_bb, tri_prev_bb) else {
+                                continue;
+                            };
+
+                            let pl0 = frame.to_local(p0);
+                            let pl1 = frame.to_local(p1);
+                            let pl2 = frame.to_local(p2);
+                            let Some(plane_prev) = PlaneZ::from_triangle_local(pl0, pl1, pl2)
+                            else {
+                                continue;
+                            };
+
+                            subtract_triangle_from_polys_local(
+                                act_uncovered,
+                                act_scratch,
+                                act_prev_pieces,
+                                [pl0.xy(), pl1.xy(), pl2.xy()],
+                            );
+                            if act_prev_pieces.is_empty() {
+                                continue;
+                            }
+
+                            // 3. Partition `act_prev_pieces` into In-Design vs Out-of-Design via design BVH.
+                            out_of_des_rem.clear();
+                            out_of_des_rem.extend_from_slice(act_prev_pieces);
+
+                            if pair_bb.intersects(design_aabb_xy) {
+                                des_cands.clear();
+                                design_bvh.query_aabb_2d(pair_bb, des_cands);
+
+                                for &di in des_cands.iter() {
+                                    if out_of_des_rem.is_empty() {
+                                        break;
+                                    }
+                                    let Some(&[d0i, d1i, d2i]) = design.triangles.get(di as usize)
+                                    else {
+                                        continue;
+                                    };
+                                    let (Some(d0), Some(d1), Some(d2)) = (
+                                        design.vertex_vec3(d0i),
+                                        design.vertex_vec3(d1i),
+                                        design.vertex_vec3(d2i),
+                                    ) else {
+                                        continue;
+                                    };
+                                    let tri_des_bb = triangle_aabb2(d0.xy(), d1.xy(), d2.xy());
+                                    if !pair_bb.intersects(tri_des_bb) {
+                                        continue;
+                                    }
+
+                                    let dl0 = frame.to_local(d0);
+                                    let dl1 = frame.to_local(d1);
+                                    let dl2 = frame.to_local(d2);
+                                    let Some(plane_design) =
+                                        PlaneZ::from_triangle_local(dl0, dl1, dl2)
+                                    else {
+                                        continue;
+                                    };
+
+                                    subtract_triangle_from_polys_local(
+                                        out_of_des_rem,
+                                        out_of_des_scratch,
+                                        in_des_pieces,
+                                        [dl0.xy(), dl1.xy(), dl2.xy()],
+                                    );
+
+                                    for piece in in_des_pieces.iter() {
+                                        let mut ctx = BinHotspotCtx {
+                                            bin_edges: &bin_edges,
+                                            bins_acc: &mut acc.bins,
+                                            frame,
+                                            best_neg: &mut tri_best_neg,
+                                            best_pos: &mut tri_best_pos,
+                                        };
+                                        match mode {
+                                            PlanReviewMode::Cut => accumulate_cut_in_design_zone(
+                                                piece,
+                                                plane_actual,
+                                                plane_prev,
+                                                plane_design,
+                                                tolerance,
+                                                &mut acc.total.in_design,
+                                                Some(&mut ctx),
+                                            ),
+                                            PlanReviewMode::Fill => accumulate_fill_in_design_zone(
+                                                piece,
+                                                plane_actual,
+                                                plane_prev,
+                                                plane_design,
+                                                tolerance,
+                                                &mut acc.total.in_design,
+                                                Some(&mut ctx),
+                                            ),
+                                        }
+                                        if !block_masks.is_empty() {
+                                            distribute_to_blocks(
+                                                piece,
+                                                mode,
+                                                true,
+                                                plane_actual,
+                                                plane_prev,
+                                                Some(plane_design),
+                                                tolerance,
+                                                frame,
+                                                &block_masks,
+                                                &mut acc.blocks,
+                                                block_bufs,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Remaining pieces in `out_of_des_rem` are exact Out-of-Design.
+                            for piece in out_of_des_rem.iter() {
+                                let mut ctx = BinHotspotCtx {
+                                    bin_edges: &bin_edges,
+                                    bins_acc: &mut acc.bins,
                                     frame,
-                                    &block_masks,
-                                    &mut acc.blocks,
-                                    block_bufs,
-                                );
+                                    best_neg: &mut tri_best_neg,
+                                    best_pos: &mut tri_best_pos,
+                                };
+                                match mode {
+                                    PlanReviewMode::Cut => accumulate_cut_out_of_design_zone(
+                                        piece,
+                                        plane_actual,
+                                        plane_prev,
+                                        tolerance,
+                                        &mut acc.total.out_of_design,
+                                        Some(&mut ctx),
+                                    ),
+                                    PlanReviewMode::Fill => accumulate_fill_out_of_design_zone(
+                                        piece,
+                                        plane_actual,
+                                        plane_prev,
+                                        tolerance,
+                                        &mut acc.total.out_of_design,
+                                        Some(&mut ctx),
+                                    ),
+                                }
+                                if !block_masks.is_empty() {
+                                    distribute_to_blocks(
+                                        piece,
+                                        mode,
+                                        false,
+                                        plane_actual,
+                                        plane_prev,
+                                        None,
+                                        tolerance,
+                                        frame,
+                                        &block_masks,
+                                        &mut acc.blocks,
+                                        block_bufs,
+                                    );
+                                }
                             }
                         }
                     }
-                }
 
-                // 4. Anything left in `act_uncovered` is `topo_actual` outside `topo_prev`.
-                for rem_poly in act_uncovered.iter() {
-                    acc.new_cleared_area += polygon_area_2d_local(rem_poly);
+                    // 4. Anything left in `act_uncovered` is `topo_actual` outside `topo_prev`.
+                    for rem_poly in act_uncovered.iter() {
+                        acc.new_cleared_area += polygon_area_2d_local(rem_poly);
+                    }
+
+                    if let Some(c) = tri_best_neg {
+                        acc.neg_hotspots.push(c);
+                    }
+                    if let Some(c) = tri_best_pos {
+                        acc.pos_hotspots.push(c);
+                    }
                 }
 
                 acc
@@ -1717,7 +1774,7 @@ pub fn compute_plan_review(
         )
         .collect();
 
-    // Sequential deterministic Neumaier reduction in triangle index order.
+    // Sequential deterministic Neumaier reduction in chunk index order.
     let mut total_zone = NeumaierZone::default();
     let mut bin_area_sums = vec![NeumaierSum::default(); bin_count];
     let mut bin_vol_sums = vec![NeumaierSum::default(); bin_count];
@@ -1728,7 +1785,7 @@ pub fn compute_plan_review(
     let mut neg_cands: Vec<HotspotCandidate> = Vec::new();
     let mut pos_cands: Vec<HotspotCandidate> = Vec::new();
 
-    for tri_acc in &per_tri {
+    for tri_acc in &per_chunk {
         total_zone.add(&tri_acc.total);
         for (i, b) in tri_acc.bins.iter().enumerate() {
             bin_area_sums[i].add(b.area);
@@ -1738,12 +1795,8 @@ pub fn compute_plan_review(
             block_zones[i].add(bz);
         }
         new_cleared_sum.add(tri_acc.new_cleared_area);
-        if let Some(c) = tri_acc.best_neg_hotspot {
-            neg_cands.push(c);
-        }
-        if let Some(c) = tri_acc.best_pos_hotspot {
-            pos_cands.push(c);
-        }
+        neg_cands.extend_from_slice(&tri_acc.neg_hotspots);
+        pos_cands.extend_from_slice(&tri_acc.pos_hotspots);
     }
 
     let totals = total_zone.finish(mode);
