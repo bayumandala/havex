@@ -9,7 +9,7 @@ use crate::panels::viewport3d::{show_viewport3d, ViewportFrameOutput};
 use crate::panels::volume_panel::show_volume_panel;
 use crate::state::{
     AppState, BuildSurfaceCropMode, BuildSurfaceDialogSource, DeleteConfirmTarget,
-    DgnGroupConflictMode, GroupDialogMode, GroupDomain, InteractionMode,
+    DgnGroupConflictMode, GroupDialogMode, GroupDomain, InteractionMode, LayerTransferMode,
 };
 use crate::worker::ExternalTargetRef;
 use egui::{Color32, RichText, TextureId};
@@ -1167,6 +1167,7 @@ impl eframe::App for HavexApp {
         self.show_dgn_import_modal(&ctx);
         self.show_dxf_import_group_modal(&ctx);
         self.show_group_dialog_modal(&ctx);
+        self.show_layer_transfer_modal(&ctx);
         self.show_build_tin_dialog_modal(&ctx);
         self.show_init_project_modal(&ctx);
         self.show_adopt_asset_modal(&ctx);
@@ -1775,6 +1776,126 @@ impl HavexApp {
             }
         } else if close_modal {
             self.state.group_dialog = None;
+        }
+    }
+
+    fn show_layer_transfer_modal(&mut self, ctx: &egui::Context) {
+        let mut submit = false;
+        let mut close_modal = false;
+
+        if let Some(dialog) = self.state.layer_transfer_dialog.as_mut() {
+            let (title, action_label) = match (dialog.domain, dialog.mode) {
+                (GroupDomain::Cad, LayerTransferMode::Move) => ("Move CAD Layer to Group", "Move"),
+                (GroupDomain::Cad, LayerTransferMode::Copy) => ("Copy CAD Layer to Group", "Copy"),
+                (GroupDomain::Surface, LayerTransferMode::Move) => {
+                    ("Move Surface to Group", "Move")
+                }
+                (GroupDomain::Surface, LayerTransferMode::Copy) => {
+                    ("Copy Surface to Group", "Copy")
+                }
+            };
+
+            let mut open = true;
+            egui::Window::new(title)
+                .id(egui::Id::unique("havex_layer_transfer_modal"))
+                .order(egui::Order::Foreground)
+                .default_pos(ctx.content_rect().center())
+                .pivot(egui::Align2::CENTER_CENTER)
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .default_width(340.0)
+                .show(ctx, |ui| {
+                    ui.small(format!(
+                        "Layer: {}  (from {})",
+                        dialog.layer_name, dialog.source_group
+                    ));
+                    ui.add_space(4.0);
+
+                    let has_existing = !dialog.available_groups.is_empty();
+                    ui.horizontal(|ui| {
+                        ui.add_enabled_ui(has_existing, |ui| {
+                            if ui
+                                .radio(!dialog.create_new_group, "Existing group")
+                                .clicked()
+                            {
+                                dialog.create_new_group = false;
+                                dialog.error = None;
+                            }
+                        });
+                        if ui.radio(dialog.create_new_group, "New group").clicked() {
+                            dialog.create_new_group = true;
+                            dialog.error = None;
+                        }
+                    });
+
+                    let mut enter_pressed = false;
+                    if dialog.create_new_group || !has_existing {
+                        dialog.create_new_group = true;
+                        ui.label("New group name:");
+                        let edit = ui.add(
+                            egui::TextEdit::singleline(&mut dialog.new_group_name)
+                                .desired_width(f32::INFINITY),
+                        );
+                        if !edit.has_focus() {
+                            edit.request_focus();
+                        }
+                        enter_pressed =
+                            edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    } else {
+                        ui.label("Target group:");
+                        egui::ComboBox::from_id_salt("havex_layer_transfer_target_group")
+                            .width(ui.available_width())
+                            .selected_text(&dialog.selected_group)
+                            .show_ui(ui, |ui| {
+                                for g in &dialog.available_groups {
+                                    ui.selectable_value(&mut dialog.selected_group, g.clone(), g);
+                                }
+                            });
+                    }
+
+                    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        close_modal = true;
+                    }
+
+                    if let Some(ref err) = dialog.error {
+                        ui.add_space(2.0);
+                        ui.label(RichText::new(err).color(Color32::from_rgb(245, 110, 110)));
+                    }
+
+                    ui.add_space(6.0);
+                    let target_valid = if dialog.create_new_group {
+                        !dialog.new_group_name.trim().is_empty()
+                    } else {
+                        !dialog.selected_group.trim().is_empty()
+                    };
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(target_valid, egui::Button::new(action_label))
+                            .clicked()
+                            || (enter_pressed && target_valid)
+                        {
+                            submit = true;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            close_modal = true;
+                        }
+                    });
+                });
+
+            if !open {
+                close_modal = true;
+            }
+        }
+
+        if submit {
+            if let Err(err) = self.state.confirm_layer_transfer_dialog() {
+                if let Some(dialog) = self.state.layer_transfer_dialog.as_mut() {
+                    dialog.error = Some(err.to_string());
+                }
+            }
+        } else if close_modal {
+            self.state.layer_transfer_dialog = None;
         }
     }
 

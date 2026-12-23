@@ -32,12 +32,13 @@ use havex_io::{
     load_gps_presets, partition_raw_import_for_hvxgrp, read_dgn_file, read_dgn_layer_from_index,
     read_hvxgrp_layer_by_name, read_hvxsfc_surface_by_name, rename_surface_in_hvxsfc,
     resolve_asset_path, resolve_project_dir_from_path, sanitize_raw_data, save_gps_presets,
-    save_project, upsert_layers_into_hvxgrp, AdoptTargetFolder, BoundaryHoleMode, ContourDxfMode,
-    DgnFileIndex, DgnFileSummary, DgnLayerIndex, DgnLayerSummary, DgnReadOptions, DgnRecordSlice,
-    DiagnosticReport, DxfLayerSummary, DxfReadOptions, ExportCategory, FileFingerprint,
-    HvxGeometry, HvxGrpIndex, HvxGrpLayerEntry, HvxGrpLayerInput, HvxSfcIndex, HvxSfcSurfaceEntry,
-    IoError, LayerConflictPolicy, LineTypePattern, ProjectBundle, ProjectFsEntry, ProjectOpenKind,
-    RawImportData, SafeWriteOptions, SectionDxfMode, SectionDxfOptions, Severity as DiagSeverity,
+    save_project, upsert_layers_into_hvxgrp, upsert_surfaces_into_hvxsfc, AdoptTargetFolder,
+    BoundaryHoleMode, ContourDxfMode, DgnFileIndex, DgnFileSummary, DgnLayerIndex, DgnLayerSummary,
+    DgnReadOptions, DgnRecordSlice, DiagnosticReport, DxfLayerSummary, DxfReadOptions,
+    ExportCategory, FileFingerprint, HvxGeometry, HvxGrpIndex, HvxGrpLayerEntry, HvxGrpLayerInput,
+    HvxSfcIndex, HvxSfcSurfaceEntry, HvxSfcSurfaceInput, IoError, LayerConflictPolicy,
+    LineTypePattern, ProjectBundle, ProjectFsEntry, ProjectOpenKind, RawImportData,
+    SafeWriteOptions, SectionDxfMode, SectionDxfOptions, Severity as DiagSeverity,
     SurfaceConflictPolicy, DEFAULT_MAX_BACKUPS, HAVEX_INTERNAL_DIR, HAVEX_LAUNCHER_EXT,
     PROJECT_BACKUPS_DIR, PROJECT_GROUP_DIR, PROJECT_SURFACE_DIR,
 };
@@ -1706,6 +1707,28 @@ pub struct GroupDialogState {
     pub error: Option<String>,
 }
 
+/// Action mode for moving or copying a layer to another group in the Layer Tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LayerTransferMode {
+    Move,
+    Copy,
+}
+
+/// Modal state for moving or copying a CAD layer or Surface to another group.
+#[derive(Debug, Clone)]
+pub struct LayerTransferDialogState {
+    pub domain: GroupDomain,
+    pub mode: LayerTransferMode,
+    pub layer_id: String,
+    pub layer_name: String,
+    pub source_group: String,
+    pub available_groups: Vec<String>,
+    pub selected_group: String,
+    pub create_new_group: bool,
+    pub new_group_name: String,
+    pub error: Option<String>,
+}
+
 /// Source input for the baked "Convert to TIN / Import Surface (.hvxsfc)" dialog.
 #[derive(Debug, Clone)]
 pub enum BuildSurfaceDialogSource {
@@ -2088,6 +2111,7 @@ pub struct AppState {
     pub dgn_import_modal: Option<DgnImportModalState>,
     pub dxf_import_group_dialog: Option<DxfImportGroupDialogState>,
     pub group_dialog: Option<GroupDialogState>,
+    pub layer_transfer_dialog: Option<LayerTransferDialogState>,
     pub build_tin_dialog: Option<BuildTinDialogState>,
     pub build_tin_preview: BuildTinPreviewState,
     pub project_settings_dialog: Option<ProjectSettingsDialogState>,
@@ -2188,6 +2212,7 @@ impl AppState {
             dgn_import_modal: None,
             dxf_import_group_dialog: None,
             group_dialog: None,
+            layer_transfer_dialog: None,
             build_tin_dialog: None,
             build_tin_preview: BuildTinPreviewState::default(),
             project_settings_dialog: None,
@@ -9471,6 +9496,738 @@ impl AppState {
         Ok(removed_name)
     }
 
+    /// Open the modal dialog to move or copy a CAD layer or Surface to another group.
+    pub fn open_layer_transfer_dialog(
+        &mut self,
+        domain: GroupDomain,
+        mode: LayerTransferMode,
+        layer_id: &str,
+    ) -> Result<(), AppError> {
+        let (layer_name, source_group, all_groups): (String, String, Vec<String>) = match domain {
+            GroupDomain::Cad => {
+                let bnd = self
+                    .boundaries
+                    .iter()
+                    .find(|b| b.id == layer_id)
+                    .ok_or_else(|| AppError::LayerNotFound(layer_id.to_string()))?;
+                let groups = self
+                    .ordered_cad_groups()
+                    .into_iter()
+                    .map(|(g, _)| g)
+                    .collect();
+                (bnd.name.clone(), bnd.resolved_file_group(), groups)
+            }
+            GroupDomain::Surface => {
+                let surf = self
+                    .surfaces
+                    .iter()
+                    .find(|s| s.id == layer_id)
+                    .ok_or_else(|| AppError::LayerNotFound(layer_id.to_string()))?;
+                let groups = self
+                    .ordered_surface_groups()
+                    .into_iter()
+                    .map(|(g, _)| g)
+                    .collect();
+                (surf.name.clone(), surf.resolved_group_name(), groups)
+            }
+        };
+
+        let available_groups: Vec<String> = match mode {
+            LayerTransferMode::Move => all_groups
+                .into_iter()
+                .filter(|g| g != &source_group)
+                .collect(),
+            LayerTransferMode::Copy => all_groups,
+        };
+
+        let default_selected = available_groups
+            .iter()
+            .find(|g| g.as_str() != source_group.as_str())
+            .or_else(|| available_groups.first())
+            .cloned()
+            .unwrap_or_default();
+        let create_new_group = available_groups.is_empty();
+        let new_group_name = self.next_default_group_name(domain);
+
+        self.layer_transfer_dialog = Some(LayerTransferDialogState {
+            domain,
+            mode,
+            layer_id: layer_id.to_string(),
+            layer_name,
+            source_group,
+            available_groups,
+            selected_group: default_selected,
+            create_new_group,
+            new_group_name,
+            error: None,
+        });
+        self.last_error = None;
+        Ok(())
+    }
+
+    /// Execute the active Layer Transfer (Move / Copy) modal dialog.
+    pub fn confirm_layer_transfer_dialog(&mut self) -> Result<String, AppError> {
+        let Some(dialog) = self.layer_transfer_dialog.clone() else {
+            return Err(AppError::InvalidParameter(
+                "no active layer transfer dialog".to_string(),
+            ));
+        };
+        let target_group = if dialog.create_new_group {
+            dialog.new_group_name.trim().to_string()
+        } else {
+            dialog.selected_group.trim().to_string()
+        };
+        if target_group.is_empty() {
+            return Err(AppError::InvalidParameter(
+                "target group name cannot be empty".to_string(),
+            ));
+        }
+
+        let result_id = match dialog.domain {
+            GroupDomain::Cad => {
+                self.transfer_cad_layer_to_group(&dialog.layer_id, &target_group, dialog.mode)?
+            }
+            GroupDomain::Surface => {
+                self.transfer_surface_to_group(&dialog.layer_id, &target_group, dialog.mode)?
+            }
+        };
+        self.layer_transfer_dialog = None;
+        Ok(result_id)
+    }
+
+    fn resolve_writable_cad_group_hvxgrp(&self, target_group: &str) -> Option<PathBuf> {
+        if let Some(existing) = self.boundaries.iter().find_map(|b| {
+            if b.resolved_file_group().eq_ignore_ascii_case(target_group)
+                && (!b.is_external() || b.is_writable())
+            {
+                if let Some(ref cold) = b.hvxgrp_cold_source {
+                    if path_has_ext(&cold.path, "hvxgrp") {
+                        return Some(cold.path.clone());
+                    }
+                }
+                if let Some(ref p) = b.source_path {
+                    if path_has_ext(p, "hvxgrp") {
+                        return Some(p.clone());
+                    }
+                }
+            }
+            None
+        }) {
+            return Some(existing);
+        }
+        if self.project_dir.is_some() && self.project_mode == ProjectMode::Native {
+            return Some(self.resolve_hvxgrp_path_for_group(target_group, None));
+        }
+        None
+    }
+
+    fn resolve_writable_surface_group_hvxsfc(&self, target_group: &str) -> Option<PathBuf> {
+        if let Some(existing) = self.surfaces.iter().find_map(|s| {
+            if s.resolved_group_name().eq_ignore_ascii_case(target_group)
+                && (!s.is_external() || s.is_writable())
+            {
+                if let Some(ref cold) = s.hvxsfc_cold_source {
+                    if path_has_ext(&cold.path, "hvxsfc") {
+                        return Some(cold.path.clone());
+                    }
+                }
+                if let Some(ref p) = s.source_path {
+                    if path_has_ext(p, "hvxsfc") {
+                        return Some(p.clone());
+                    }
+                }
+            }
+            None
+        }) {
+            return Some(existing);
+        }
+        if self.project_dir.is_some() && self.project_mode == ProjectMode::Native {
+            return self.resolve_hvxsfc_group_path(target_group);
+        }
+        None
+    }
+
+    /// Move or copy a CAD layer into `target_group`.
+    /// Persists into target `.hvxgrp` when backed by a writable project container, and deletes from
+    /// source `.hvxgrp` on Move ONLY for internal `.hvxgrp` containers (never mutates `[External]` or `.dgn`).
+    pub fn transfer_cad_layer_to_group(
+        &mut self,
+        boundary_id: &str,
+        target_group: &str,
+        mode: LayerTransferMode,
+    ) -> Result<String, AppError> {
+        let trimmed_group = target_group.trim();
+        if trimmed_group.is_empty() {
+            return Err(AppError::InvalidParameter(
+                "target group name cannot be empty".to_string(),
+            ));
+        }
+
+        let src_idx = self
+            .boundaries
+            .iter()
+            .position(|b| b.id == boundary_id)
+            .ok_or_else(|| AppError::LayerNotFound(boundary_id.to_string()))?;
+        let source_group = self.boundaries[src_idx].resolved_file_group();
+        if mode == LayerTransferMode::Move && source_group.eq_ignore_ascii_case(trimmed_group) {
+            return Err(AppError::InvalidParameter(format!(
+                "CAD layer '{}' is already in group '{source_group}'",
+                self.boundaries[src_idx].name
+            )));
+        }
+
+        // Preserve exact existing group casing if the target group is already loaded.
+        let existing_group_name = self
+            .ordered_cad_groups()
+            .into_iter()
+            .find(|(g, _)| g.eq_ignore_ascii_case(trimmed_group))
+            .map(|(g, _)| g);
+        let source_deletable_hvxgrp = if mode == LayerTransferMode::Move {
+            self.resolve_deletable_cad_layer_hvxgrp(boundary_id)
+        } else {
+            None
+        };
+        let target_hvxgrp_path = self.resolve_writable_cad_group_hvxgrp(trimmed_group);
+
+        if let Some(target_path) = target_hvxgrp_path {
+            self.hydrate_cad_layer(boundary_id)?;
+            let src_idx = self
+                .boundaries
+                .iter()
+                .position(|b| b.id == boundary_id)
+                .ok_or_else(|| AppError::LayerNotFound(boundary_id.to_string()))?;
+
+            let src_name = self.boundaries[src_idx].name.clone();
+            let raw_clone = self.boundaries[src_idx]
+                .raw_data
+                .clone()
+                .unwrap_or_default();
+            let source_file = self.boundaries[src_idx]
+                .source_path
+                .as_deref()
+                .and_then(|p| p.file_name())
+                .and_then(|s| s.to_str())
+                .map(ToOwned::to_owned);
+            let source_sha256 = self.boundaries[src_idx]
+                .audit_recipe
+                .as_ref()
+                .and_then(|r| r.source_sha256.clone());
+
+            if let Some(parent) = target_path.parent() {
+                std::fs::create_dir_all(parent).map_err(IoError::Io)?;
+            }
+            let backup_dir = self
+                .project_dir
+                .as_ref()
+                .map(|d| d.join(HAVEX_INTERNAL_DIR).join(PROJECT_BACKUPS_DIR));
+            let safe_opts = SafeWriteOptions {
+                backup_dir,
+                max_backups: DEFAULT_MAX_BACKUPS,
+                expected_fingerprint: None,
+            };
+            let input = HvxGrpLayerInput {
+                name: src_name.clone(),
+                data: raw_clone,
+                source_file,
+                source_sha256,
+            };
+            let (new_index, final_names, fp) = upsert_layers_into_hvxgrp(
+                &target_path,
+                &[input],
+                LayerConflictPolicy::AutoRename,
+                &safe_opts,
+            )?;
+            let final_name = final_names
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| src_name.clone());
+            let new_entry = find_hvxgrp_entry(&new_index, &final_name)
+                .cloned()
+                .ok_or_else(|| {
+                    IoError::InvalidHvxGrp(format!(
+                        "upserted layer '{final_name}' missing from '{}'",
+                        target_path.display()
+                    ))
+                })?;
+
+            self.loaded_file_fingerprints
+                .insert(target_path.clone(), fp);
+            self.refresh_hvxgrp_cold_indices(&target_path, &new_index);
+
+            let resolved_group =
+                existing_group_name.unwrap_or_else(|| group_display_name_from_path(&target_path));
+            self.ensure_cad_group(&resolved_group);
+            let new_origin = self.classify_source_origin(&target_path);
+            let new_cold = HvxGrpColdSource {
+                path: target_path.clone(),
+                index: new_index,
+                entry: new_entry,
+            };
+
+            let result_id = match mode {
+                LayerTransferMode::Move => {
+                    if let Some((src_path, src_entry_name)) = source_deletable_hvxgrp {
+                        if normalize_path_key(&src_path) != normalize_path_key(&target_path)
+                            && src_path.is_file()
+                        {
+                            let (src_index, _src_fp) =
+                                delete_layer_from_hvxgrp(&src_path, &src_entry_name, &safe_opts)?;
+                            self.refresh_hvxgrp_cold_indices(&src_path, &src_index);
+                            self.track_loaded_file_fingerprint(&src_path);
+                        }
+                    }
+                    if let Some(bnd) = self.boundaries.get_mut(src_idx) {
+                        bnd.name = final_name.clone();
+                        bnd.file_group_name = Some(resolved_group.clone());
+                        bnd.source_path = Some(target_path);
+                        bnd.source_origin = new_origin;
+                        bnd.source_status = ExternalLinkStatus::Available;
+                        bnd.cold_source = None;
+                        bnd.hvxgrp_cold_source = Some(new_cold);
+                    }
+                    self.selected_tree_item =
+                        Some(SelectedTreeItem::CadLayer(boundary_id.to_string()));
+                    self.status_message =
+                        format!("Moved CAD layer '{final_name}' to group '{resolved_group}'.");
+                    boundary_id.to_string()
+                }
+                LayerTransferMode::Copy => {
+                    let new_id = self.alloc_layer_id("cad");
+                    self.cad_cache_tick = self.cad_cache_tick.saturating_add(1);
+                    let tick = self.cad_cache_tick;
+                    let src = &self.boundaries[src_idx];
+                    let cloned = BoundaryLayerState {
+                        id: new_id.clone(),
+                        name: final_name.clone(),
+                        source_path: Some(target_path),
+                        file_group_name: Some(resolved_group.clone()),
+                        features: src.features.clone(),
+                        raw_data: src.raw_data.clone(),
+                        cold_source: None,
+                        hvxgrp_cold_source: Some(new_cold),
+                        estimated_ram_bytes: src.estimated_ram_bytes,
+                        last_access_tick: tick,
+                        bounds_aabb: src.bounds_aabb,
+                        built_surface_id: None,
+                        visible: src.visible,
+                        display_visible: src.display_visible,
+                        color: src.color,
+                        line_width_px: src.line_width_px,
+                        linetype: src.linetype.clone(),
+                        use_entity_styles: src.use_entity_styles,
+                        elevation_z: src.elevation_z,
+                        show_texts: src.show_texts,
+                        show_annotations: src.show_annotations,
+                        texts: src.texts.clone(),
+                        audit_recipe: src.audit_recipe.clone(),
+                        source_origin: new_origin,
+                        source_status: ExternalLinkStatus::Available,
+                    };
+                    self.boundaries.push(cloned);
+                    self.sync_boundary_layer(&new_id)?;
+                    self.selected_tree_item = Some(SelectedTreeItem::CadLayer(new_id.clone()));
+                    self.status_message =
+                        format!("Copied CAD layer '{final_name}' to group '{resolved_group}'.");
+                    new_id
+                }
+            };
+            self.refresh_workspace_entries_sync();
+            self.mark_project_dirty();
+            self.last_error = None;
+            return Ok(result_id);
+        }
+
+        // In-memory transfer (Standalone / Scratch / Sidecar — no disk mutation).
+        let resolved_group = existing_group_name.unwrap_or_else(|| trimmed_group.to_string());
+        self.ensure_cad_group(&resolved_group);
+        let existing_names: Vec<String> = self
+            .boundaries
+            .iter()
+            .filter(|b| {
+                b.resolved_file_group()
+                    .eq_ignore_ascii_case(&resolved_group)
+            })
+            .map(|b| b.name.clone())
+            .collect();
+
+        let result_id = match mode {
+            LayerTransferMode::Move => {
+                let final_name =
+                    dedup_layer_name_in_group(&existing_names, &self.boundaries[src_idx].name);
+                if let Some(bnd) = self.boundaries.get_mut(src_idx) {
+                    bnd.name = final_name.clone();
+                    bnd.file_group_name = Some(resolved_group.clone());
+                }
+                self.selected_tree_item = Some(SelectedTreeItem::CadLayer(boundary_id.to_string()));
+                self.status_message =
+                    format!("Moved CAD layer '{final_name}' to group '{resolved_group}'.");
+                boundary_id.to_string()
+            }
+            LayerTransferMode::Copy => {
+                self.hydrate_cad_layer(boundary_id)?;
+                let src_idx = self
+                    .boundaries
+                    .iter()
+                    .position(|b| b.id == boundary_id)
+                    .ok_or_else(|| AppError::LayerNotFound(boundary_id.to_string()))?;
+                let final_name =
+                    dedup_layer_name_in_group(&existing_names, &self.boundaries[src_idx].name);
+                let new_id = self.alloc_layer_id("cad");
+                self.cad_cache_tick = self.cad_cache_tick.saturating_add(1);
+                let tick = self.cad_cache_tick;
+                let src = &self.boundaries[src_idx];
+                let cloned = BoundaryLayerState {
+                    id: new_id.clone(),
+                    name: final_name.clone(),
+                    source_path: None,
+                    file_group_name: Some(resolved_group.clone()),
+                    features: src.features.clone(),
+                    raw_data: src.raw_data.clone(),
+                    cold_source: None,
+                    hvxgrp_cold_source: None,
+                    estimated_ram_bytes: src.estimated_ram_bytes,
+                    last_access_tick: tick,
+                    bounds_aabb: src.bounds_aabb,
+                    built_surface_id: None,
+                    visible: src.visible,
+                    display_visible: src.display_visible,
+                    color: src.color,
+                    line_width_px: src.line_width_px,
+                    linetype: src.linetype.clone(),
+                    use_entity_styles: src.use_entity_styles,
+                    elevation_z: src.elevation_z,
+                    show_texts: src.show_texts,
+                    show_annotations: src.show_annotations,
+                    texts: src.texts.clone(),
+                    audit_recipe: src.audit_recipe.clone(),
+                    source_origin: None,
+                    source_status: ExternalLinkStatus::Available,
+                };
+                self.boundaries.push(cloned);
+                self.sync_boundary_layer(&new_id)?;
+                self.selected_tree_item = Some(SelectedTreeItem::CadLayer(new_id.clone()));
+                self.status_message =
+                    format!("Copied CAD layer '{final_name}' to group '{resolved_group}'.");
+                new_id
+            }
+        };
+        self.mark_project_dirty();
+        self.last_error = None;
+        Ok(result_id)
+    }
+
+    /// Move or copy a Surface layer into `target_group`.
+    /// Persists into target `.hvxsfc` when backed by a writable project container, and deletes from
+    /// source `.hvxsfc` on Move ONLY for internal `.hvxsfc` containers (never mutates `[External]`).
+    pub fn transfer_surface_to_group(
+        &mut self,
+        surface_id: &str,
+        target_group: &str,
+        mode: LayerTransferMode,
+    ) -> Result<String, AppError> {
+        let trimmed_group = target_group.trim();
+        if trimmed_group.is_empty() {
+            return Err(AppError::InvalidParameter(
+                "target group name cannot be empty".to_string(),
+            ));
+        }
+
+        let src_idx = self
+            .surfaces
+            .iter()
+            .position(|s| s.id == surface_id)
+            .ok_or_else(|| AppError::LayerNotFound(surface_id.to_string()))?;
+        let source_group = self.surfaces[src_idx].resolved_group_name();
+        if mode == LayerTransferMode::Move && source_group.eq_ignore_ascii_case(trimmed_group) {
+            return Err(AppError::InvalidParameter(format!(
+                "surface '{}' is already in group '{source_group}'",
+                self.surfaces[src_idx].name
+            )));
+        }
+
+        let existing_group_name = self
+            .ordered_surface_groups()
+            .into_iter()
+            .find(|(g, _)| g.eq_ignore_ascii_case(trimmed_group))
+            .map(|(g, _)| g);
+        let source_deletable_hvxsfc = if mode == LayerTransferMode::Move {
+            self.resolve_deletable_surface_hvxsfc(surface_id)
+        } else {
+            None
+        };
+        let target_hvxsfc_path = self.resolve_writable_surface_group_hvxsfc(trimmed_group);
+
+        if let Some(target_path) = target_hvxsfc_path {
+            self.hydrate_surface_layer(surface_id)?;
+            let src_idx = self
+                .surfaces
+                .iter()
+                .position(|s| s.id == surface_id)
+                .ok_or_else(|| AppError::LayerNotFound(surface_id.to_string()))?;
+
+            let src_name = self.surfaces[src_idx].name.clone();
+            let tin_clone = self.surfaces[src_idx]
+                .tin
+                .as_deref()
+                .cloned()
+                .ok_or_else(|| {
+                    AppError::InvalidParameter(format!(
+                        "surface '{src_name}' has no resident TIN mesh"
+                    ))
+                })?;
+            let solid_color = self.surfaces[src_idx].solid_color;
+            let audit_recipe = self.surfaces[src_idx].audit_recipe.clone();
+            let source_file = self.surfaces[src_idx]
+                .source_path
+                .as_deref()
+                .and_then(|p| p.file_name())
+                .and_then(|s| s.to_str())
+                .map(ToOwned::to_owned);
+            let source_sha256 = audit_recipe.as_ref().and_then(|r| r.source_sha256.clone());
+
+            if let Some(parent) = target_path.parent() {
+                std::fs::create_dir_all(parent).map_err(IoError::Io)?;
+            }
+            let backup_dir = self
+                .project_dir
+                .as_ref()
+                .map(|d| d.join(HAVEX_INTERNAL_DIR).join(PROJECT_BACKUPS_DIR));
+            let safe_opts = SafeWriteOptions {
+                backup_dir,
+                max_backups: DEFAULT_MAX_BACKUPS,
+                expected_fingerprint: None,
+            };
+            let input = HvxSfcSurfaceInput {
+                name: src_name.clone(),
+                tin: tin_clone,
+                solid_color,
+                audit_recipe,
+                source_file,
+                source_sha256,
+            };
+            let (new_index, final_names, fp) = upsert_surfaces_into_hvxsfc(
+                &target_path,
+                &[input],
+                SurfaceConflictPolicy::AutoRename,
+                &safe_opts,
+            )?;
+            let final_name = final_names
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| src_name.clone());
+            let new_entry = new_index
+                .surfaces
+                .iter()
+                .find(|e| e.name == final_name)
+                .cloned()
+                .ok_or_else(|| {
+                    IoError::InvalidHvxSfc(format!(
+                        "upserted surface '{final_name}' missing from '{}'",
+                        target_path.display()
+                    ))
+                })?;
+
+            self.loaded_file_fingerprints
+                .insert(target_path.clone(), fp);
+            self.refresh_hvxsfc_cold_indices(&target_path, &new_index);
+
+            let resolved_group = existing_group_name
+                .unwrap_or_else(|| surface_group_display_name_from_path(&target_path));
+            self.ensure_surface_group(&resolved_group);
+            let new_origin = self.classify_source_origin(&target_path);
+            let new_cold = HvxSfcColdSource {
+                path: target_path.clone(),
+                index: new_index,
+                entry: new_entry,
+            };
+
+            let result_id = match mode {
+                LayerTransferMode::Move => {
+                    if let Some((src_path, src_entry_name)) = source_deletable_hvxsfc {
+                        if normalize_path_key(&src_path) != normalize_path_key(&target_path)
+                            && src_path.is_file()
+                        {
+                            let (src_index, _src_fp) =
+                                delete_surface_from_hvxsfc(&src_path, &src_entry_name, &safe_opts)?;
+                            self.refresh_hvxsfc_cold_indices(&src_path, &src_index);
+                            self.track_loaded_file_fingerprint(&src_path);
+                        }
+                    }
+                    if let Some(surf) = self.surfaces.get_mut(src_idx) {
+                        surf.name = final_name.clone();
+                        surf.group_name = Some(resolved_group.clone());
+                        surf.source_path = Some(target_path);
+                        surf.source_origin = new_origin;
+                        surf.source_status = ExternalLinkStatus::Available;
+                        surf.hvxsfc_cold_source = Some(new_cold);
+                    }
+                    self.selected_tree_item =
+                        Some(SelectedTreeItem::Surface(surface_id.to_string()));
+                    self.status_message =
+                        format!("Moved surface '{final_name}' to group '{resolved_group}'.");
+                    surface_id.to_string()
+                }
+                LayerTransferMode::Copy => {
+                    let new_id = self.alloc_layer_id("surf");
+                    self.surface_cache_tick = self.surface_cache_tick.saturating_add(1);
+                    let tick = self.surface_cache_tick;
+                    let src = &self.surfaces[src_idx];
+                    let cloned = SurfaceLayerState {
+                        id: new_id.clone(),
+                        name: final_name.clone(),
+                        source_path: Some(target_path),
+                        source_layer_name: src.source_layer_name.clone(),
+                        group_name: Some(resolved_group.clone()),
+                        tin: src.tin.clone(),
+                        bvh: src.bvh.clone(),
+                        hvxsfc_cold_source: Some(new_cold),
+                        estimated_ram_bytes: src.estimated_ram_bytes,
+                        last_access_tick: tick,
+                        cached_aabb: src.cached_aabb,
+                        cached_vertex_count: src.cached_vertex_count,
+                        cached_triangle_count: src.cached_triangle_count,
+                        cached_breakline_count: src.cached_breakline_count,
+                        active_area_2d_m2: src.active_area_2d_m2,
+                        visible: src.visible,
+                        display_visible: src.display_visible,
+                        show_mesh: src.show_mesh,
+                        show_wireframe: src.show_wireframe,
+                        show_breaklines: src.show_breaklines,
+                        show_contours: src.show_contours,
+                        show_annotations: src.show_annotations,
+                        solid_color: src.solid_color,
+                        wireframe_color: src.wireframe_color,
+                        breakline_color: src.breakline_color,
+                        contour_major_color: src.contour_major_color,
+                        contour_minor_color: src.contour_minor_color,
+                        color_choice: src.color_choice,
+                        shading_mode: src.shading_mode,
+                        contour_interval: src.contour_interval,
+                        contour_major_interval: src.contour_major_interval,
+                        contours_built_for: None,
+                        wireframe_built: false,
+                        breaklines_built: false,
+                        overdig_tolerance_m: src.overdig_tolerance_m,
+                        overdig_max_abs_dev_m: src.overdig_max_abs_dev_m,
+                        overdig_design_layer_id: src.overdig_design_layer_id.clone(),
+                        overdig_computed_for: None,
+                        diagnostics_warnings: src.diagnostics_warnings,
+                        diagnostics_hard_warnings: src.diagnostics_hard_warnings,
+                        audit_recipe: src.audit_recipe.clone(),
+                        source_origin: new_origin,
+                        source_status: ExternalLinkStatus::Available,
+                    };
+                    self.surfaces.push(cloned);
+                    self.sync_surface_layer(&new_id)?;
+                    self.selected_tree_item = Some(SelectedTreeItem::Surface(new_id.clone()));
+                    self.status_message =
+                        format!("Copied surface '{final_name}' to group '{resolved_group}'.");
+                    new_id
+                }
+            };
+            self.refresh_workspace_entries_sync();
+            self.mark_project_dirty();
+            self.last_error = None;
+            return Ok(result_id);
+        }
+
+        // In-memory transfer (Standalone / Scratch / Sidecar — no disk mutation).
+        let resolved_group = existing_group_name.unwrap_or_else(|| trimmed_group.to_string());
+        self.ensure_surface_group(&resolved_group);
+        let existing_names: Vec<String> = self
+            .surfaces
+            .iter()
+            .filter(|s| {
+                s.resolved_group_name()
+                    .eq_ignore_ascii_case(&resolved_group)
+            })
+            .map(|s| s.name.clone())
+            .collect();
+
+        let result_id = match mode {
+            LayerTransferMode::Move => {
+                let final_name =
+                    dedup_layer_name_in_group(&existing_names, &self.surfaces[src_idx].name);
+                if let Some(surf) = self.surfaces.get_mut(src_idx) {
+                    surf.name = final_name.clone();
+                    surf.group_name = Some(resolved_group.clone());
+                }
+                self.selected_tree_item = Some(SelectedTreeItem::Surface(surface_id.to_string()));
+                self.status_message =
+                    format!("Moved surface '{final_name}' to group '{resolved_group}'.");
+                surface_id.to_string()
+            }
+            LayerTransferMode::Copy => {
+                self.hydrate_surface_layer(surface_id)?;
+                let src_idx = self
+                    .surfaces
+                    .iter()
+                    .position(|s| s.id == surface_id)
+                    .ok_or_else(|| AppError::LayerNotFound(surface_id.to_string()))?;
+                let final_name =
+                    dedup_layer_name_in_group(&existing_names, &self.surfaces[src_idx].name);
+                let new_id = self.alloc_layer_id("surf");
+                self.surface_cache_tick = self.surface_cache_tick.saturating_add(1);
+                let tick = self.surface_cache_tick;
+                let src = &self.surfaces[src_idx];
+                let cloned = SurfaceLayerState {
+                    id: new_id.clone(),
+                    name: final_name.clone(),
+                    source_path: None,
+                    source_layer_name: src.source_layer_name.clone(),
+                    group_name: Some(resolved_group.clone()),
+                    tin: src.tin.clone(),
+                    bvh: src.bvh.clone(),
+                    hvxsfc_cold_source: None,
+                    estimated_ram_bytes: src.estimated_ram_bytes,
+                    last_access_tick: tick,
+                    cached_aabb: src.cached_aabb,
+                    cached_vertex_count: src.cached_vertex_count,
+                    cached_triangle_count: src.cached_triangle_count,
+                    cached_breakline_count: src.cached_breakline_count,
+                    active_area_2d_m2: src.active_area_2d_m2,
+                    visible: src.visible,
+                    display_visible: src.display_visible,
+                    show_mesh: src.show_mesh,
+                    show_wireframe: src.show_wireframe,
+                    show_breaklines: src.show_breaklines,
+                    show_contours: src.show_contours,
+                    show_annotations: src.show_annotations,
+                    solid_color: src.solid_color,
+                    wireframe_color: src.wireframe_color,
+                    breakline_color: src.breakline_color,
+                    contour_major_color: src.contour_major_color,
+                    contour_minor_color: src.contour_minor_color,
+                    color_choice: src.color_choice,
+                    shading_mode: src.shading_mode,
+                    contour_interval: src.contour_interval,
+                    contour_major_interval: src.contour_major_interval,
+                    contours_built_for: None,
+                    wireframe_built: false,
+                    breaklines_built: false,
+                    overdig_tolerance_m: src.overdig_tolerance_m,
+                    overdig_max_abs_dev_m: src.overdig_max_abs_dev_m,
+                    overdig_design_layer_id: src.overdig_design_layer_id.clone(),
+                    overdig_computed_for: None,
+                    diagnostics_warnings: src.diagnostics_warnings,
+                    diagnostics_hard_warnings: src.diagnostics_hard_warnings,
+                    audit_recipe: src.audit_recipe.clone(),
+                    source_origin: None,
+                    source_status: ExternalLinkStatus::Available,
+                };
+                self.surfaces.push(cloned);
+                self.sync_surface_layer(&new_id)?;
+                self.selected_tree_item = Some(SelectedTreeItem::Surface(new_id.clone()));
+                self.status_message =
+                    format!("Copied surface '{final_name}' to group '{resolved_group}'.");
+                new_id
+            }
+        };
+        self.mark_project_dirty();
+        self.last_error = None;
+        Ok(result_id)
+    }
+
     /// Rename a surface in the Layer Tree and (if backed by a writable `.hvxsfc` container)
     /// update its name inside the `.hvxsfc` file on disk.
     pub fn rename_surface_layer(
@@ -14285,4 +15042,23 @@ fn record_havvr_export_seq(
         _ => 1,
     };
     *slot = Some((today, next));
+}
+
+fn dedup_layer_name_in_group(existing_names: &[String], base_name: &str) -> String {
+    if !existing_names
+        .iter()
+        .any(|n| n.eq_ignore_ascii_case(base_name))
+    {
+        return base_name.to_string();
+    }
+    for suffix in 2u32..100_000 {
+        let candidate = format!("{base_name}_{suffix}");
+        if !existing_names
+            .iter()
+            .any(|n| n.eq_ignore_ascii_case(&candidate))
+        {
+            return candidate;
+        }
+    }
+    format!("{base_name}_copy")
 }

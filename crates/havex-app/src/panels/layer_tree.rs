@@ -1,4 +1,6 @@
-use crate::state::{AppState, GroupDomain, LowerPaneTab, SelectedTreeItem, SurfaceColorChoice};
+use crate::state::{
+    AppState, GroupDomain, LayerTransferMode, LowerPaneTab, SelectedTreeItem, SurfaceColorChoice,
+};
 use crate::worker::ExternalTargetRef;
 use egui::{Color32, RichText, Sense, Vec2 as EguiVec2};
 use havex_domain::{AssetOrigin, ExternalLinkStatus, ProjectMode};
@@ -361,6 +363,7 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
     let mut delete_file_groups: Vec<String> = Vec::new();
     let mut open_new_group: Option<GroupDomain> = None;
     let mut open_rename_group: Option<(GroupDomain, String)> = None;
+    let mut open_layer_transfer: Option<(GroupDomain, LayerTransferMode, String)> = None;
     let mut build_surface_cad_id: Option<String> = None;
     let mut adopt_external_target: Option<ExternalTargetRef> = None;
     let mut toggle_unlock_external_target: Option<ExternalTargetRef> = None;
@@ -698,6 +701,35 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
                                                     }
                                                     ui.separator();
                                                 }
+                                                if ui
+                                                    .add_enabled(
+                                                        !worker_busy && !is_missing,
+                                                        egui::Button::new("Move to Group..."),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    open_layer_transfer = Some((
+                                                        GroupDomain::Cad,
+                                                        LayerTransferMode::Move,
+                                                        bnd_id.clone(),
+                                                    ));
+                                                    ui.close();
+                                                }
+                                                if ui
+                                                    .add_enabled(
+                                                        !worker_busy && !is_missing,
+                                                        egui::Button::new("Copy to Group..."),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    open_layer_transfer = Some((
+                                                        GroupDomain::Cad,
+                                                        LayerTransferMode::Copy,
+                                                        bnd_id.clone(),
+                                                    ));
+                                                    ui.close();
+                                                }
+                                                ui.separator();
                                                 if is_dgn_backed {
                                                     if ui
                                                         .add_enabled(
@@ -1003,6 +1035,35 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
                                                 Some(SelectedTreeItem::Surface(surf_id.clone()));
                                         }
                                         lbl_resp.context_menu(|ui| {
+                                            if ui
+                                                .add_enabled(
+                                                    !worker_busy && !is_missing,
+                                                    egui::Button::new("Move to Group..."),
+                                                )
+                                                .clicked()
+                                            {
+                                                open_layer_transfer = Some((
+                                                    GroupDomain::Surface,
+                                                    LayerTransferMode::Move,
+                                                    surf_id.clone(),
+                                                ));
+                                                ui.close();
+                                            }
+                                            if ui
+                                                .add_enabled(
+                                                    !worker_busy && !is_missing,
+                                                    egui::Button::new("Copy to Group..."),
+                                                )
+                                                .clicked()
+                                            {
+                                                open_layer_transfer = Some((
+                                                    GroupDomain::Surface,
+                                                    LayerTransferMode::Copy,
+                                                    surf_id.clone(),
+                                                ));
+                                                ui.close();
+                                            }
+                                            ui.separator();
                                             if is_external {
                                                 if ui
                                                     .add_enabled(
@@ -2021,6 +2082,12 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
 
     if let Some((domain, old_name)) = open_rename_group {
         state.open_rename_group_dialog(domain, old_name);
+    }
+
+    if let Some((domain, mode, layer_id)) = open_layer_transfer {
+        if let Err(err) = state.open_layer_transfer_dialog(domain, mode, &layer_id) {
+            state.last_error = Some(err.to_string());
+        }
     }
 
     if let Some(target) = adopt_external_target {
