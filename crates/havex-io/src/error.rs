@@ -16,9 +16,6 @@ pub enum IoError {
     #[error("Mincom DGN parse error: {0}")]
     InvalidDgn(String),
 
-    #[error("ASCII/CSV parse error at line {line}: {message}")]
-    InvalidAscii { line: usize, message: String },
-
     #[error("Invalid configuration: {0}")]
     InvalidConfig(String),
 
@@ -55,4 +52,23 @@ pub enum IoError {
 
     #[error("Invalid .mnsproject file '{}': {reason}", path.display())]
     InvalidMnsProject { path: PathBuf, reason: String },
+
+    #[error("Trash entry not found: '{0}'")]
+    TrashEntryNotFound(String),
+
+    #[error("Corrupt trash manifest '{}': {reason}", path.display())]
+    TrashManifestCorrupt { path: PathBuf, reason: String },
+
+    #[error("Trash payload SHA-256 mismatch for '{trash_id}' (expected {expected}, got {actual})")]
+    TrashPayloadHashMismatch {
+        trash_id: String,
+        expected: String,
+        actual: String,
+    },
+
+    #[error("Path '{}' is outside project root", .0.display())]
+    TrashPathOutsideProject(PathBuf),
+
+    #[error("Unsupported trash schema_version {found} (supported: {supported})")]
+    UnsupportedTrashSchemaVersion { found: u32, supported: u32 },
 }

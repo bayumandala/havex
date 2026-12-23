@@ -7,10 +7,76 @@ use crate::error::IoError;
 use havex_geom::{
     PointCloud, Polyline3D, RawTriangleMesh, StringSet, TextAnnotation, TextKind, Vec3,
 };
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
+
+/// Stable monotonic per-entity IDs (`>= 1`; `0` = unassigned) synchronized 1:1 with the
+/// geometry arrays in [`RawImportData`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EntityIdTable {
+    #[serde(default)]
+    pub point_ids: Vec<u64>,
+    #[serde(default)]
+    pub polyline_ids: Vec<u64>,
+    #[serde(default)]
+    pub mesh_triangle_ids: Vec<u64>,
+    #[serde(default)]
+    pub text_ids: Vec<u64>,
+    /// Next monotonic entity ID to allocate (`>= 1` once initialized).
+    #[serde(default)]
+    pub next_entity_id: u64,
+}
+
+impl EntityIdTable {
+    /// Ensure every entity slot has a non-zero monotonic ID (`>= 1`) while preserving
+    /// existing non-zero IDs untouched and never reusing previously allocated IDs.
+    /// Returns the updated `next_entity_id`.
+    pub fn ensure_for_counts(
+        &mut self,
+        point_count: usize,
+        polyline_count: usize,
+        mesh_triangle_count: usize,
+        text_count: usize,
+    ) -> u64 {
+        self.point_ids.resize(point_count, 0);
+        self.polyline_ids.resize(polyline_count, 0);
+        self.mesh_triangle_ids.resize(mesh_triangle_count, 0);
+        self.text_ids.resize(text_count, 0);
+
+        let mut max_seen = self.next_entity_id.saturating_sub(1);
+        for &id in self
+            .point_ids
+            .iter()
+            .chain(self.polyline_ids.iter())
+            .chain(self.mesh_triangle_ids.iter())
+            .chain(self.text_ids.iter())
+        {
+            if id > max_seen {
+                max_seen = id;
+            }
+        }
+
+        let mut next_id = max_seen.saturating_add(1).max(1);
+        for slot in self
+            .point_ids
+            .iter_mut()
+            .chain(self.polyline_ids.iter_mut())
+            .chain(self.mesh_triangle_ids.iter_mut())
+            .chain(self.text_ids.iter_mut())
+        {
+            if *slot == 0 {
+                *slot = next_id;
+                next_id = next_id.saturating_add(1);
+            }
+        }
+
+        self.next_entity_id = next_id;
+        next_id
+    }
+}
 
 /// Raw spatial geometry extracted from DXF, CSV, or `.dat` prior to sanitization.
 #[derive(Debug, Clone, Default)]
@@ -28,6 +94,106 @@ pub struct RawImportData {
     pub point_colors: Vec<Option<[f32; 4]>>,
     /// Optional per-entity colors synchronized 1:1 with `mesh.triangles` (`None` = ByLayer).
     pub mesh_triangle_colors: Vec<Option<[f32; 4]>>,
+    /// Stable monotonic per-entity IDs persisted in `.hvxgrp` v2 containers.
+    pub entity_ids: EntityIdTable,
+}
+
+impl RawImportData {
+    /// Ensure every entity in this layer has a non-zero monotonic `entity_id` (`>= 1`),
+    /// preserving existing non-zero IDs. Returns the updated `next_entity_id`.
+    pub fn ensure_entity_ids(&mut self) -> u64 {
+        self.entity_ids.ensure_for_counts(
+            self.points.points.len(),
+            self.strings.polylines.len(),
+            self.mesh.triangles.len(),
+            self.texts.len(),
+        )
+    }
+
+    /// Delete a point by its stable `entity_id`, keeping remaining IDs and `next_entity_id` intact.
+    pub fn delete_point_by_id(&mut self, id: u64) -> bool {
+        if id == 0 {
+            return false;
+        }
+        let Some(pos) = self.entity_ids.point_ids.iter().position(|&eid| eid == id) else {
+            return false;
+        };
+        if pos < self.points.points.len() {
+            self.points.points.remove(pos);
+        }
+        if pos < self.points.layers.len() {
+            self.points.layers.remove(pos);
+        }
+        if pos < self.point_colors.len() {
+            self.point_colors.remove(pos);
+        }
+        self.entity_ids.point_ids.remove(pos);
+        true
+    }
+
+    /// Delete a polyline by its stable `entity_id`, keeping remaining IDs and `next_entity_id` intact.
+    pub fn delete_polyline_by_id(&mut self, id: u64) -> bool {
+        if id == 0 {
+            return false;
+        }
+        let Some(pos) = self
+            .entity_ids
+            .polyline_ids
+            .iter()
+            .position(|&eid| eid == id)
+        else {
+            return false;
+        };
+        if pos < self.strings.polylines.len() {
+            self.strings.polylines.remove(pos);
+        }
+        if pos < self.polyline_styles.len() {
+            self.polyline_styles.remove(pos);
+        }
+        self.entity_ids.polyline_ids.remove(pos);
+        true
+    }
+
+    /// Delete a mesh triangle by its stable `entity_id`, keeping remaining IDs and `next_entity_id` intact.
+    pub fn delete_mesh_triangle_by_id(&mut self, id: u64) -> bool {
+        if id == 0 {
+            return false;
+        }
+        let Some(pos) = self
+            .entity_ids
+            .mesh_triangle_ids
+            .iter()
+            .position(|&eid| eid == id)
+        else {
+            return false;
+        };
+        if pos < self.mesh.triangles.len() {
+            self.mesh.triangles.remove(pos);
+        }
+        if pos < self.mesh.layers.len() {
+            self.mesh.layers.remove(pos);
+        }
+        if pos < self.mesh_triangle_colors.len() {
+            self.mesh_triangle_colors.remove(pos);
+        }
+        self.entity_ids.mesh_triangle_ids.remove(pos);
+        true
+    }
+
+    /// Delete a text annotation by its stable `entity_id`, keeping remaining IDs and `next_entity_id` intact.
+    pub fn delete_text_by_id(&mut self, id: u64) -> bool {
+        if id == 0 {
+            return false;
+        }
+        let Some(pos) = self.entity_ids.text_ids.iter().position(|&eid| eid == id) else {
+            return false;
+        };
+        if pos < self.texts.len() {
+            self.texts.remove(pos);
+        }
+        self.entity_ids.text_ids.remove(pos);
+        true
+    }
 }
 
 /// Options controlling ASCII DXF parsing.

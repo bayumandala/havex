@@ -234,7 +234,7 @@ fn format_utc_timestamp(now: SystemTime) -> String {
 }
 
 /// Howard Hinnant's civil-from-days algorithm (days since 1970-01-01 -> UTC Y-M-D).
-fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
+pub(crate) fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
     let z = days_since_epoch + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let doe = (z - era * 146_097) as u64;

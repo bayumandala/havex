@@ -276,6 +276,59 @@ pub fn run_sanitize(args: &SanitizeArgs) -> Result<(), IoError> {
         ..SanitizeConfig::default()
     };
     let sanitized = sanitize_raw_data(&raw, &cfg, &mut report)?;
+    if args.list_boundaries {
+        let hole_mode = if args.detect_holes {
+            BoundaryHoleMode::AutoNestedHoles
+        } else {
+            BoundaryHoleMode::Independent
+        };
+        let boundaries =
+            extract_boundary_features_with_mode(&raw, None, args.close_tolerance, hole_mode)?;
+        let wrapper = InspectBoundariesOutput {
+            report: &report,
+            boundaries: &boundaries,
+        };
+        let json_text = serde_json::to_string_pretty(&wrapper)
+            .map_err(|e| IoError::InvalidConfig(format!("failed to serialize report: {e}")))?;
+        if let Some(out_path) = args.report_out.as_deref() {
+            fs::write(out_path, &json_text)?;
+        }
+        if args.json {
+            println!("{json_text}");
+        } else {
+            print!("{}", report.summary_text());
+            println!(
+                "Sanitized Output: {} unique vertices, {} breakline segments, {} valid triangles",
+                sanitized.vertices.len(),
+                sanitized.breaklines.len(),
+                sanitized.mesh.triangle_count()
+            );
+            println!("\nBoundary Features ({} detected):", boundaries.len());
+            if boundaries.is_empty() {
+                println!("  (none)");
+            } else {
+                println!(
+                    "  {:<4} {:<18} {:<16} {:>5} {:>14}  AABB (E_min..E_max, N_min..N_max)",
+                    "ID", "Label", "Layer", "Holes", "Area (m^2)"
+                );
+                for feat in &boundaries {
+                    println!(
+                        "  {:<4} {:<18} {:<16} {:>5} {:>14.3}  [{:.3}..{:.3}, {:.3}..{:.3}]",
+                        feat.id,
+                        feat.label,
+                        feat.source_layer,
+                        feat.polygon.holes.len(),
+                        feat.area_2d,
+                        feat.aabb.min.x,
+                        feat.aabb.max.x,
+                        feat.aabb.min.y,
+                        feat.aabb.max.y,
+                    );
+                }
+            }
+        }
+        return Ok(());
+    }
     emit_report(&report, args.json, args.report_out.as_deref())?;
     if !args.json {
         println!(

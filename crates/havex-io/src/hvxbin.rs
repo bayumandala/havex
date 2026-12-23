@@ -110,17 +110,38 @@ pub fn write_hvxbin_file(path: &Path, geometry: &HvxGeometry) -> Result<HvxBinHe
     write_hvxbin_file_with_options(path, geometry, None, DEFAULT_ZSTD_LEVEL)
 }
 
-/// Write geometry to a `.hvxbin` file on disk with optional explicit `origin_offset` and `zstd` level.
+/// Write geometry to a `.hvxbin` file on disk atomically with optional explicit `origin_offset`
+/// and `zstd` level (sibling temp file + `sync_all` + rename).
 pub fn write_hvxbin_file_with_options(
     path: &Path,
     geometry: &HvxGeometry,
     origin_offset: Option<[f64; 3]>,
     zstd_level: i32,
 ) -> Result<HvxBinHeader, IoError> {
-    let file = File::create(path)?;
-    let mut writer = BufWriter::new(file);
-    let header = write_hvxbin_writer(&mut writer, geometry, origin_offset, zstd_level)?;
-    writer.flush()?;
+    let tmp = crate::safe_write::build_sibling_temp_path(path);
+    let write_res = (|| -> Result<HvxBinHeader, IoError> {
+        let file = File::create(&tmp)?;
+        let mut writer = BufWriter::new(file);
+        let header = write_hvxbin_writer(&mut writer, geometry, origin_offset, zstd_level)?;
+        writer.flush()?;
+        let inner = writer
+            .into_inner()
+            .map_err(|e| IoError::Io(e.into_error()))?;
+        inner.sync_all()?;
+        Ok(header)
+    })();
+
+    let header = match write_res {
+        Ok(h) => h,
+        Err(err) => {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err);
+        }
+    };
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(IoError::Io(err));
+    }
     Ok(header)
 }
 
@@ -595,6 +616,13 @@ fn compute_expected_payload_len(header: &HvxBinHeader) -> Result<usize, IoError>
         .and_then(|x| x.checked_add(p_bytes))
         .and_then(|x| x.checked_add(b_bytes))
         .ok_or_else(|| IoError::InvalidHvxBin("total payload byte size overflow".to_string()))?;
+
+    const MAX_HVXBIN_PAYLOAD_BYTES: u64 = 512 * 1024 * 1024;
+    if total > MAX_HVXBIN_PAYLOAD_BYTES {
+        return Err(IoError::InvalidHvxBin(format!(
+            "payload size ({total} bytes) exceeds maximum allowed ({MAX_HVXBIN_PAYLOAD_BYTES} bytes)"
+        )));
+    }
 
     usize::try_from(total)
         .map_err(|_| IoError::InvalidHvxBin("payload size exceeds platform usize".to_string()))

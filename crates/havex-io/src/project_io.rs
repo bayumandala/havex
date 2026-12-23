@@ -3,11 +3,9 @@
 
 use crate::diagnostics::DiagnosticReport;
 use crate::error::IoError;
-use crate::hvxbin::{
-    read_hvxbin_file, write_hvxbin_writer, HvxGeometry, HvxGeometryKind, DEFAULT_ZSTD_LEVEL,
-};
+use crate::hvxbin::{read_hvxbin_file, HvxGeometry, HvxGeometryKind, DEFAULT_ZSTD_LEVEL};
 use crate::mnsproject::parse_mnsproject_file;
-use crate::safe_write::{build_sibling_temp_path, write_bytes_atomic_sibling};
+use crate::safe_write::write_bytes_atomic_sibling;
 use havex_domain::{
     AssetOrigin, CrsInfo, ExternalLinkStatus, LayerKind, LengthUnit, Project, ProjectMode,
 };
@@ -16,7 +14,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs::{self, File};
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{BufReader, Read};
 use std::path::{Component, Path, PathBuf};
 
 /// Internal Havex metadata/cache directory inside a v2 project root.
@@ -39,6 +37,8 @@ pub const PROJECT_EXPORTS_DIR: &str = "exports";
 pub const PROJECT_REPORTS_DIR: &str = "reports";
 /// Rolling backup directory inside `.havex/` for protected `.dgn` writes.
 pub const PROJECT_BACKUPS_DIR: &str = "backups";
+/// Project trash directory inside `.havex/` for recoverable deletions.
+pub const PROJECT_TRASH_DIR: &str = "trash";
 /// MineScape project metadata marker file.
 pub const MINESCAPE_PROJECT_FILE: &str = ".mnsproject";
 /// File extension for the project launcher file (`<project_name>.havex`) in the project root.
@@ -267,7 +267,12 @@ pub fn save_project(project_dir: &Path, bundle: &ProjectBundle) -> Result<(), Io
         if let Some(parent) = target_path.parent() {
             fs::create_dir_all(parent)?;
         }
-        write_hvxbin_atomic(&target_path, geom, manifest.project_origin)?;
+        crate::hvxbin::write_hvxbin_file_with_options(
+            &target_path,
+            geom,
+            manifest.project_origin,
+            DEFAULT_ZSTD_LEVEL,
+        )?;
     }
 
     if let Some(report) = &bundle.last_import_report {
@@ -855,35 +860,6 @@ fn ensure_layer_geometry_compatible(
         return Err(IoError::InvalidProject(format!(
             "layer '{layer_id}' kind {layer_kind:?} incompatible with .hvxbin geometry_kind {geom_kind:?}"
         )));
-    }
-    Ok(())
-}
-
-fn write_hvxbin_atomic(
-    target: &Path,
-    geometry: &HvxGeometry,
-    origin_offset: Option<[f64; 3]>,
-) -> Result<(), IoError> {
-    let tmp = build_sibling_temp_path(target);
-    let write_res = (|| -> Result<(), IoError> {
-        let file = File::create(&tmp)?;
-        let mut writer = BufWriter::new(file);
-        write_hvxbin_writer(&mut writer, geometry, origin_offset, DEFAULT_ZSTD_LEVEL)?;
-        writer.flush()?;
-        let inner = writer
-            .into_inner()
-            .map_err(|e| IoError::Io(e.into_error()))?;
-        inner.sync_all()?;
-        Ok(())
-    })();
-
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp);
-        return Err(err);
-    }
-    if let Err(err) = fs::rename(&tmp, target) {
-        let _ = fs::remove_file(&tmp);
-        return Err(IoError::Io(err));
     }
     Ok(())
 }

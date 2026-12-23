@@ -26,7 +26,7 @@
 use crate::cad_style::{CadEntityStyle, CadLayerStyle};
 use crate::dgn_reader::{index_dgn_file, read_dgn_layer_from_index};
 use crate::diagnostics::DiagnosticReport;
-use crate::dxf_reader::{read_dxf_file, DxfReadOptions, RawImportData};
+use crate::dxf_reader::{read_dxf_file, DxfReadOptions, EntityIdTable, RawImportData};
 use crate::error::IoError;
 use crate::hvxbin::DEFAULT_ZSTD_LEVEL;
 use crate::project_io::{compute_bytes_sha256, compute_file_sha256};
@@ -41,8 +41,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Magic header bytes for `.hvxgrp` files.
 pub const HVXGRP_MAGIC: [u8; 8] = *b"HVXGRP\0\0";
-/// Current `.hvxgrp` schema version.
-pub const HVXGRP_SCHEMA_VERSION: u32 = 1;
+/// Current `.hvxgrp` schema version (`v2`: adds per-entity stable `u64` IDs).
+pub const HVXGRP_SCHEMA_VERSION: u32 = 2;
+const HVXGRP_MIN_SUPPORTED_SCHEMA_VERSION: u32 = 1;
 /// Fixed uncompressed header size in bytes (`8 + 4 + 4 + 24 + 8 + 8 + 4`).
 pub const HVXGRP_HEADER_SIZE: usize = 60;
 /// Flag bit 0: layer chunks and TOC are compressed with `zstd`.
@@ -85,6 +86,8 @@ pub struct HvxGrpLayerEntry {
     pub source_sha256: Option<String>,
     #[serde(default)]
     pub imported_at_unix: Option<u64>,
+    #[serde(default)]
+    pub next_entity_id: u64,
 }
 
 impl HvxGrpLayerEntry {
@@ -240,7 +243,7 @@ fn decode_header(buf: &[u8]) -> Result<HvxGrpHeader, IoError> {
     }
     let mut pos = 8;
     let schema_version = read_u32_le(buf, &mut pos)?;
-    if schema_version != HVXGRP_SCHEMA_VERSION {
+    if !(HVXGRP_MIN_SUPPORTED_SCHEMA_VERSION..=HVXGRP_SCHEMA_VERSION).contains(&schema_version) {
         return Err(IoError::UnsupportedSchemaVersion {
             context: ".hvxgrp",
             found: schema_version,
@@ -354,8 +357,16 @@ fn compute_integer_origin(inputs: &[HvxGrpLayerInput]) -> [f64; 3] {
     }
 }
 
-fn encode_layer_payload(data: &RawImportData, origin: [f64; 3]) -> Result<Vec<u8>, IoError> {
+fn encode_layer_payload(data: &RawImportData, origin: [f64; 3]) -> Result<(Vec<u8>, u64), IoError> {
     let [ox, oy, oz] = origin;
+
+    let mut entity_ids = data.entity_ids.clone();
+    let next_entity_id = entity_ids.ensure_for_counts(
+        data.points.points.len(),
+        data.strings.polylines.len(),
+        data.mesh.triangles.len(),
+        data.texts.len(),
+    );
 
     let mut rel_texts = Vec::with_capacity(data.texts.len());
     for t in &data.texts {
@@ -399,11 +410,17 @@ fn encode_layer_payload(data: &RawImportData, origin: [f64; 3]) -> Result<Vec<u8
     let mesh_vtx_count = data.mesh.vertices.len() as u64;
     let mesh_tri_count = data.mesh.triangles.len() as u64;
 
+    let total_entity_ids = data.points.points.len()
+        + data.strings.polylines.len()
+        + data.mesh.triangles.len()
+        + data.texts.len();
     let est_size = 4
         + meta_json.len()
         + 32
         + (data.points.points.len() + total_poly_vertices as usize + data.mesh.vertices.len()) * 24
-        + data.mesh.triangles.len() * 12;
+        + data.mesh.triangles.len() * 12
+        + 8
+        + total_entity_ids * 8;
     let mut raw = Vec::with_capacity(est_size);
 
     write_u32_le(&mut raw, meta_len);
@@ -439,7 +456,22 @@ fn encode_layer_payload(data: &RawImportData, origin: [f64; 3]) -> Result<Vec<u8
         write_u32_le(&mut raw, tri[2]);
     }
 
-    Ok(raw)
+    // v2 trailing entity ID table: next_entity_id + point/polyline/triangle/text IDs.
+    write_u64_le(&mut raw, next_entity_id);
+    for &id in &entity_ids.point_ids {
+        write_u64_le(&mut raw, id);
+    }
+    for &id in &entity_ids.polyline_ids {
+        write_u64_le(&mut raw, id);
+    }
+    for &id in &entity_ids.mesh_triangle_ids {
+        write_u64_le(&mut raw, id);
+    }
+    for &id in &entity_ids.text_ids {
+        write_u64_le(&mut raw, id);
+    }
+
+    Ok((raw, next_entity_id))
 }
 
 fn decode_layer_payload(raw: &[u8], origin: [f64; 3]) -> Result<RawImportData, IoError> {
@@ -458,25 +490,45 @@ fn decode_layer_payload(raw: &[u8], origin: [f64; 3]) -> Result<RawImportData, I
     let meta: HvxGrpLayerMeta = serde_json::from_slice(meta_slice)
         .map_err(|e| IoError::InvalidHvxGrp(format!("invalid layer metadata JSON: {e}")))?;
 
-    let point_count = read_u64_le(raw, &mut pos)? as usize;
+    let point_count_u64 = read_u64_le(raw, &mut pos)?;
+    let point_count = usize::try_from(point_count_u64)
+        .map_err(|_| IoError::InvalidHvxGrp("point count overflow".to_string()))?;
+    if point_count > raw.len().saturating_sub(pos) / 24 {
+        return Err(IoError::InvalidHvxGrp(
+            "point count exceeds payload buffer".to_string(),
+        ));
+    }
     let mut points = Vec::with_capacity(point_count);
     for _ in 0..point_count {
         let x = read_f64_le(raw, &mut pos)? + ox;
         let y = read_f64_le(raw, &mut pos)? + oy;
         let z = read_f64_le(raw, &mut pos)? + oz;
+        if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+            return Err(IoError::InvalidHvxGrp(
+                "non-finite point coordinate in .hvxgrp payload".to_string(),
+            ));
+        }
         points.push(Vec3::new(x, y, z));
     }
 
-    let total_poly_vertices = read_u64_le(raw, &mut pos)? as usize;
+    let total_poly_vertices_u64 = read_u64_le(raw, &mut pos)?;
+    let total_poly_vertices = usize::try_from(total_poly_vertices_u64)
+        .map_err(|_| IoError::InvalidHvxGrp("polyline vertex count overflow".to_string()))?;
+    if total_poly_vertices > raw.len().saturating_sub(pos) / 24 {
+        return Err(IoError::InvalidHvxGrp(
+            "polyline vertex count exceeds payload buffer".to_string(),
+        ));
+    }
     let mut read_poly_vertices = 0usize;
     let mut polylines = Vec::with_capacity(meta.polylines.len());
     let mut polyline_styles = Vec::with_capacity(meta.polylines.len());
     for pm in meta.polylines {
-        let vcount = pm.vertex_count as usize;
+        let vcount = usize::try_from(pm.vertex_count)
+            .map_err(|_| IoError::InvalidHvxGrp("polyline vertex count overflow".to_string()))?;
         read_poly_vertices = read_poly_vertices
             .checked_add(vcount)
             .ok_or_else(|| IoError::InvalidHvxGrp("polyline vertex sum overflow".to_string()))?;
-        if read_poly_vertices > total_poly_vertices {
+        if read_poly_vertices > total_poly_vertices || vcount > raw.len().saturating_sub(pos) / 24 {
             return Err(IoError::InvalidHvxGrp(
                 "polyline vertex counts exceed buffer".to_string(),
             ));
@@ -486,6 +538,11 @@ fn decode_layer_payload(raw: &[u8], origin: [f64; 3]) -> Result<RawImportData, I
             let x = read_f64_le(raw, &mut pos)? + ox;
             let y = read_f64_le(raw, &mut pos)? + oy;
             let z = read_f64_le(raw, &mut pos)? + oz;
+            if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+                return Err(IoError::InvalidHvxGrp(
+                    "non-finite polyline coordinate in .hvxgrp payload".to_string(),
+                ));
+            }
             vertices.push(Vec3::new(x, y, z));
         }
         polylines.push(Polyline3D {
@@ -497,27 +554,59 @@ fn decode_layer_payload(raw: &[u8], origin: [f64; 3]) -> Result<RawImportData, I
         polyline_styles.push(pm.style);
     }
 
-    let mesh_vtx_count = read_u64_le(raw, &mut pos)? as usize;
+    let mesh_vtx_count_u64 = read_u64_le(raw, &mut pos)?;
+    let mesh_vtx_count = usize::try_from(mesh_vtx_count_u64)
+        .map_err(|_| IoError::InvalidHvxGrp("mesh vertex count overflow".to_string()))?;
+    if mesh_vtx_count > raw.len().saturating_sub(pos) / 24 {
+        return Err(IoError::InvalidHvxGrp(
+            "mesh vertex count exceeds payload buffer".to_string(),
+        ));
+    }
     let mut mesh_vertices = Vec::with_capacity(mesh_vtx_count);
     for _ in 0..mesh_vtx_count {
         let x = read_f64_le(raw, &mut pos)? + ox;
         let y = read_f64_le(raw, &mut pos)? + oy;
         let z = read_f64_le(raw, &mut pos)? + oz;
+        if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+            return Err(IoError::InvalidHvxGrp(
+                "non-finite mesh vertex coordinate in .hvxgrp payload".to_string(),
+            ));
+        }
         mesh_vertices.push(Vec3::new(x, y, z));
     }
 
-    let mesh_tri_count = read_u64_le(raw, &mut pos)? as usize;
+    let mesh_tri_count_u64 = read_u64_le(raw, &mut pos)?;
+    let mesh_tri_count = usize::try_from(mesh_tri_count_u64)
+        .map_err(|_| IoError::InvalidHvxGrp("mesh triangle count overflow".to_string()))?;
+    if mesh_tri_count > raw.len().saturating_sub(pos) / 12 {
+        return Err(IoError::InvalidHvxGrp(
+            "mesh triangle count exceeds payload buffer".to_string(),
+        ));
+    }
     let mut mesh_triangles = Vec::with_capacity(mesh_tri_count);
     for _ in 0..mesh_tri_count {
         let a = read_u32_le(raw, &mut pos)?;
         let b = read_u32_le(raw, &mut pos)?;
         let c = read_u32_le(raw, &mut pos)?;
+        if (a as usize) >= mesh_vtx_count
+            || (b as usize) >= mesh_vtx_count
+            || (c as usize) >= mesh_vtx_count
+        {
+            return Err(IoError::InvalidHvxGrp(format!(
+                "mesh triangle index [{a}, {b}, {c}] out of bounds (vertices={mesh_vtx_count})"
+            )));
+        }
         mesh_triangles.push([a, b, c]);
     }
 
     let mut texts = Vec::with_capacity(meta.texts.len());
     for mut t in meta.texts {
         t.position = Vec3::new(t.position.x + ox, t.position.y + oy, t.position.z + oz);
+        if !t.position.x.is_finite() || !t.position.y.is_finite() || !t.position.z.is_finite() {
+            return Err(IoError::InvalidHvxGrp(
+                "non-finite text coordinate in .hvxgrp payload".to_string(),
+            ));
+        }
         texts.push(t);
     }
 
@@ -530,6 +619,52 @@ fn decode_layer_payload(raw: &[u8], origin: [f64; 3]) -> Result<RawImportData, I
     mesh_layers.resize(mesh_tri_count, String::new());
     let mut mesh_triangle_colors = meta.mesh_triangle_colors;
     mesh_triangle_colors.resize(mesh_tri_count, None);
+
+    let poly_count = polylines.len();
+    let text_count = texts.len();
+    let entity_ids = if pos == raw.len() {
+        // v1 chunk without persisted entity IDs: assign deterministic sequential IDs 1..=N.
+        let mut ids = EntityIdTable::default();
+        ids.ensure_for_counts(point_count, poly_count, mesh_tri_count, text_count);
+        ids
+    } else {
+        let next_entity_id = read_u64_le(raw, &mut pos)?;
+        let total_ids = point_count
+            .checked_add(poly_count)
+            .and_then(|v| v.checked_add(mesh_tri_count))
+            .and_then(|v| v.checked_add(text_count))
+            .ok_or_else(|| IoError::InvalidHvxGrp("entity id count overflow".to_string()))?;
+        if total_ids > raw.len().saturating_sub(pos) / 8 {
+            return Err(IoError::InvalidHvxGrp(
+                "entity id table exceeds payload buffer".to_string(),
+            ));
+        }
+        let mut point_ids = Vec::with_capacity(point_count);
+        for _ in 0..point_count {
+            point_ids.push(read_u64_le(raw, &mut pos)?);
+        }
+        let mut polyline_ids = Vec::with_capacity(poly_count);
+        for _ in 0..poly_count {
+            polyline_ids.push(read_u64_le(raw, &mut pos)?);
+        }
+        let mut mesh_triangle_ids = Vec::with_capacity(mesh_tri_count);
+        for _ in 0..mesh_tri_count {
+            mesh_triangle_ids.push(read_u64_le(raw, &mut pos)?);
+        }
+        let mut text_ids = Vec::with_capacity(text_count);
+        for _ in 0..text_count {
+            text_ids.push(read_u64_le(raw, &mut pos)?);
+        }
+        let mut ids = EntityIdTable {
+            point_ids,
+            polyline_ids,
+            mesh_triangle_ids,
+            text_ids,
+            next_entity_id,
+        };
+        ids.ensure_for_counts(point_count, poly_count, mesh_tri_count, text_count);
+        ids
+    };
 
     Ok(RawImportData {
         points: PointCloud {
@@ -547,6 +682,7 @@ fn decode_layer_payload(raw: &[u8], origin: [f64; 3]) -> Result<RawImportData, I
         polyline_styles,
         point_colors,
         mesh_triangle_colors,
+        entity_ids,
     })
 }
 
@@ -600,7 +736,7 @@ fn build_layer_chunk(
     origin: [f64; 3],
     imported_at_unix: u64,
 ) -> Result<(HvxGrpLayerEntry, Vec<u8>), IoError> {
-    let raw = encode_layer_payload(&input.data, origin)?;
+    let (raw, next_entity_id) = encode_layer_payload(&input.data, origin)?;
     let uncompressed_len = raw.len() as u64;
     let compressed = compress_zstd(&raw)?;
     let sha256 = compute_bytes_sha256(&compressed);
@@ -618,8 +754,54 @@ fn build_layer_chunk(
         source_file: input.source_file.clone(),
         source_sha256: input.source_sha256.clone(),
         imported_at_unix: Some(imported_at_unix),
+        next_entity_id,
     };
     Ok((entry, compressed))
+}
+
+/// Read all layer chunks from an existing `.hvxgrp` file for writing a v2 container.
+///
+/// For v2 containers, chunks are passed through raw without decompression.
+/// For legacy v1 containers, chunks are upgraded in-flight to v2 so rewritten files never
+/// mix v1 chunks under a v2 header.
+fn read_existing_chunks_for_v2_write(
+    path: &Path,
+    existing_index: &HvxGrpIndex,
+) -> Result<Vec<(HvxGrpLayerEntry, Vec<u8>)>, IoError> {
+    let mut file = File::open(path)?;
+    let mut chunks = Vec::with_capacity(existing_index.layers.len());
+    let is_v2_container = existing_index.schema_version == HVXGRP_SCHEMA_VERSION;
+    for entry in &existing_index.layers {
+        let compressed = read_raw_chunk_from_file(&mut file, entry)?;
+        if is_v2_container && entry.next_entity_id > 0 {
+            chunks.push((entry.clone(), compressed));
+        } else {
+            verify_layer_chunk_integrity(entry, &compressed)?;
+            let raw = decompress_zstd_bounded(&compressed, MAX_LAYER_DECOMPRESSED_BYTES)?;
+            if raw.len() as u64 != entry.uncompressed_len {
+                return Err(IoError::InvalidHvxGrp(format!(
+                    "layer '{}' uncompressed length mismatch: expected {}, got {}",
+                    entry.name,
+                    entry.uncompressed_len,
+                    raw.len()
+                )));
+            }
+            let data = decode_layer_payload(&raw, existing_index.origin)?;
+            let input = HvxGrpLayerInput {
+                name: entry.name.clone(),
+                data,
+                source_file: entry.source_file.clone(),
+                source_sha256: entry.source_sha256.clone(),
+            };
+            let imported_at = entry.imported_at_unix.unwrap_or_else(current_unix_seconds);
+            chunks.push(build_layer_chunk(
+                &input,
+                existing_index.origin,
+                imported_at,
+            )?);
+        }
+    }
+    Ok(chunks)
 }
 
 fn read_raw_chunk_from_file(file: &mut File, entry: &HvxGrpLayerEntry) -> Result<Vec<u8>, IoError> {
@@ -726,7 +908,16 @@ pub fn read_hvxgrp_layer_by_name(
 
     let mut file = File::open(path)?;
     let compressed = read_raw_chunk_from_file(&mut file, entry)?;
+    verify_layer_chunk_integrity(entry, &compressed)?;
     let raw = decompress_zstd_bounded(&compressed, MAX_LAYER_DECOMPRESSED_BYTES)?;
+    if raw.len() as u64 != entry.uncompressed_len {
+        return Err(IoError::InvalidHvxGrp(format!(
+            "layer '{}' uncompressed length mismatch: expected {}, got {}",
+            entry.name,
+            entry.uncompressed_len,
+            raw.len()
+        )));
+    }
     decode_layer_payload(&raw, index.origin)
 }
 
@@ -739,14 +930,41 @@ pub fn read_hvxgrp_all_layers(
     let mut out = Vec::with_capacity(index.layers.len());
     for entry in &index.layers {
         let compressed = read_raw_chunk_from_file(&mut file, entry)?;
+        verify_layer_chunk_integrity(entry, &compressed)?;
         let raw = decompress_zstd_bounded(&compressed, MAX_LAYER_DECOMPRESSED_BYTES)?;
+        if raw.len() as u64 != entry.uncompressed_len {
+            return Err(IoError::InvalidHvxGrp(format!(
+                "layer '{}' uncompressed length mismatch: expected {}, got {}",
+                entry.name,
+                entry.uncompressed_len,
+                raw.len()
+            )));
+        }
         let data = decode_layer_payload(&raw, index.origin)?;
         out.push((entry.name.clone(), data));
     }
     Ok((index, out))
 }
 
+fn verify_layer_chunk_integrity(
+    entry: &HvxGrpLayerEntry,
+    compressed: &[u8],
+) -> Result<(), IoError> {
+    if !entry.sha256.is_empty() {
+        let actual = compute_bytes_sha256(compressed);
+        if actual != entry.sha256 {
+            return Err(IoError::InvalidHvxGrp(format!(
+                "layer '{}' SHA-256 mismatch (expected {}, got {actual})",
+                entry.name, entry.sha256
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn append_raw_import_data(dst: &mut RawImportData, src: &RawImportData) {
+    dst.ensure_entity_ids();
+
     dst.points.points.extend_from_slice(&src.points.points);
     dst.points.layers.extend(src.points.layers.iter().cloned());
     dst.point_colors.extend_from_slice(&src.point_colors);
@@ -781,6 +999,9 @@ fn append_raw_import_data(dst: &mut RawImportData, src: &RawImportData) {
             .entry(k.clone())
             .or_insert_with(|| v.clone());
     }
+
+    // Assign fresh monotonic IDs for newly appended entities without colliding with existing IDs.
+    dst.ensure_entity_ids();
 }
 
 fn unique_layer_name(desired: &str, used: &HashSet<String>) -> String {
@@ -816,12 +1037,7 @@ pub fn upsert_layers_into_hvxgrp(
 
     let (origin, mut chunks): ([f64; 3], Vec<(HvxGrpLayerEntry, Vec<u8>)>) = if path.is_file() {
         let existing_index = inspect_hvxgrp_file(path)?;
-        let mut file = File::open(path)?;
-        let mut existing_chunks = Vec::with_capacity(existing_index.layers.len());
-        for entry in existing_index.layers {
-            let compressed = read_raw_chunk_from_file(&mut file, &entry)?;
-            existing_chunks.push((entry, compressed));
-        }
+        let existing_chunks = read_existing_chunks_for_v2_write(path, &existing_index)?;
         let origin = if existing_chunks.is_empty()
             && existing_index.origin == [0.0, 0.0, 0.0]
             && !new_layers.is_empty()
@@ -908,25 +1124,185 @@ pub fn upsert_layers_into_hvxgrp(
     Ok((index, final_names, fp))
 }
 
-/// Remove a layer by name from a `.hvxgrp` file without recompressing remaining layers.
+fn origins_bit_exact(a: [f64; 3], b: [f64; 3]) -> bool {
+    a[0].to_bits() == b[0].to_bits()
+        && a[1].to_bits() == b[1].to_bits()
+        && a[2].to_bits() == b[2].to_bits()
+}
+
+/// Extract a layer's container origin, TOC entry, and raw compressed chunk directly from disk
+/// without decompressing or re-encoding geometry.
+pub fn extract_raw_layer(
+    path: &Path,
+    entry_name: &str,
+) -> Result<([f64; 3], HvxGrpLayerEntry, Vec<u8>), IoError> {
+    let index = inspect_hvxgrp_file(path)?;
+    let entry = index
+        .layers
+        .iter()
+        .find(|l| l.name == entry_name)
+        .ok_or_else(|| {
+            IoError::InvalidHvxGrp(format!(
+                "layer '{entry_name}' not found in '{}'",
+                path.display()
+            ))
+        })?;
+    let mut file = File::open(path)?;
+    let compressed = read_raw_chunk_from_file(&mut file, entry)?;
+    verify_layer_chunk_integrity(entry, &compressed)?;
+    Ok((index.origin, entry.clone(), compressed))
+}
+
+/// Insert a previously extracted raw compressed layer chunk into a `.hvxgrp` container.
+///
+/// When the target container's `origin` is bit-exact identical to `source_origin`, the compressed
+/// bytes are passed straight through without decode/re-encode. Otherwise, the chunk is safely
+/// decoded using `source_origin` and re-encoded against the target container's `origin` so UTM
+/// coordinates never drift.
+pub fn insert_raw_layer(
+    path: &Path,
+    source_origin: [f64; 3],
+    entry: HvxGrpLayerEntry,
+    compressed_payload: Vec<u8>,
+    policy: LayerConflictPolicy,
+    safe_opts: &SafeWriteOptions,
+) -> Result<(HvxGrpIndex, String, FileFingerprint), IoError> {
+    if !source_origin[0].is_finite()
+        || !source_origin[1].is_finite()
+        || !source_origin[2].is_finite()
+    {
+        return Err(IoError::InvalidHvxGrp(
+            "source origin coordinates must be finite".to_string(),
+        ));
+    }
+    verify_layer_chunk_integrity(&entry, &compressed_payload)?;
+
+    let (target_origin, mut chunks): ([f64; 3], Vec<(HvxGrpLayerEntry, Vec<u8>)>) =
+        if path.is_file() {
+            let existing_index = inspect_hvxgrp_file(path)?;
+            let existing_chunks = read_existing_chunks_for_v2_write(path, &existing_index)?;
+            (existing_index.origin, existing_chunks)
+        } else {
+            (source_origin, Vec::new())
+        };
+
+    let used_lower: HashSet<String> = chunks
+        .iter()
+        .map(|(e, _)| e.name.to_ascii_lowercase())
+        .collect();
+
+    let desired_name = if entry.name.trim().is_empty() {
+        "LAYER".to_string()
+    } else {
+        entry.name.trim().to_string()
+    };
+    let existing_pos = chunks
+        .iter()
+        .position(|(e, _)| e.name.eq_ignore_ascii_case(&desired_name));
+
+    let decode_incoming = |payload: &[u8]| -> Result<RawImportData, IoError> {
+        let raw = decompress_zstd_bounded(payload, MAX_LAYER_DECOMPRESSED_BYTES)?;
+        if raw.len() as u64 != entry.uncompressed_len {
+            return Err(IoError::InvalidHvxGrp(format!(
+                "layer '{}' uncompressed length mismatch: expected {}, got {}",
+                entry.name,
+                entry.uncompressed_len,
+                raw.len()
+            )));
+        }
+        decode_layer_payload(&raw, source_origin)
+    };
+
+    let build_for_target =
+        |final_name: String, payload: Vec<u8>| -> Result<(HvxGrpLayerEntry, Vec<u8>), IoError> {
+            // Passthrough only when target origin matches bit-exactly AND chunk is already v2
+            // (`next_entity_id > 0`). Legacy v1 chunks (`next_entity_id == 0`) are upgraded to v2.
+            if origins_bit_exact(target_origin, source_origin) && entry.next_entity_id > 0 {
+                let mut passthrough_entry = entry.clone();
+                passthrough_entry.name = final_name;
+                passthrough_entry.byte_offset = 0;
+                passthrough_entry.compressed_len = payload.len() as u64;
+                if passthrough_entry.sha256.is_empty() {
+                    passthrough_entry.sha256 = compute_bytes_sha256(&payload);
+                }
+                Ok((passthrough_entry, payload))
+            } else {
+                let data = decode_incoming(&payload)?;
+                let input = HvxGrpLayerInput {
+                    name: final_name,
+                    data,
+                    source_file: entry.source_file.clone(),
+                    source_sha256: entry.source_sha256.clone(),
+                };
+                let imported_at = entry.imported_at_unix.unwrap_or_else(current_unix_seconds);
+                build_layer_chunk(&input, target_origin, imported_at)
+            }
+        };
+
+    let final_name = match (existing_pos, policy) {
+        (None, _) => {
+            let chunk = build_for_target(desired_name.clone(), compressed_payload)?;
+            chunks.push(chunk);
+            desired_name
+        }
+        (Some(_), LayerConflictPolicy::AutoRename) => {
+            let unique = unique_layer_name(&desired_name, &used_lower);
+            let chunk = build_for_target(unique.clone(), compressed_payload)?;
+            chunks.push(chunk);
+            unique
+        }
+        (Some(pos), LayerConflictPolicy::Overwrite) => {
+            let kept_name = chunks[pos].0.name.clone();
+            let chunk = build_for_target(kept_name.clone(), compressed_payload)?;
+            chunks[pos] = chunk;
+            kept_name
+        }
+        (Some(pos), LayerConflictPolicy::Merge) => {
+            let incoming_data = decode_incoming(&compressed_payload)?;
+            let existing_raw =
+                decompress_zstd_bounded(&chunks[pos].1, MAX_LAYER_DECOMPRESSED_BYTES)?;
+            let mut merged_data = decode_layer_payload(&existing_raw, target_origin)?;
+            append_raw_import_data(&mut merged_data, &incoming_data);
+            let kept_name = chunks[pos].0.name.clone();
+            let merged_input = HvxGrpLayerInput {
+                name: kept_name.clone(),
+                data: merged_data,
+                source_file: entry
+                    .source_file
+                    .clone()
+                    .or_else(|| chunks[pos].0.source_file.clone()),
+                source_sha256: entry
+                    .source_sha256
+                    .clone()
+                    .or_else(|| chunks[pos].0.source_sha256.clone()),
+            };
+            chunks[pos] = build_layer_chunk(&merged_input, target_origin, current_unix_seconds())?;
+            kept_name
+        }
+    };
+
+    let (bytes, index) = assemble_hvxgrp_bytes(target_origin, chunks)?;
+    let fp = safe_write_bytes_with_backup(path, &bytes, safe_opts)?;
+    Ok((index, final_name, fp))
+}
+
+/// Remove a layer by name from a `.hvxgrp` file without recompressing remaining v2 layers.
 pub fn delete_layer_from_hvxgrp(
     path: &Path,
     layer_name: &str,
     safe_opts: &SafeWriteOptions,
 ) -> Result<(HvxGrpIndex, FileFingerprint), IoError> {
     let existing_index = inspect_hvxgrp_file(path)?;
-    let mut file = File::open(path)?;
-    let mut kept = Vec::with_capacity(existing_index.layers.len());
+    let all_chunks = read_existing_chunks_for_v2_write(path, &existing_index)?;
+    let mut kept = Vec::with_capacity(all_chunks.len());
     let mut removed = false;
-    for entry in existing_index.layers {
+    for (entry, compressed) in all_chunks {
         if entry.name == layer_name {
             removed = true;
             continue;
         }
-        let compressed = read_raw_chunk_from_file(&mut file, &entry)?;
         kept.push((entry, compressed));
     }
-    drop(file);
     if !removed {
         return Err(IoError::InvalidHvxGrp(format!(
             "layer '{layer_name}' not found in '{}'",
@@ -938,7 +1314,7 @@ pub fn delete_layer_from_hvxgrp(
     Ok((index, fp))
 }
 
-/// Rename a layer inside a `.hvxgrp` file without recompressing any layer payload.
+/// Rename a layer inside a `.hvxgrp` file without recompressing any v2 layer payload.
 pub fn rename_layer_in_hvxgrp(
     path: &Path,
     old_name: &str,
@@ -963,18 +1339,14 @@ pub fn rename_layer_in_hvxgrp(
         )));
     }
 
-    let mut file = File::open(path)?;
-    let mut chunks = Vec::with_capacity(existing_index.layers.len());
+    let mut chunks = read_existing_chunks_for_v2_write(path, &existing_index)?;
     let mut renamed = false;
-    for mut entry in existing_index.layers {
-        let compressed = read_raw_chunk_from_file(&mut file, &entry)?;
+    for (entry, _compressed) in &mut chunks {
         if entry.name == old_name {
             entry.name = trimmed.to_string();
             renamed = true;
         }
-        chunks.push((entry, compressed));
     }
-    drop(file);
     if !renamed {
         return Err(IoError::InvalidHvxGrp(format!(
             "layer '{old_name}' not found in '{}'",
@@ -1066,6 +1438,9 @@ fn filter_raw_import_by_layer_set(
             out.points.push(pt, layer);
             out.point_colors
                 .push(raw.point_colors.get(idx).copied().flatten());
+            out.entity_ids
+                .point_ids
+                .push(raw.entity_ids.point_ids.get(idx).copied().unwrap_or(0));
         }
     }
 
@@ -1074,6 +1449,9 @@ fn filter_raw_import_by_layer_set(
             out.strings.polylines.push(poly.clone());
             out.polyline_styles
                 .push(raw.polyline_styles.get(idx).cloned().flatten());
+            out.entity_ids
+                .polyline_ids
+                .push(raw.entity_ids.polyline_ids.get(idx).copied().unwrap_or(0));
         }
     }
 
@@ -1102,15 +1480,27 @@ fn filter_raw_import_by_layer_set(
                 out.mesh.layers.push(layer.to_string());
                 out.mesh_triangle_colors
                     .push(raw.mesh_triangle_colors.get(idx).copied().flatten());
+                out.entity_ids.mesh_triangle_ids.push(
+                    raw.entity_ids
+                        .mesh_triangle_ids
+                        .get(idx)
+                        .copied()
+                        .unwrap_or(0),
+                );
             }
         }
     }
 
-    for t in &raw.texts {
+    for (idx, t) in raw.texts.iter().enumerate() {
         if matches(&t.layer) {
             out.texts.push(t.clone());
+            out.entity_ids
+                .text_ids
+                .push(raw.entity_ids.text_ids.get(idx).copied().unwrap_or(0));
         }
     }
+
+    out.entity_ids.next_entity_id = raw.entity_ids.next_entity_id;
 
     for (k, v) in &raw.layer_styles {
         if matches(k) {

@@ -664,7 +664,24 @@ pub fn read_hvxsfc_surface_by_name(
 
     let mut file = File::open(path)?;
     let compressed = read_raw_chunk_from_file(&mut file, entry)?;
+    if !entry.sha256.is_empty() {
+        let actual = compute_bytes_sha256(&compressed);
+        if actual != entry.sha256 {
+            return Err(IoError::InvalidHvxSfc(format!(
+                "surface '{}' SHA-256 mismatch (expected {}, got {actual})",
+                entry.name, entry.sha256
+            )));
+        }
+    }
     let raw = decompress_zstd_bounded(&compressed, MAX_SURFACE_DECOMPRESSED_BYTES)?;
+    if raw.len() as u64 != entry.uncompressed_len {
+        return Err(IoError::InvalidHvxSfc(format!(
+            "surface '{}' uncompressed length mismatch: expected {}, got {}",
+            entry.name,
+            entry.uncompressed_len,
+            raw.len()
+        )));
+    }
     decode_surface_payload(entry.name.clone(), &raw, index.origin)
 }
 
@@ -799,6 +816,182 @@ pub fn upsert_surfaces_into_hvxsfc(
     let (bytes, index) = assemble_hvxsfc_bytes(origin, chunks)?;
     let fp = safe_write_bytes_with_backup(path, &bytes, safe_opts)?;
     Ok((index, final_names, fp))
+}
+
+fn origins_bit_exact(a: [f64; 3], b: [f64; 3]) -> bool {
+    a[0].to_bits() == b[0].to_bits()
+        && a[1].to_bits() == b[1].to_bits()
+        && a[2].to_bits() == b[2].to_bits()
+}
+
+fn verify_surface_chunk_integrity(
+    entry: &HvxSfcSurfaceEntry,
+    compressed: &[u8],
+) -> Result<(), IoError> {
+    if !entry.sha256.is_empty() {
+        let actual = compute_bytes_sha256(compressed);
+        if actual != entry.sha256 {
+            return Err(IoError::InvalidHvxSfc(format!(
+                "surface '{}' SHA-256 mismatch (expected {}, got {actual})",
+                entry.name, entry.sha256
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Create an empty `.hvxsfc` container file atomically on disk.
+pub fn create_empty_hvxsfc_file(
+    path: &Path,
+    origin: [f64; 3],
+    safe_opts: &SafeWriteOptions,
+) -> Result<(HvxSfcIndex, FileFingerprint), IoError> {
+    if !origin[0].is_finite() || !origin[1].is_finite() || !origin[2].is_finite() {
+        return Err(IoError::InvalidHvxSfc(
+            "origin coordinates must be finite".to_string(),
+        ));
+    }
+    let (bytes, index) = assemble_hvxsfc_bytes(origin, Vec::new())?;
+    let fp = safe_write_bytes_with_backup(path, &bytes, safe_opts)?;
+    Ok((index, fp))
+}
+
+/// Extract a surface's container origin, TOC entry, and raw compressed chunk directly from disk
+/// without decompressing or re-encoding geometry.
+pub fn extract_raw_surface(
+    path: &Path,
+    entry_name: &str,
+) -> Result<([f64; 3], HvxSfcSurfaceEntry, Vec<u8>), IoError> {
+    let index = inspect_hvxsfc_file(path)?;
+    let entry = index
+        .surfaces
+        .iter()
+        .find(|s| s.name == entry_name)
+        .ok_or_else(|| {
+            IoError::InvalidHvxSfc(format!(
+                "surface '{entry_name}' not found in '{}'",
+                path.display()
+            ))
+        })?;
+    let mut file = File::open(path)?;
+    let compressed = read_raw_chunk_from_file(&mut file, entry)?;
+    verify_surface_chunk_integrity(entry, &compressed)?;
+    Ok((index.origin, entry.clone(), compressed))
+}
+
+/// Insert a previously extracted raw compressed surface chunk into a `.hvxsfc` container.
+///
+/// When the target container's `origin` is bit-exact identical to `source_origin`, the compressed
+/// bytes are passed straight through without decode/re-encode. Otherwise, the chunk is safely
+/// decoded using `source_origin` and re-encoded against the target container's `origin` so UTM
+/// coordinates never drift.
+pub fn insert_raw_surface(
+    path: &Path,
+    source_origin: [f64; 3],
+    entry: HvxSfcSurfaceEntry,
+    compressed_payload: Vec<u8>,
+    policy: SurfaceConflictPolicy,
+    safe_opts: &SafeWriteOptions,
+) -> Result<(HvxSfcIndex, String, FileFingerprint), IoError> {
+    if !source_origin[0].is_finite()
+        || !source_origin[1].is_finite()
+        || !source_origin[2].is_finite()
+    {
+        return Err(IoError::InvalidHvxSfc(
+            "source origin coordinates must be finite".to_string(),
+        ));
+    }
+    verify_surface_chunk_integrity(&entry, &compressed_payload)?;
+
+    let (target_origin, mut chunks): ([f64; 3], Vec<(HvxSfcSurfaceEntry, Vec<u8>)>) =
+        if path.is_file() {
+            let existing_index = inspect_hvxsfc_file(path)?;
+            let mut file = File::open(path)?;
+            let mut existing_chunks = Vec::with_capacity(existing_index.surfaces.len());
+            for existing_entry in existing_index.surfaces {
+                let compressed = read_raw_chunk_from_file(&mut file, &existing_entry)?;
+                existing_chunks.push((existing_entry, compressed));
+            }
+            (existing_index.origin, existing_chunks)
+        } else {
+            (source_origin, Vec::new())
+        };
+
+    let used_lower: HashSet<String> = chunks
+        .iter()
+        .map(|(e, _)| e.name.to_ascii_lowercase())
+        .collect();
+
+    let desired_name = if entry.name.trim().is_empty() {
+        "SURFACE".to_string()
+    } else {
+        entry.name.trim().to_string()
+    };
+    let existing_pos = chunks
+        .iter()
+        .position(|(e, _)| e.name.eq_ignore_ascii_case(&desired_name));
+
+    let build_for_target =
+        |final_name: String, payload: Vec<u8>| -> Result<(HvxSfcSurfaceEntry, Vec<u8>), IoError> {
+            if origins_bit_exact(target_origin, source_origin) {
+                let mut passthrough_entry = entry.clone();
+                passthrough_entry.name = final_name;
+                passthrough_entry.byte_offset = 0;
+                passthrough_entry.compressed_len = payload.len() as u64;
+                if passthrough_entry.sha256.is_empty() {
+                    passthrough_entry.sha256 = compute_bytes_sha256(&payload);
+                }
+                Ok((passthrough_entry, payload))
+            } else {
+                let raw = decompress_zstd_bounded(&payload, MAX_SURFACE_DECOMPRESSED_BYTES)?;
+                if raw.len() as u64 != entry.uncompressed_len {
+                    return Err(IoError::InvalidHvxSfc(format!(
+                        "surface '{}' uncompressed length mismatch: expected {}, got {}",
+                        entry.name,
+                        entry.uncompressed_len,
+                        raw.len()
+                    )));
+                }
+                let decoded = decode_surface_payload(final_name.clone(), &raw, source_origin)?;
+                let input = HvxSfcSurfaceInput {
+                    name: final_name,
+                    tin: decoded.tin,
+                    solid_color: decoded.solid_color,
+                    audit_recipe: decoded.audit_recipe,
+                    source_file: decoded.source_file,
+                    source_sha256: decoded.source_sha256,
+                };
+                let imported_at = decoded
+                    .imported_at_unix
+                    .or(entry.imported_at_unix)
+                    .unwrap_or_else(current_unix_seconds);
+                build_surface_chunk(&input, target_origin, imported_at)
+            }
+        };
+
+    let final_name = match (existing_pos, policy) {
+        (None, _) => {
+            let chunk = build_for_target(desired_name.clone(), compressed_payload)?;
+            chunks.push(chunk);
+            desired_name
+        }
+        (Some(_), SurfaceConflictPolicy::AutoRename) => {
+            let unique = unique_surface_name(&desired_name, &used_lower);
+            let chunk = build_for_target(unique.clone(), compressed_payload)?;
+            chunks.push(chunk);
+            unique
+        }
+        (Some(pos), SurfaceConflictPolicy::Overwrite) => {
+            let kept_name = chunks[pos].0.name.clone();
+            let chunk = build_for_target(kept_name.clone(), compressed_payload)?;
+            chunks[pos] = chunk;
+            kept_name
+        }
+    };
+
+    let (bytes, index) = assemble_hvxsfc_bytes(target_origin, chunks)?;
+    let fp = safe_write_bytes_with_backup(path, &bytes, safe_opts)?;
+    Ok((index, final_name, fp))
 }
 
 /// Remove a surface by name from a `.hvxsfc` file without recompressing remaining surfaces.

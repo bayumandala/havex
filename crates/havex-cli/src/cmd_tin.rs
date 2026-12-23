@@ -508,6 +508,7 @@ pub(crate) fn filter_raw_by_layers(raw: &RawImportData, layers: &[String]) -> Ra
         polyline_styles,
         point_colors,
         mesh_triangle_colors,
+        entity_ids: Default::default(),
     }
 }
 

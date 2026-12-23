@@ -20,6 +20,7 @@ pub mod plan_review_writer;
 pub mod project_io;
 pub mod safe_write;
 pub mod sanitize;
+pub mod trash;
 
 pub use ascii_reader::{
     read_ascii_file, read_ascii_reader, AsciiColumnMap, AsciiFormatConfig, Delimiter,
@@ -56,7 +57,8 @@ pub use diagnostics::{
     UnsupportedEntityCount,
 };
 pub use dxf_reader::{
-    read_dxf_file, read_dxf_reader, tessellate_polyline_bulges, DxfReadOptions, RawImportData,
+    read_dxf_file, read_dxf_reader, tessellate_polyline_bulges, DxfReadOptions, EntityIdTable,
+    RawImportData,
 };
 pub use dxf_writer::{
     exclude_boundary_polylines_from_raw, extract_boundary_features,
@@ -88,17 +90,18 @@ pub use hvxbin::{
 };
 pub use hvxgrp::{
     convert_dgn_file_to_hvxgrp, create_empty_hvxgrp_file, delete_layer_from_hvxgrp,
-    inspect_dxf_layers, inspect_hvxgrp_file, partition_raw_import_for_hvxgrp,
-    read_hvxgrp_all_layers, read_hvxgrp_layer_by_name, rename_layer_in_hvxgrp,
-    summarize_raw_import_layers, upsert_layers_into_hvxgrp, DxfLayerSummary, HvxGrpIndex,
-    HvxGrpLayerEntry, HvxGrpLayerInput, LayerConflictPolicy, HVXGRP_FLAG_ZSTD, HVXGRP_HEADER_SIZE,
-    HVXGRP_MAGIC, HVXGRP_SCHEMA_VERSION,
+    extract_raw_layer, insert_raw_layer, inspect_dxf_layers, inspect_hvxgrp_file,
+    partition_raw_import_for_hvxgrp, read_hvxgrp_all_layers, read_hvxgrp_layer_by_name,
+    rename_layer_in_hvxgrp, summarize_raw_import_layers, upsert_layers_into_hvxgrp,
+    DxfLayerSummary, HvxGrpIndex, HvxGrpLayerEntry, HvxGrpLayerInput, LayerConflictPolicy,
+    HVXGRP_FLAG_ZSTD, HVXGRP_HEADER_SIZE, HVXGRP_MAGIC, HVXGRP_SCHEMA_VERSION,
 };
 pub use hvxsfc::{
-    delete_surface_from_hvxsfc, inspect_hvxsfc_file, read_hvxsfc_surface_by_name,
-    rename_surface_in_hvxsfc, upsert_surfaces_into_hvxsfc, write_hvxsfc_file, HvxSfcIndex,
-    HvxSfcSurfaceData, HvxSfcSurfaceEntry, HvxSfcSurfaceInput, SurfaceConflictPolicy,
-    HVXSFC_FLAG_ZSTD, HVXSFC_HEADER_SIZE, HVXSFC_MAGIC, HVXSFC_SCHEMA_VERSION,
+    create_empty_hvxsfc_file, delete_surface_from_hvxsfc, extract_raw_surface, insert_raw_surface,
+    inspect_hvxsfc_file, read_hvxsfc_surface_by_name, rename_surface_in_hvxsfc,
+    upsert_surfaces_into_hvxsfc, write_hvxsfc_file, HvxSfcIndex, HvxSfcSurfaceData,
+    HvxSfcSurfaceEntry, HvxSfcSurfaceInput, SurfaceConflictPolicy, HVXSFC_FLAG_ZSTD,
+    HVXSFC_HEADER_SIZE, HVXSFC_MAGIC, HVXSFC_SCHEMA_VERSION,
 };
 pub use mnsproject::{parse_mnsproject_file, parse_mnsproject_str, MnsProjectMeta};
 pub use plan_map_render::{
@@ -120,10 +123,15 @@ pub use project_io::{
     ProjectOpenKind, HAVEX_INTERNAL_DIR, HAVEX_LAUNCHER_EXT, MINESCAPE_PROJECT_FILE,
     PROJECT_BACKUPS_DIR, PROJECT_DIAGNOSTICS_DIR, PROJECT_EXPORTS_DIR, PROJECT_GROUP_DIR,
     PROJECT_IMPORTS_DIR, PROJECT_LAYERS_DIR, PROJECT_MANIFEST_FILE, PROJECT_REPORTS_DIR,
-    PROJECT_SURFACE_DIR,
+    PROJECT_SURFACE_DIR, PROJECT_TRASH_DIR,
 };
 pub use safe_write::{
     compute_file_fingerprint, safe_write_bytes_with_backup, FileFingerprint, SafeWriteOptions,
     DEFAULT_MAX_BACKUPS,
 };
 pub use sanitize::{sanitize_raw_data, SanitizedData};
+pub use trash::{
+    empty_trash, list_trash, purge_trash_entry, restore_from_trash, trash_container_file,
+    trash_layer, CorruptTrashEntry, RestoreOutcome, TrashEntry, TrashEntryMeta, TrashItemKind,
+    TrashListResult, TrashManifest, TRASH_SCHEMA_VERSION,
+};

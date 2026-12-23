@@ -93,10 +93,20 @@ fn zlib_compress_level6(raw: &[u8]) -> Result<Vec<u8>, IoError> {
     encoder.finish().map_err(IoError::Io)
 }
 
-fn zlib_decompress(compressed: &[u8]) -> Result<Vec<u8>, IoError> {
-    let mut decoder = ZlibDecoder::new(compressed);
+const MAX_HAVVR_DECOMPRESSED_BYTES: usize = 128 * 1024 * 1024;
+
+fn zlib_decompress_bounded(compressed: &[u8], max_bytes: usize) -> Result<Vec<u8>, IoError> {
+    let cap = max_bytes.min(MAX_HAVVR_DECOMPRESSED_BYTES);
+    let decoder = ZlibDecoder::new(compressed);
     let mut out = Vec::new();
-    decoder.read_to_end(&mut out)?;
+    decoder
+        .take((cap as u64).saturating_add(1))
+        .read_to_end(&mut out)?;
+    if out.len() > cap {
+        return Err(IoError::InvalidConfig(format!(
+            "zlib payload exceeds maximum expected length ({cap} bytes)"
+        )));
+    }
     Ok(out)
 }
 
@@ -186,13 +196,13 @@ pub fn encode_q16_zlib(values: &[f64], default_scale: f64) -> Result<Q16ZlibArra
 
 /// Decode a `q16-zlib-base64` array back into `Vec<f64>` with `NaN` preserved.
 pub fn decode_q16_zlib(encoded: &Q16ZlibArray, expected_len: usize) -> Result<Vec<f64>, IoError> {
-    let comp = BASE64_STD
-        .decode(&encoded.data)
-        .map_err(|e| IoError::InvalidConfig(format!("invalid q16 base64: {e}")))?;
-    let raw = zlib_decompress(&comp)?;
     let expected_bytes = expected_len
         .checked_mul(2)
         .ok_or_else(|| IoError::InvalidConfig("q16 expected_len overflow".to_string()))?;
+    let comp = BASE64_STD
+        .decode(&encoded.data)
+        .map_err(|e| IoError::InvalidConfig(format!("invalid q16 base64: {e}")))?;
+    let raw = zlib_decompress_bounded(&comp, expected_bytes)?;
     if raw.len() != expected_bytes {
         return Err(IoError::InvalidConfig(format!(
             "q16 decompressed byte length mismatch: expected {expected_bytes}, got {}",
@@ -223,7 +233,7 @@ pub fn decode_mask_zlib(encoded: &str, expected_len: usize) -> Result<Vec<u8>, I
     let comp = BASE64_STD
         .decode(encoded)
         .map_err(|e| IoError::InvalidConfig(format!("invalid mask base64: {e}")))?;
-    let raw = zlib_decompress(&comp)?;
+    let raw = zlib_decompress_bounded(&comp, expected_len)?;
     if raw.len() != expected_len {
         return Err(IoError::InvalidConfig(format!(
             "mask decompressed byte length mismatch: expected {expected_len}, got {}",
@@ -361,15 +371,6 @@ pub type DecodedTinMesh = (Vec<[f64; 3]>, Vec<[u32; 3]>);
 
 /// Decode a `tin-u16-zlib-v1` surface back into `(vertices, triangles)`.
 pub fn decode_tin_u16_zlib(encoded: &TinU16ZlibSurface) -> Result<DecodedTinMesh, IoError> {
-    let v_comp = BASE64_STD
-        .decode(&encoded.v)
-        .map_err(|e| IoError::InvalidConfig(format!("invalid tin vertex base64: {e}")))?;
-    let t_comp = BASE64_STD
-        .decode(&encoded.t)
-        .map_err(|e| IoError::InvalidConfig(format!("invalid tin triangle base64: {e}")))?;
-    let v_raw = zlib_decompress(&v_comp)?;
-    let t_raw = zlib_decompress(&t_comp)?;
-
     let expected_v = encoded
         .nv
         .checked_mul(6)
@@ -378,6 +379,15 @@ pub fn decode_tin_u16_zlib(encoded: &TinU16ZlibSurface) -> Result<DecodedTinMesh
         .nt
         .checked_mul(6)
         .ok_or_else(|| IoError::InvalidConfig("tin triangle byte length overflow".to_string()))?;
+    let v_comp = BASE64_STD
+        .decode(&encoded.v)
+        .map_err(|e| IoError::InvalidConfig(format!("invalid tin vertex base64: {e}")))?;
+    let t_comp = BASE64_STD
+        .decode(&encoded.t)
+        .map_err(|e| IoError::InvalidConfig(format!("invalid tin triangle base64: {e}")))?;
+    let v_raw = zlib_decompress_bounded(&v_comp, expected_v)?;
+    let t_raw = zlib_decompress_bounded(&t_comp, expected_t)?;
+
     if v_raw.len() != expected_v {
         return Err(IoError::InvalidConfig(format!(
             "tin vertex bytes mismatch: expected {expected_v}, got {}",
@@ -408,6 +418,15 @@ pub fn decode_tin_u16_zlib(encoded: &TinU16ZlibSurface) -> Result<DecodedTinMesh
         let a = u16::from_le_bytes([ch[0], ch[1]]);
         let b = u16::from_le_bytes([ch[2], ch[3]]);
         let c = u16::from_le_bytes([ch[4], ch[5]]);
+        if usize::from(a) >= encoded.nv
+            || usize::from(b) >= encoded.nv
+            || usize::from(c) >= encoded.nv
+        {
+            return Err(IoError::InvalidConfig(format!(
+                "tin triangle index [{a}, {b}, {c}] out of bounds (nv={})",
+                encoded.nv
+            )));
+        }
         tris.push([u32::from(a), u32::from(b), u32::from(c)]);
     }
 
