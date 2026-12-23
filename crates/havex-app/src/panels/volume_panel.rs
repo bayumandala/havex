@@ -5,10 +5,135 @@
 //! (`DEC-001`, `DEC-002`, `DEC-007`, `DEC-008`) and formats `Option<f64>` SR using
 //! `havex_domain::format_sr` (`"N/A"` when coal tonnage is zero).
 
-use crate::state::{AppState, InteractionMode, VolumeCalcTab};
+use crate::state::{AppState, CutFillDisplayResult, InteractionMode, VolumeCalcTab};
+use crate::worker::CutFillRowResult;
 use egui::{Color32, Grid, RichText, ScrollArea};
 use havex_domain::UnitSettings;
 use havex_geom::{MultiSeamGeomResult, OverdigGeomResult, SeamWarningSeverity, TinVolumeResult};
+
+/// Formatted pairwise overlap volume breakdown for display in the Volume panel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OverlapPairView {
+    pub boundary_a: String,
+    pub boundary_b: String,
+    pub overlap_area: String,
+    pub cut_volume: String,
+    pub fill_volume: String,
+    pub net_volume: String,
+    pub cut_area: String,
+    pub fill_area: String,
+    pub coplanar_area: String,
+    pub covered_area: String,
+    pub uncovered_area: String,
+}
+
+/// Formatted total overlap difference (`Sum - Union`) breakdown for display in the Volume panel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OverlapTotalView {
+    pub excess_area: String,
+    pub unique_overlap_area: String,
+    pub cut_volume: String,
+    pub fill_volume: String,
+    pub net_volume: String,
+    pub cut_area: String,
+    pub fill_area: String,
+    pub coplanar_area: String,
+    pub covered_area: String,
+    pub uncovered_area: String,
+}
+
+/// Display view model for the Cut/Fill overlap warning section.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CutFillOverlapWarningView {
+    /// No overlap present (or fewer than 2 boundaries): suppress overlap warning completely.
+    None,
+    /// Overlapping boundary pairs exist (`!pairs.is_empty()`).
+    Overlaps {
+        pairs: Vec<OverlapPairView>,
+        total_difference: Box<OverlapTotalView>,
+    },
+    /// Overlap calculation failed with a non-fatal error message.
+    Error {
+        message: String,
+        fallback_warnings: Vec<String>,
+    },
+}
+
+/// Format a boundary index (`index_a` / `index_b`) to its corresponding boundary name and `feature_id`.
+pub fn format_boundary_row_label(rows: &[CutFillRowResult], index: usize) -> String {
+    match rows.get(index) {
+        Some(row) => {
+            let name = row.name.trim();
+            match (name.is_empty(), row.feature_id) {
+                (false, Some(fid)) => format!("{name} (#{fid})"),
+                (false, None) => name.to_string(),
+                (true, Some(fid)) => format!("#{fid}"),
+                (true, None) => format!("Boundary #{}", index + 1),
+            }
+        }
+        None => format!("Boundary #{}", index + 1),
+    }
+}
+
+/// Build the formatted overlap warning view from precomputed Cut/Fill results and active `UnitSettings`.
+///
+/// Never performs geometry or overlap recomputation on the UI thread.
+pub fn build_cut_fill_overlap_warning_view(
+    disp: &CutFillDisplayResult,
+    units: &UnitSettings,
+) -> CutFillOverlapWarningView {
+    if let Some(ref err) = disp.overlap_error {
+        return CutFillOverlapWarningView::Error {
+            message: err.clone(),
+            fallback_warnings: disp.overlap_warnings.clone(),
+        };
+    }
+
+    let Some(ref summary) = disp.overlap_summary else {
+        return CutFillOverlapWarningView::None;
+    };
+
+    if summary.pairs.is_empty() {
+        return CutFillOverlapWarningView::None;
+    }
+
+    let pairs = summary
+        .pairs
+        .iter()
+        .map(|pair| OverlapPairView {
+            boundary_a: format_boundary_row_label(&disp.rows, pair.index_a),
+            boundary_b: format_boundary_row_label(&disp.rows, pair.index_b),
+            overlap_area: units.format_area(pair.overlap_area_m2),
+            cut_volume: units.format_volume(pair.cut_volume_bcm),
+            fill_volume: units.format_volume(pair.fill_volume_bcm),
+            net_volume: units.format_volume_signed(pair.net_volume_bcm),
+            cut_area: units.format_area(pair.cut_area_m2),
+            fill_area: units.format_area(pair.fill_area_m2),
+            coplanar_area: units.format_area(pair.coplanar_area_m2),
+            covered_area: units.format_area(pair.covered_area_m2),
+            uncovered_area: units.format_area(pair.uncovered_area_m2),
+        })
+        .collect();
+
+    let tot = summary.total_difference;
+    let total_difference = OverlapTotalView {
+        excess_area: units.format_area(tot.excess_area_m2),
+        unique_overlap_area: units.format_area(tot.unique_overlap_area_m2),
+        cut_volume: units.format_volume(tot.cut_volume_bcm),
+        fill_volume: units.format_volume(tot.fill_volume_bcm),
+        net_volume: units.format_volume_signed(tot.net_volume_bcm),
+        cut_area: units.format_area(tot.cut_area_m2),
+        fill_area: units.format_area(tot.fill_area_m2),
+        coplanar_area: units.format_area(tot.coplanar_area_m2),
+        covered_area: units.format_area(tot.covered_area_m2),
+        uncovered_area: units.format_area(tot.uncovered_area_m2),
+    };
+
+    CutFillOverlapWarningView::Overlaps {
+        pairs,
+        total_difference: Box::new(total_difference),
+    }
+}
 
 /// Render the Volume / Multi-Seam SR / Overdig dock panel.
 pub fn show_volume_panel(ui: &mut egui::Ui, state: &mut AppState) {
@@ -258,6 +383,103 @@ fn show_overlap_warnings(ui: &mut egui::Ui, warnings: &[String]) {
     });
 }
 
+fn show_cut_fill_overlap_warning(
+    ui: &mut egui::Ui,
+    disp: &CutFillDisplayResult,
+    units: &UnitSettings,
+) {
+    let view = build_cut_fill_overlap_warning_view(disp, units);
+    let amber = Color32::from_rgb(242, 185, 65);
+
+    match view {
+        CutFillOverlapWarningView::None => {}
+        CutFillOverlapWarningView::Error {
+            message,
+            fallback_warnings,
+        } => {
+            ui.add_space(4.0);
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.colored_label(
+                    amber,
+                    format!("Warning: Boundary overlap volume check failed: {message}"),
+                );
+                for w in &fallback_warnings {
+                    ui.colored_label(amber, format!("  - {w}"));
+                }
+            });
+        }
+        CutFillOverlapWarningView::Overlaps {
+            pairs,
+            total_difference,
+        } => {
+            ui.add_space(4.0);
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.colored_label(
+                    amber,
+                    RichText::new("Warning: Overlapping Boundary Polygons Detected").strong(),
+                );
+                ui.small(
+                    RichText::new(
+                        "Per-polygon volumes and arithmetic sum include overlapping regions.",
+                    )
+                    .color(amber),
+                );
+
+                ui.add_space(4.0);
+                ui.strong("Pairwise Overlap Breakdown");
+                for (idx, pair) in pairs.iter().enumerate() {
+                    ui.add_space(2.0);
+                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                        ui.strong(format!("{} vs {}", pair.boundary_a, pair.boundary_b));
+                        Grid::new(format!("vol_cf_overlap_pair_{idx}"))
+                            .num_columns(2)
+                            .striped(true)
+                            .spacing([12.0, 2.0])
+                            .show(ui, |ui| {
+                                metric_row(ui, "Overlap Area", &pair.overlap_area);
+                                metric_row(ui, "Cut Volume", &pair.cut_volume);
+                                metric_row(ui, "Fill Volume", &pair.fill_volume);
+                                metric_row(ui, "Net Volume", &pair.net_volume);
+                                metric_row(ui, "Cut Area", &pair.cut_area);
+                                metric_row(ui, "Fill Area", &pair.fill_area);
+                                metric_row(ui, "Coplanar Area", &pair.coplanar_area);
+                                metric_row(ui, "Covered Area", &pair.covered_area);
+                                metric_row(ui, "Uncovered Area", &pair.uncovered_area);
+                            });
+                    });
+                }
+
+                ui.add_space(4.0);
+                ui.strong("Total Overlap Difference (Sum - Union)");
+                Grid::new("vol_cf_overlap_total_diff")
+                    .num_columns(2)
+                    .striped(true)
+                    .spacing([12.0, 2.0])
+                    .show(ui, |ui| {
+                        metric_row(
+                            ui,
+                            "Excess Overlap Area (Sum - Union)",
+                            &total_difference.excess_area,
+                        );
+                        metric_row(
+                            ui,
+                            "Unique Overlap Area",
+                            &total_difference.unique_overlap_area,
+                        );
+                        metric_row(ui, "Cut Volume Diff", &total_difference.cut_volume);
+                        metric_row(ui, "Fill Volume Diff", &total_difference.fill_volume);
+                        metric_row(ui, "Net Volume Diff", &total_difference.net_volume);
+                        metric_row(ui, "Cut Area Diff", &total_difference.cut_area);
+                        metric_row(ui, "Fill Area Diff", &total_difference.fill_area);
+                        metric_row(ui, "Coplanar Area Diff", &total_difference.coplanar_area);
+                        metric_row(ui, "Covered Area Diff", &total_difference.covered_area);
+                        metric_row(ui, "Uncovered Area Diff", &total_difference.uncovered_area);
+                    });
+            });
+        }
+    }
+}
+
 fn show_cut_fill_tab(ui: &mut egui::Ui, state: &mut AppState, surf_options: &[(String, String)]) {
     Grid::new("vol_cut_fill_inputs")
         .num_columns(2)
@@ -303,7 +525,7 @@ fn show_cut_fill_tab(ui: &mut egui::Ui, state: &mut AppState, surf_options: &[(S
             "Result: {} vs {} ({:.1} ms)",
             disp.top_name, disp.bottom_name, disp.elapsed_ms
         ));
-        show_overlap_warnings(ui, &disp.overlap_warnings);
+        show_cut_fill_overlap_warning(ui, disp, &state.project_settings.units);
 
         let is_per_polygon =
             disp.rows.len() > 1 || disp.rows.first().is_some_and(|r| r.feature_id.is_some());
@@ -328,7 +550,11 @@ fn show_cut_fill_tab(ui: &mut egui::Ui, state: &mut AppState, surf_options: &[(S
             if disp.rows.len() > 1 {
                 ui.add_space(6.0);
                 egui::Frame::group(ui.style()).show(ui, |ui| {
-                    let note = if disp.overlap_warnings.is_empty() {
+                    let has_overlap = match &disp.overlap_summary {
+                        Some(summary) => !summary.pairs.is_empty(),
+                        None => !disp.overlap_warnings.is_empty(),
+                    };
+                    let note = if !has_overlap {
                         format!("Total (Sum of {} Polygons)", disp.rows.len())
                     } else {
                         format!(

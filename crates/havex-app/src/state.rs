@@ -1,11 +1,11 @@
 use crate::worker::{
     aggregate_cut_fill_rows, aggregate_multi_seam_rows, aggregate_overdig_rows,
     apply_trim_and_crop_to_tin, bake_surface_payload, build_base_tin_from_source,
-    detect_boundary_overlaps, load_raw_file, split_raw_data_by_layer, ActiveJobStatus,
-    BakeSurfaceError, BakeSurfaceOptions, BuildSurfaceSourcePayload, CadLayerPayload,
-    CutFillRowResult, ExportJobKind, ExternalTargetRef, JobOutcome, JobRequest, JobResult,
-    MultiSeamRowResult, NamedBoundaryInput, OverdigRowResult, OwnedSeamSectionInput,
-    OwnedSeamSrInput, OwnedSurfaceSectionInput, WorkerManager,
+    compute_cut_fill_overlap_summary, detect_boundary_overlaps, load_raw_file,
+    split_raw_data_by_layer, ActiveJobStatus, BakeSurfaceError, BakeSurfaceOptions,
+    BuildSurfaceSourcePayload, CadLayerPayload, CutFillRowResult, ExportJobKind, ExternalTargetRef,
+    JobOutcome, JobRequest, JobResult, MultiSeamRowResult, NamedBoundaryInput, OverdigRowResult,
+    OwnedSeamSectionInput, OwnedSeamSrInput, OwnedSurfaceSectionInput, WorkerManager,
 };
 use havex_domain::{
     AssetOrigin, BoundarySelection, CrsInfo, CustomOverlaySpec, ExternalLinkMeta,
@@ -22,7 +22,8 @@ use havex_geom::{
     BatchSectionConfig, BatchSectionItem, BenchmarkPoint, BoundaryFeature, BoundaryPolygon,
     ContourOptions, FlatBvh, GeomError, LocalFrame, MultiSeamGeomResult, MultiSeamSectionResult,
     OverdigGeomResult, PlanReviewGeomResult, PlanReviewMode, SeamInput, SeamSectionSpec,
-    SectionPolyline, SurfaceSectionProfile, TextAnnotation, TinMesh, TinVolumeResult, Vec2, Vec3,
+    SectionPolyline, SurfaceSectionProfile, TextAnnotation, TinMesh, TinVolumeOverlapSummary,
+    TinVolumeResult, Vec2, Vec3,
 };
 use havex_io::{
     compute_file_fingerprint, compute_file_sha256, default_gps_presets_path,
@@ -376,6 +377,8 @@ pub struct CutFillDisplayResult {
     pub rows: Vec<CutFillRowResult>,
     pub result: TinVolumeResult,
     pub overlap_warnings: Vec<String>,
+    pub overlap_summary: Option<TinVolumeOverlapSummary>,
+    pub overlap_error: Option<String>,
     pub elapsed_ms: f64,
 }
 
@@ -7809,6 +7812,8 @@ impl AppState {
             let total = aggregate_cut_fill_rows(&rows);
             (rows, total)
         };
+        let (overlap_summary, overlap_error) =
+            compute_cut_fill_overlap_summary(&top_tin, &bottom_tin, &boundaries);
         let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
 
         self.volume.last_cut_fill = Some(CutFillDisplayResult {
@@ -7817,6 +7822,8 @@ impl AppState {
             rows,
             result,
             overlap_warnings,
+            overlap_summary,
+            overlap_error,
             elapsed_ms,
         });
         self.last_error = None;
@@ -12627,12 +12634,20 @@ impl AppState {
                     rows,
                     result,
                     overlap_warnings,
+                    overlap_summary,
+                    overlap_error,
                     elapsed_ms,
                 } => {
-                    let overlap_note = if overlap_warnings.is_empty() {
-                        ""
-                    } else {
+                    let has_overlap = match &overlap_summary {
+                        Some(summary) => !summary.pairs.is_empty(),
+                        None => !overlap_warnings.is_empty(),
+                    };
+                    let overlap_note = if has_overlap {
                         " [OVERLAP WARNING]"
+                    } else if overlap_error.is_some() {
+                        " [OVERLAP ERROR]"
+                    } else {
+                        ""
                     };
                     self.status_message = format!(
                         "Cut/Fill ({top_name} vs {bottom_name}): Cut={:.2} BCM, Fill={:.2} BCM ({elapsed_ms:.1} ms){overlap_note}",
@@ -12644,6 +12659,8 @@ impl AppState {
                         rows,
                         result,
                         overlap_warnings,
+                        overlap_summary,
+                        overlap_error,
                         elapsed_ms,
                     });
                     self.last_error = None;

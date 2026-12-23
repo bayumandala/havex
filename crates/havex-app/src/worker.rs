@@ -12,14 +12,14 @@ use havex_domain::{
 };
 use havex_geom::{
     boundary_polygons_overlap_2d, build_cdt, clip_tin_to_boundaries, compute_multi_seam_sr,
-    compute_overdig_underdig, compute_plan_review, compute_tin_volume, extract_contours,
-    filter_max_edge_length_scoped, generate_batch_section_lines, slice_multi_seam_section,
-    slice_surface_with_bvh, BatchSectionConfig, BatchSectionItem, BoundaryFeature, BoundaryPolygon,
-    ContourOptions, EdgeLengthMode, EdgeTrimScope, FlatBvh, MultiSeamGeomResult,
-    MultiSeamSectionResult, OverdigGeomResult, PlanReviewGeomResult, PlanReviewMode,
-    PlanReviewOptions, SeamGeomResult, SeamInput, SeamSectionProfile, SeamSectionSpec,
-    SectionPolyline, SurfaceSectionProfile, TextAnnotation, TinMesh, TinVolumeResult,
-    SR_MIN_COAL_TON,
+    compute_overdig_underdig, compute_plan_review, compute_tin_volume, compute_tin_volume_overlaps,
+    extract_contours, filter_max_edge_length_scoped, generate_batch_section_lines,
+    slice_multi_seam_section, slice_surface_with_bvh, BatchSectionConfig, BatchSectionItem,
+    BoundaryFeature, BoundaryPolygon, ContourOptions, EdgeLengthMode, EdgeTrimScope, FlatBvh,
+    MultiSeamGeomResult, MultiSeamSectionResult, OverdigGeomResult, PlanReviewGeomResult,
+    PlanReviewMode, PlanReviewOptions, SeamGeomResult, SeamInput, SeamSectionProfile,
+    SeamSectionSpec, SectionPolyline, SurfaceSectionProfile, TextAnnotation, TinMesh,
+    TinVolumeOverlapSummary, TinVolumeResult, SR_MIN_COAL_TON,
 };
 use havex_io::{
     adopt_dgn_as_hvxgrp, adopt_external_asset, apply_gps_zip_suffix, compute_file_fingerprint,
@@ -126,6 +126,25 @@ pub fn detect_boundary_overlaps(boundaries: &[NamedBoundaryInput]) -> Vec<String
         }
     }
     warnings
+}
+
+/// Compute exact pairwise and total (`Sum - Union`) overlap volumes when `boundaries.len() >= 2`.
+///
+/// Returns `(Some(summary), None)` on success, `(None, Some(err_msg))` on a non-fatal engine
+/// error, or `(None, None)` when fewer than 2 boundaries are provided.
+pub fn compute_cut_fill_overlap_summary(
+    top: &TinMesh,
+    bottom: &TinMesh,
+    boundaries: &[NamedBoundaryInput],
+) -> (Option<TinVolumeOverlapSummary>, Option<String>) {
+    if boundaries.len() < 2 {
+        return (None, None);
+    }
+    let polys: Vec<BoundaryPolygon> = boundaries.iter().map(|b| b.polygon.clone()).collect();
+    match compute_tin_volume_overlaps(top, bottom, &polys) {
+        Ok(summary) => (Some(summary), None),
+        Err(err) => (None, Some(err.to_string())),
+    }
 }
 
 /// Aggregate per-polygon Cut/Fill rows into a combined summary total.
@@ -748,6 +767,8 @@ pub enum JobResult {
         rows: Vec<CutFillRowResult>,
         result: TinVolumeResult,
         overlap_warnings: Vec<String>,
+        overlap_summary: Option<TinVolumeOverlapSummary>,
+        overlap_error: Option<String>,
         elapsed_ms: f64,
     },
     MultiSeamSrComputed {
@@ -1437,7 +1458,7 @@ fn execute_job(
                     send_progress(
                         progress_tx,
                         job_id,
-                        0.15 + 0.80 * (idx as f32 / total_polys as f32),
+                        0.15 + 0.75 * (idx as f32 / total_polys as f32),
                         "Cut/Fill Volume",
                         format!(
                             "Computing polygon {}/{total_polys}: '{}' (#{})...",
@@ -1474,6 +1495,24 @@ fn execute_job(
                     stage: "Cut/Fill".to_string(),
                 };
             }
+            let (overlap_summary, overlap_error) = if boundaries.len() >= 2 {
+                send_progress(
+                    progress_tx,
+                    job_id,
+                    0.92,
+                    "Cut/Fill Overlaps",
+                    "Computing exact boundary overlap volumes...",
+                );
+                compute_cut_fill_overlap_summary(&top, &bottom, &boundaries)
+            } else {
+                (None, None)
+            };
+            if is_cancelled(cancel) {
+                return JobOutcome::Cancelled {
+                    job_id,
+                    stage: "Cut/Fill".to_string(),
+                };
+            }
             send_progress(progress_tx, job_id, 1.0, "Complete", "Cut/Fill finished.");
             JobOutcome::Completed {
                 job_id,
@@ -1483,6 +1522,8 @@ fn execute_job(
                     rows,
                     result,
                     overlap_warnings,
+                    overlap_summary,
+                    overlap_error,
                     elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
                 }),
             }

@@ -237,6 +237,8 @@ fn background_worker_completes_volume_and_cancels_cleanly_without_deadlock() {
                 rows: Vec::new(),
                 result: Default::default(),
                 overlap_warnings: Vec::new(),
+                overlap_summary: None,
+                overlap_error: None,
                 elapsed_ms: 0.0,
             }),
         }
@@ -481,4 +483,275 @@ fn manual_volume_boundary_pick_per_polygon_and_overlap_warning() {
     assert_eq!(disp2.rows.len(), 3);
     assert!((disp2.rows[2].result.cut_volume_bcm - 40_000.0).abs() < 1e-6);
     assert!((disp2.result.cut_volume_bcm - 120_000.0).abs() < 1e-6);
+}
+
+#[test]
+fn cut_fill_worker_computes_exact_overlap_summary_and_panel_view_formatting() {
+    use havex_app::panels::volume_panel::{
+        build_cut_fill_overlap_warning_view, format_boundary_row_label, show_volume_panel,
+        CutFillOverlapWarningView,
+    };
+    use havex_app::state::{CutFillDisplayResult, VolumeBoundaryEntry, VolumeCalcTab};
+    use havex_app::worker::{
+        compute_cut_fill_overlap_summary, CutFillRowResult, NamedBoundaryInput,
+    };
+    use havex_domain::UnitSettings;
+    use havex_geom::{BoundaryPolygon, TinVolumeResult, Vec2};
+
+    let make_rect_poly = |x0: f64, y0: f64, x1: f64, y1: f64| BoundaryPolygon {
+        exterior: vec![
+            Vec2::new(x0, y0),
+            Vec2::new(x1, y0),
+            Vec2::new(x1, y1),
+            Vec2::new(x0, y1),
+        ],
+        holes: Vec::new(),
+    };
+
+    let wait_done = |st: &mut AppState| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while st.worker.is_busy() && Instant::now() < deadline {
+            st.poll_worker(16.0 / 9.0);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!st.worker.is_busy(), "background worker timed out");
+        assert!(
+            st.last_error.is_none(),
+            "unexpected error: {:?}",
+            st.last_error
+        );
+    };
+
+    let mut state = AppState::new();
+    let top_tin = build_plane_tin(UTM_E, UTM_N, 100.0, |_, _| 120.0);
+    let bot_tin = build_plane_tin(UTM_E, UTM_N, 100.0, |_, _| 100.0);
+    let top_id = state.add_surface_tin("Topo", top_tin, None).unwrap();
+    let bot_id = state.add_surface_tin("Base", bot_tin, None).unwrap();
+
+    state.volume.cut_fill_top_id = Some(top_id);
+    state.volume.cut_fill_bottom_id = Some(bot_id);
+    state.volume.cut_fill_boundaries.enabled = true;
+
+    // 1. Overlapping 3-polygon case on UTM coordinates via background worker:
+    //    Pit North (#10): [0..40, 0..50]   -> 2,000 m2, 40,000 BCM
+    //    Pit East  (#20): [20..60, 0..50]  -> 2,000 m2, 40,000 BCM
+    //    Pit Mid   (#30): [20..40, 10..60] -> 1,000 m2, 20,000 BCM
+    //    Union area = 3,200 m2 -> exact excess area (Sum - Union) = 1,800 m2, diff cut = 36,000 BCM.
+    state.volume.cut_fill_boundaries.entries = vec![
+        VolumeBoundaryEntry {
+            boundary_layer_id: "test".to_string(),
+            feature_id: 10,
+            name: "Pit North".to_string(),
+            custom_polygon: Some(make_rect_poly(UTM_E, UTM_N, UTM_E + 40.0, UTM_N + 50.0)),
+        },
+        VolumeBoundaryEntry {
+            boundary_layer_id: "test".to_string(),
+            feature_id: 20,
+            name: "Pit East".to_string(),
+            custom_polygon: Some(make_rect_poly(
+                UTM_E + 20.0,
+                UTM_N,
+                UTM_E + 60.0,
+                UTM_N + 50.0,
+            )),
+        },
+        VolumeBoundaryEntry {
+            boundary_layer_id: "test".to_string(),
+            feature_id: 30,
+            name: "Pit Mid".to_string(),
+            custom_polygon: Some(make_rect_poly(
+                UTM_E + 20.0,
+                UTM_N + 10.0,
+                UTM_E + 40.0,
+                UTM_N + 60.0,
+            )),
+        },
+    ];
+
+    state.dispatch_cut_fill().unwrap();
+    wait_done(&mut state);
+    assert!(state.status_message.contains("[OVERLAP WARNING]"));
+
+    let disp = state.volume.last_cut_fill.as_ref().unwrap();
+    // Existing per-polygon and aggregate results are fully preserved.
+    assert_eq!(disp.rows.len(), 3);
+    assert!((disp.rows[0].result.cut_volume_bcm - 40_000.0).abs() < 1e-6);
+    assert!((disp.rows[1].result.cut_volume_bcm - 40_000.0).abs() < 1e-6);
+    assert!((disp.rows[2].result.cut_volume_bcm - 20_000.0).abs() < 1e-6);
+    assert!((disp.result.cut_volume_bcm - 100_000.0).abs() < 1e-6);
+    assert!(disp.overlap_error.is_none());
+
+    let summary = disp.overlap_summary.as_ref().unwrap();
+    assert_eq!(summary.pairs.len(), 3);
+    assert_eq!((summary.pairs[0].index_a, summary.pairs[0].index_b), (0, 1));
+    assert!((summary.pairs[0].overlap_area_m2 - 1_000.0).abs() < 1e-6);
+    assert!((summary.pairs[0].cut_volume_bcm - 20_000.0).abs() < 1e-6);
+    assert_eq!((summary.pairs[1].index_a, summary.pairs[1].index_b), (0, 2));
+    assert!((summary.pairs[1].overlap_area_m2 - 800.0).abs() < 1e-6);
+    assert!((summary.pairs[1].cut_volume_bcm - 16_000.0).abs() < 1e-6);
+    assert_eq!((summary.pairs[2].index_a, summary.pairs[2].index_b), (1, 2));
+    assert!((summary.pairs[2].overlap_area_m2 - 800.0).abs() < 1e-6);
+    assert!((summary.pairs[2].cut_volume_bcm - 16_000.0).abs() < 1e-6);
+
+    assert!((summary.total_difference.excess_area_m2 - 1_800.0).abs() < 1e-6);
+    assert!((summary.total_difference.unique_overlap_area_m2 - 1_000.0).abs() < 1e-6);
+    assert!((summary.total_difference.cut_volume_bcm - 36_000.0).abs() < 1e-6);
+    assert!((summary.total_difference.net_volume_bcm - 36_000.0).abs() < 1e-6);
+
+    // Verify index -> boundary name/feature_id mapping and UnitSettings formatting (SI & Imperial).
+    let si = UnitSettings::metric_si();
+    match build_cut_fill_overlap_warning_view(disp, &si) {
+        CutFillOverlapWarningView::Overlaps {
+            pairs,
+            total_difference,
+        } => {
+            assert_eq!(pairs.len(), 3);
+            assert_eq!(pairs[0].boundary_a, "Pit North (#10)");
+            assert_eq!(pairs[0].boundary_b, "Pit East (#20)");
+            assert_eq!(pairs[0].overlap_area, si.format_area(1_000.0));
+            assert_eq!(pairs[0].cut_volume, si.format_volume(20_000.0));
+            assert_eq!(pairs[0].net_volume, si.format_volume_signed(20_000.0));
+            assert_eq!(pairs[1].boundary_a, "Pit North (#10)");
+            assert_eq!(pairs[1].boundary_b, "Pit Mid (#30)");
+            assert_eq!(pairs[2].boundary_a, "Pit East (#20)");
+            assert_eq!(pairs[2].boundary_b, "Pit Mid (#30)");
+            assert_eq!(total_difference.excess_area, si.format_area(1_800.0));
+            assert_eq!(
+                total_difference.unique_overlap_area,
+                si.format_area(1_000.0)
+            );
+            assert_eq!(total_difference.cut_volume, si.format_volume(36_000.0));
+            assert_eq!(
+                total_difference.net_volume,
+                si.format_volume_signed(36_000.0)
+            );
+        }
+        other => panic!("expected Overlaps view, got {other:?}"),
+    }
+
+    let mut imperial = UnitSettings::imperial_us();
+    imperial.metric_decimals = 3;
+    match build_cut_fill_overlap_warning_view(disp, &imperial) {
+        CutFillOverlapWarningView::Overlaps {
+            pairs,
+            total_difference,
+        } => {
+            assert_eq!(
+                pairs[0].overlap_area,
+                imperial.format_area(summary.pairs[0].overlap_area_m2)
+            );
+            assert_eq!(
+                pairs[0].cut_volume,
+                imperial.format_volume(summary.pairs[0].cut_volume_bcm)
+            );
+            assert_eq!(
+                total_difference.cut_volume,
+                imperial.format_volume(summary.total_difference.cut_volume_bcm)
+            );
+            assert!(pairs[0].overlap_area.ends_with(" ac"));
+            assert!(pairs[0].cut_volume.ends_with(" BCY"));
+        }
+        other => panic!("expected Imperial Overlaps view, got {other:?}"),
+    }
+
+    // Out-of-bounds and blank-name label fallback checks (zero panics).
+    assert_eq!(format_boundary_row_label(&disp.rows, 99), "Boundary #100");
+    let blank_row = vec![CutFillRowResult {
+        feature_id: Some(77),
+        name: "   ".to_string(),
+        result: TinVolumeResult::default(),
+    }];
+    assert_eq!(format_boundary_row_label(&blank_row, 0), "#77");
+
+    // Headless egui pass with overlaps rendered.
+    let egui_ctx = egui::Context::default();
+    let run_panel = |st: &mut AppState| {
+        let mut out = egui_ctx.run_ui(egui::RawInput::default(), |ui| {
+            show_volume_panel(ui, st);
+        });
+        out.textures_delta.clear();
+    };
+    state.volume.active_tab = VolumeCalcTab::CutFill;
+    run_panel(&mut state);
+
+    // 2. Non-overlapping adjacent boundaries via background worker -> warning suppressed.
+    state.volume.cut_fill_boundaries.entries = vec![
+        VolumeBoundaryEntry {
+            boundary_layer_id: "test".to_string(),
+            feature_id: 1,
+            name: "Block Left".to_string(),
+            custom_polygon: Some(make_rect_poly(UTM_E, UTM_N, UTM_E + 40.0, UTM_N + 50.0)),
+        },
+        VolumeBoundaryEntry {
+            boundary_layer_id: "test".to_string(),
+            feature_id: 2,
+            name: "Block Right".to_string(),
+            custom_polygon: Some(make_rect_poly(
+                UTM_E + 40.0,
+                UTM_N,
+                UTM_E + 80.0,
+                UTM_N + 50.0,
+            )),
+        },
+    ];
+    state.dispatch_cut_fill().unwrap();
+    wait_done(&mut state);
+    assert!(!state.status_message.contains("[OVERLAP WARNING]"));
+
+    let disp_no_ov = state.volume.last_cut_fill.as_ref().unwrap();
+    assert!(disp_no_ov.overlap_error.is_none());
+    let empty_summary = disp_no_ov.overlap_summary.as_ref().unwrap();
+    assert!(empty_summary.pairs.is_empty());
+    assert_eq!(empty_summary.total_difference.excess_area_m2, 0.0);
+    assert_eq!(empty_summary.total_difference.cut_volume_bcm, 0.0);
+    assert_eq!(
+        build_cut_fill_overlap_warning_view(disp_no_ov, &si),
+        CutFillOverlapWarningView::None
+    );
+
+    run_panel(&mut state);
+
+    // 3. Safe error handling path: invalid boundary polygon returns non-fatal error message without panic.
+    let valid_tin = build_plane_tin(UTM_E, UTM_N, 50.0, |_, _| 100.0);
+    let invalid_boundaries = vec![
+        NamedBoundaryInput {
+            feature_id: 1,
+            name: "Valid".to_string(),
+            polygon: make_rect_poly(UTM_E, UTM_N, UTM_E + 20.0, UTM_N + 20.0),
+        },
+        NamedBoundaryInput {
+            feature_id: 2,
+            name: "Broken".to_string(),
+            polygon: BoundaryPolygon {
+                exterior: vec![Vec2::new(UTM_E, UTM_N)], // < 3 vertices -> GeomError
+                holes: Vec::new(),
+            },
+        },
+    ];
+    let (err_summary, err_msg) =
+        compute_cut_fill_overlap_summary(&valid_tin, &valid_tin, &invalid_boundaries);
+    assert!(err_summary.is_none());
+    let err_text = err_msg.expect("expected non-fatal overlap error message");
+    assert!(!err_text.is_empty());
+
+    state.volume.last_cut_fill = Some(CutFillDisplayResult {
+        top_name: "Topo".to_string(),
+        bottom_name: "Base".to_string(),
+        rows: Vec::new(),
+        result: TinVolumeResult::default(),
+        overlap_warnings: vec!["'Valid' (#1) overlaps 'Broken' (#2)".to_string()],
+        overlap_summary: None,
+        overlap_error: Some(err_text.clone()),
+        elapsed_ms: 1.0,
+    });
+    let err_disp = state.volume.last_cut_fill.as_ref().unwrap();
+    assert_eq!(
+        build_cut_fill_overlap_warning_view(err_disp, &si),
+        CutFillOverlapWarningView::Error {
+            message: err_text,
+            fallback_warnings: vec!["'Valid' (#1) overlaps 'Broken' (#2)".to_string()],
+        }
+    );
+
+    run_panel(&mut state);
 }
