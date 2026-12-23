@@ -10,6 +10,7 @@ use crate::panels::volume_panel::show_volume_panel;
 use crate::state::{
     AppState, BuildSurfaceCropMode, BuildSurfaceDialogSource, DeleteConfirmTarget,
     DgnGroupConflictMode, GroupDialogMode, GroupDomain, InteractionMode, LayerTransferMode,
+    LayerTransferTargetKind,
 };
 use crate::worker::ExternalTargetRef;
 use egui::{Color32, RichText, TextureId};
@@ -1784,16 +1785,106 @@ impl HavexApp {
         let mut close_modal = false;
 
         if let Some(dialog) = self.state.layer_transfer_dialog.as_mut() {
-            let (title, action_label) = match (dialog.domain, dialog.mode) {
-                (GroupDomain::Cad, LayerTransferMode::Move) => ("Move CAD Layer to Group", "Move"),
-                (GroupDomain::Cad, LayerTransferMode::Copy) => ("Copy CAD Layer to Group", "Copy"),
-                (GroupDomain::Surface, LayerTransferMode::Move) => {
-                    ("Move Surface to Group", "Move")
-                }
-                (GroupDomain::Surface, LayerTransferMode::Copy) => {
-                    ("Copy Surface to Group", "Copy")
-                }
-            };
+            let count = dialog.item_ids.len().max(1);
+            let (title, action_label): (String, &str) =
+                match (dialog.domain, dialog.target_kind, dialog.mode) {
+                    (
+                        GroupDomain::Cad,
+                        LayerTransferTargetKind::Layers,
+                        LayerTransferMode::Move,
+                    ) => {
+                        let t = if count > 1 {
+                            format!("Move {count} CAD Layers to Group")
+                        } else {
+                            "Move CAD Layer to Group".to_string()
+                        };
+                        (t, "Move")
+                    }
+                    (
+                        GroupDomain::Cad,
+                        LayerTransferTargetKind::Layers,
+                        LayerTransferMode::Copy,
+                    ) => {
+                        let t = if count > 1 {
+                            format!("Copy {count} CAD Layers to Group")
+                        } else {
+                            "Copy CAD Layer to Group".to_string()
+                        };
+                        (t, "Copy")
+                    }
+                    (
+                        GroupDomain::Surface,
+                        LayerTransferTargetKind::Layers,
+                        LayerTransferMode::Move,
+                    ) => {
+                        let t = if count > 1 {
+                            format!("Move {count} Surfaces to Group")
+                        } else {
+                            "Move Surface to Group".to_string()
+                        };
+                        (t, "Move")
+                    }
+                    (
+                        GroupDomain::Surface,
+                        LayerTransferTargetKind::Layers,
+                        LayerTransferMode::Copy,
+                    ) => {
+                        let t = if count > 1 {
+                            format!("Copy {count} Surfaces to Group")
+                        } else {
+                            "Copy Surface to Group".to_string()
+                        };
+                        (t, "Copy")
+                    }
+                    (
+                        GroupDomain::Cad,
+                        LayerTransferTargetKind::Groups,
+                        LayerTransferMode::Move,
+                    ) => {
+                        let t = if count > 1 {
+                            format!("Move {count} CAD Groups to Group")
+                        } else {
+                            "Move CAD Group to Group".to_string()
+                        };
+                        (t, "Move")
+                    }
+                    (
+                        GroupDomain::Cad,
+                        LayerTransferTargetKind::Groups,
+                        LayerTransferMode::Copy,
+                    ) => {
+                        let t = if count > 1 {
+                            format!("Copy {count} CAD Groups to Group")
+                        } else {
+                            "Copy CAD Group to Group".to_string()
+                        };
+                        (t, "Copy")
+                    }
+                    (
+                        GroupDomain::Surface,
+                        LayerTransferTargetKind::Groups,
+                        LayerTransferMode::Move,
+                    ) => {
+                        let t = if count > 1 {
+                            format!("Move {count} Surface Groups to Group")
+                        } else {
+                            "Move Surface Group to Group".to_string()
+                        };
+                        (t, "Move")
+                    }
+                    (
+                        GroupDomain::Surface,
+                        LayerTransferTargetKind::Groups,
+                        LayerTransferMode::Copy,
+                    ) => {
+                        let t = if count > 1 {
+                            format!("Copy {count} Surface Groups to Group")
+                        } else {
+                            "Copy Surface Group to Group".to_string()
+                        };
+                        (t, "Copy")
+                    }
+                };
 
             let mut open = true;
             egui::Window::new(title)
@@ -1806,8 +1897,12 @@ impl HavexApp {
                 .resizable(false)
                 .default_width(340.0)
                 .show(ctx, |ui| {
+                    let noun = match dialog.target_kind {
+                        LayerTransferTargetKind::Layers => "Selection",
+                        LayerTransferTargetKind::Groups => "Groups",
+                    };
                     ui.small(format!(
-                        "Layer: {}  (from {})",
+                        "{noun}: {}  (from {})",
                         dialog.layer_name, dialog.source_group
                     ));
                     ui.add_space(4.0);
@@ -1889,7 +1984,7 @@ impl HavexApp {
         }
 
         if submit {
-            if let Err(err) = self.state.confirm_layer_transfer_dialog() {
+            if let Err(err) = self.state.confirm_layer_transfer_dialog_batch() {
                 if let Some(dialog) = self.state.layer_transfer_dialog.as_mut() {
                     dialog.error = Some(err.to_string());
                 }
@@ -2812,56 +2907,112 @@ impl HavexApp {
             return;
         };
 
-        let (title, summary, detail_path, confirm_label) = match &modal.target {
-            DeleteConfirmTarget::CadGroup {
-                group_name,
-                file_path,
-                layer_count,
-            } => (
-                "Delete CAD Group",
-                format!(
-                    "Permanently delete CAD group '{group_name}' ({layer_count} layer(s)) and its .hvxgrp file from disk?"
+        let (title, summary, detail_path, confirm_label): (String, String, Option<String>, String) =
+            match &modal.target {
+                DeleteConfirmTarget::CadGroup {
+                    group_name,
+                    file_path,
+                    layer_count,
+                } => (
+                    "Delete CAD Group".to_string(),
+                    format!(
+                        "Permanently delete CAD group '{group_name}' ({layer_count} layer(s)) and its .hvxgrp file from disk?"
+                    ),
+                    file_path
+                        .as_ref()
+                        .map(|p| format!("File: {}", p.display())),
+                    "Delete Group".to_string(),
                 ),
-                file_path
-                    .as_ref()
-                    .map(|p| format!("File: {}", p.display())),
-                "Delete Group",
-            ),
-            DeleteConfirmTarget::CadLayer {
-                layer_name,
-                file_path,
-                ..
-            } => (
-                "Delete CAD Layer",
-                format!("Permanently delete CAD layer '{layer_name}' from its .hvxgrp container?"),
-                Some(format!("Container: {}", file_path.display())),
-                "Delete Layer",
-            ),
-            DeleteConfirmTarget::SurfaceGroup {
-                group_name,
-                file_path,
-                surface_count,
-            } => (
-                "Delete Surface Group",
-                format!(
-                    "Permanently delete surface group '{group_name}' ({surface_count} surface(s)) and its .hvxsfc file from disk?"
+                DeleteConfirmTarget::CadLayer {
+                    layer_name,
+                    file_path,
+                    ..
+                } => (
+                    "Delete CAD Layer".to_string(),
+                    format!(
+                        "Permanently delete CAD layer '{layer_name}' from its .hvxgrp container?"
+                    ),
+                    Some(format!("Container: {}", file_path.display())),
+                    "Delete Layer".to_string(),
                 ),
-                file_path
-                    .as_ref()
-                    .map(|p| format!("File: {}", p.display())),
-                "Delete Group",
-            ),
-            DeleteConfirmTarget::Surface {
-                surface_name,
-                file_path,
-                ..
-            } => (
-                "Delete Surface",
-                format!("Permanently delete surface '{surface_name}' from its .hvxsfc container?"),
-                Some(format!("Container: {}", file_path.display())),
-                "Delete Surface",
-            ),
-        };
+                DeleteConfirmTarget::SurfaceGroup {
+                    group_name,
+                    file_path,
+                    surface_count,
+                } => (
+                    "Delete Surface Group".to_string(),
+                    format!(
+                        "Permanently delete surface group '{group_name}' ({surface_count} surface(s)) and its .hvxsfc file from disk?"
+                    ),
+                    file_path
+                        .as_ref()
+                        .map(|p| format!("File: {}", p.display())),
+                    "Delete Group".to_string(),
+                ),
+                DeleteConfirmTarget::Surface {
+                    surface_name,
+                    file_path,
+                    ..
+                } => (
+                    "Delete Surface".to_string(),
+                    format!(
+                        "Permanently delete surface '{surface_name}' from its .hvxsfc container?"
+                    ),
+                    Some(format!("Container: {}", file_path.display())),
+                    "Delete Surface".to_string(),
+                ),
+                DeleteConfirmTarget::Batch {
+                    kind,
+                    disk_items,
+                    memory_items,
+                } => {
+                    let disk_count = disk_items.len();
+                    let mem_count = memory_items.len();
+                    let total = disk_count + mem_count;
+                    let summary = if mem_count > 0 {
+                        format!(
+                            "Permanently delete {disk_count} {} from disk and unload {mem_count} in-memory item(s)?",
+                            kind.plural_label()
+                        )
+                    } else {
+                        format!(
+                            "Permanently delete {disk_count} {} from disk?",
+                            kind.plural_label()
+                        )
+                    };
+                    let mut preview: Vec<String> = disk_items
+                        .iter()
+                        .take(5)
+                        .filter_map(|t| match t {
+                            DeleteConfirmTarget::CadGroup { group_name, .. }
+                            | DeleteConfirmTarget::SurfaceGroup { group_name, .. } => {
+                                Some(group_name.clone())
+                            }
+                            DeleteConfirmTarget::CadLayer { layer_name, .. } => {
+                                Some(layer_name.clone())
+                            }
+                            DeleteConfirmTarget::Surface { surface_name, .. } => {
+                                Some(surface_name.clone())
+                            }
+                            DeleteConfirmTarget::Batch { .. } => None,
+                        })
+                        .collect();
+                    if disk_count > 5 {
+                        preview.push(format!("... +{} more", disk_count - 5));
+                    }
+                    let detail = if preview.is_empty() {
+                        None
+                    } else {
+                        Some(format!("Items: {}", preview.join(", ")))
+                    };
+                    (
+                        format!("Delete {total} {}", kind.plural_label()),
+                        summary,
+                        detail,
+                        format!("Delete {total} Items"),
+                    )
+                }
+            };
 
         let mut confirm = false;
         let mut cancel = false;

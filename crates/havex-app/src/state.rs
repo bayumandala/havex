@@ -1151,6 +1151,40 @@ impl SurfaceLayerState {
     }
 }
 
+/// Homogeneous kind of a [`SelectedTreeItem`] in the Layer Tree.
+///
+/// Multi-select strictly enforces that all selected items share one [`SelectedTreeItemKind`]:
+/// never mixing Group <-> Layer and never crossing CAD <-> Surface domains.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectedTreeItemKind {
+    CadGroup,
+    CadLayer,
+    SurfaceGroup,
+    Surface,
+}
+
+impl SelectedTreeItemKind {
+    #[inline]
+    pub fn plural_label(self) -> &'static str {
+        match self {
+            Self::CadGroup => "CAD Groups",
+            Self::CadLayer => "CAD Layers",
+            Self::SurfaceGroup => "Surface Groups",
+            Self::Surface => "Surfaces",
+        }
+    }
+
+    #[inline]
+    pub fn singular_label(self) -> &'static str {
+        match self {
+            Self::CadGroup => "CAD Group",
+            Self::CadLayer => "CAD Layer",
+            Self::SurfaceGroup => "Surface Group",
+            Self::Surface => "Surface",
+        }
+    }
+}
+
 /// Active selection in the Layer Tree panel, driving the bottom Properties inspector.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SelectedTreeItem {
@@ -1158,6 +1192,23 @@ pub enum SelectedTreeItem {
     CadLayer(String),
     SurfaceGroup(String),
     Surface(String),
+}
+
+impl SelectedTreeItem {
+    #[inline]
+    pub fn kind(&self) -> SelectedTreeItemKind {
+        match self {
+            Self::CadFile(_) => SelectedTreeItemKind::CadGroup,
+            Self::CadLayer(_) => SelectedTreeItemKind::CadLayer,
+            Self::SurfaceGroup(_) => SelectedTreeItemKind::SurfaceGroup,
+            Self::Surface(_) => SelectedTreeItemKind::Surface,
+        }
+    }
+
+    #[inline]
+    pub fn is_same_kind(&self, other: &Self) -> bool {
+        self.kind() == other.kind()
+    }
 }
 
 /// Backing `.dgn` byte-range metadata allowing a CAD layer to stay Cold (`raw_data = None`)
@@ -1714,12 +1765,23 @@ pub enum LayerTransferMode {
     Copy,
 }
 
-/// Modal state for moving or copying a CAD layer or Surface to another group.
+/// Scope of items targeted by the Layer Transfer (Move / Copy) modal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LayerTransferTargetKind {
+    Layers,
+    Groups,
+}
+
+/// Modal state for moving or copying one or more CAD layers, Surfaces, or Groups to another group.
 #[derive(Debug, Clone)]
 pub struct LayerTransferDialogState {
     pub domain: GroupDomain,
     pub mode: LayerTransferMode,
+    pub target_kind: LayerTransferTargetKind,
+    /// Primary layer ID (or group name for `Groups`), kept for single-item compatibility.
     pub layer_id: String,
+    /// All targeted layer IDs (when `Layers`) or group names (when `Groups`).
+    pub item_ids: Vec<String>,
     pub layer_name: String,
     pub source_group: String,
     pub available_groups: Vec<String>,
@@ -2035,6 +2097,12 @@ pub enum DeleteConfirmTarget {
         surface_name: String,
         file_path: PathBuf,
     },
+    /// Homogeneous bulk deletion of multiple same-kind Layer Tree items.
+    Batch {
+        kind: SelectedTreeItemKind,
+        disk_items: Vec<DeleteConfirmTarget>,
+        memory_items: Vec<SelectedTreeItem>,
+    },
 }
 
 /// Modal state requiring explicit confirmation before deleting a project container file or entry.
@@ -2076,6 +2144,10 @@ pub struct AppState {
     /// Explicit ordered Surface group names (supports empty groups created via `New Group`).
     pub surface_groups: Vec<String>,
     pub selected_tree_item: Option<SelectedTreeItem>,
+    /// Homogeneous multi-selection in the Layer Tree (all entries share one `SelectedTreeItemKind`).
+    pub selected_tree_items: Vec<SelectedTreeItem>,
+    /// Anchor item for `Shift+Click` range selection in the Layer Tree.
+    pub selection_anchor: Option<SelectedTreeItem>,
     /// Active tab at the bottom of the Layer Tree lower pane (`Properties` vs `Display`).
     pub lower_pane_tab: LowerPaneTab,
     /// Ordered layer IDs (surfaces + boundaries) for viewport display order; index `0` is top-most.
@@ -2184,6 +2256,8 @@ impl AppState {
             cad_groups: Vec::new(),
             surface_groups: Vec::new(),
             selected_tree_item: None,
+            selected_tree_items: Vec::new(),
+            selection_anchor: None,
             lower_pane_tab: LowerPaneTab::Properties,
             display_order: Vec::new(),
             mesh_manager: MeshLayerManager::new(),
@@ -5002,12 +5076,10 @@ impl AppState {
                 bnd.file_group_name = Some(renamed.clone());
             }
         }
-        if matches!(
-            &self.selected_tree_item,
-            Some(SelectedTreeItem::CadFile(g)) if g == old_name
-        ) {
-            self.selected_tree_item = Some(SelectedTreeItem::CadFile(renamed.clone()));
-        }
+        self.rename_tree_item_in_selection(
+            &SelectedTreeItem::CadFile(old_name.to_string()),
+            SelectedTreeItem::CadFile(renamed.clone()),
+        );
         self.status_message = format!("Renamed CAD group '{old_name}' to '{renamed}'.");
         self.last_error = None;
         self.mark_project_dirty();
@@ -5125,12 +5197,10 @@ impl AppState {
                 surf.group_name = Some(renamed.clone());
             }
         }
-        if matches!(
-            &self.selected_tree_item,
-            Some(SelectedTreeItem::SurfaceGroup(g)) if g == old_name
-        ) {
-            self.selected_tree_item = Some(SelectedTreeItem::SurfaceGroup(renamed.clone()));
-        }
+        self.rename_tree_item_in_selection(
+            &SelectedTreeItem::SurfaceGroup(old_name.to_string()),
+            SelectedTreeItem::SurfaceGroup(renamed.clone()),
+        );
         self.status_message = format!("Renamed surface group '{old_name}' to '{renamed}'.");
         self.last_error = None;
         self.mark_project_dirty();
@@ -5152,12 +5222,9 @@ impl AppState {
             }
         }
         self.surface_groups.retain(|g| g != group_name);
-        if matches!(
-            &self.selected_tree_item,
-            Some(SelectedTreeItem::SurfaceGroup(g)) if g == group_name
-        ) {
-            self.selected_tree_item = None;
-        }
+        self.remove_tree_item_from_selection(&SelectedTreeItem::SurfaceGroup(
+            group_name.to_string(),
+        ));
         self.status_message = if removed > 0 {
             format!("Unloaded surface group '{group_name}' ({removed} surface(s)).")
         } else {
@@ -5217,12 +5284,9 @@ impl AppState {
                 self.external_link_statuses.remove(&id);
             }
         }
-        if matches!(
-            &self.selected_tree_item,
-            Some(SelectedTreeItem::CadFile(g)) if g == file_group_name
-        ) {
-            self.selected_tree_item = None;
-        }
+        self.remove_tree_item_from_selection(&SelectedTreeItem::CadFile(
+            file_group_name.to_string(),
+        ));
         self.status_message = if removed > 0 {
             format!("Unloaded CAD group '{file_group_name}' ({removed} layer(s)).")
         } else {
@@ -5381,12 +5445,8 @@ impl AppState {
                 bnd.built_surface_id = None;
             }
         }
-        if matches!(
-            &self.selected_tree_item,
-            Some(SelectedTreeItem::Surface(id)) if id == &removed.id
-        ) {
-            self.selected_tree_item = None;
-        }
+        self.display_order.retain(|id| id != &removed.id);
+        self.remove_tree_item_from_selection(&SelectedTreeItem::Surface(removed.id.clone()));
         if self.surfaces.is_empty() && self.boundaries.is_empty() {
             self.reset_empty_scene_state();
         }
@@ -5436,12 +5496,8 @@ impl AppState {
             .entries
             .retain(|e| e.boundary_layer_id != removed.id);
 
-        if matches!(
-            &self.selected_tree_item,
-            Some(SelectedTreeItem::CadLayer(id)) if id == &removed.id
-        ) {
-            self.selected_tree_item = None;
-        }
+        self.display_order.retain(|id| id != &removed.id);
+        self.remove_tree_item_from_selection(&SelectedTreeItem::CadLayer(removed.id.clone()));
         if self.surfaces.is_empty() && self.boundaries.is_empty() {
             self.reset_empty_scene_state();
         }
@@ -5459,7 +5515,7 @@ impl AppState {
         self.boundaries.clear();
         self.cad_groups.clear();
         self.surface_groups.clear();
-        self.selected_tree_item = None;
+        self.clear_tree_selection();
         self.display_order.clear();
         self.mesh_manager = MeshLayerManager::new();
         self.line_manager = LineLayerManager::new();
@@ -9278,6 +9334,287 @@ impl AppState {
         None
     }
 
+    /// Returns `true` if `item` is currently selected in the Layer Tree.
+    pub fn is_tree_item_selected(&self, item: &SelectedTreeItem) -> bool {
+        self.selected_tree_items.contains(item) || self.selected_tree_item.as_ref() == Some(item)
+    }
+
+    /// Return the current homogeneous Layer Tree selection (always preserving order, deduplicated).
+    pub fn active_tree_selection(&self) -> Vec<SelectedTreeItem> {
+        if !self.selected_tree_items.is_empty() {
+            return self.selected_tree_items.clone();
+        }
+        self.selected_tree_item
+            .as_ref()
+            .map(|item| vec![item.clone()])
+            .unwrap_or_default()
+    }
+
+    /// Replace the Layer Tree selection with a single item and set it as the range anchor.
+    pub fn select_single_tree_item(&mut self, item: SelectedTreeItem) {
+        self.selected_tree_item = Some(item.clone());
+        self.selected_tree_items = vec![item.clone()];
+        self.selection_anchor = Some(item);
+    }
+
+    /// Replace the Layer Tree selection with a homogeneous batch of items.
+    /// Rejects mixed kinds by keeping only items matching the first entry's kind.
+    pub fn select_tree_items_batch(&mut self, items: Vec<SelectedTreeItem>) {
+        let Some(first_kind) = items.first().map(SelectedTreeItem::kind) else {
+            self.clear_tree_selection();
+            return;
+        };
+        let mut deduped = Vec::with_capacity(items.len());
+        for item in items {
+            if item.kind() == first_kind && !deduped.contains(&item) {
+                deduped.push(item);
+            }
+        }
+        self.selected_tree_item = deduped.last().cloned();
+        self.selection_anchor = deduped.first().cloned();
+        self.selected_tree_items = deduped;
+    }
+
+    /// Clear all Layer Tree selection state.
+    pub fn clear_tree_selection(&mut self) {
+        self.selected_tree_item = None;
+        self.selected_tree_items.clear();
+        self.selection_anchor = None;
+    }
+
+    fn remove_tree_item_from_selection(&mut self, removed: &SelectedTreeItem) {
+        self.selected_tree_items.retain(|it| it != removed);
+        if self.selection_anchor.as_ref() == Some(removed) {
+            self.selection_anchor = self.selected_tree_items.first().cloned();
+        }
+        if self.selected_tree_item.as_ref() == Some(removed) {
+            self.selected_tree_item = self.selected_tree_items.last().cloned();
+        }
+    }
+
+    fn rename_tree_item_in_selection(&mut self, old: &SelectedTreeItem, new: SelectedTreeItem) {
+        for slot in &mut self.selected_tree_items {
+            if slot == old {
+                *slot = new.clone();
+            }
+        }
+        if self.selection_anchor.as_ref() == Some(old) {
+            self.selection_anchor = Some(new.clone());
+        }
+        if self.selected_tree_item.as_ref() == Some(old) {
+            self.selected_tree_item = Some(new);
+        }
+    }
+
+    /// Return all Layer Tree items of a given [`SelectedTreeItemKind`] in canonical display order.
+    pub fn ordered_tree_items_for_kind(&self, kind: SelectedTreeItemKind) -> Vec<SelectedTreeItem> {
+        match kind {
+            SelectedTreeItemKind::CadGroup => self
+                .ordered_cad_groups()
+                .into_iter()
+                .map(|(g, _)| SelectedTreeItem::CadFile(g))
+                .collect(),
+            SelectedTreeItemKind::CadLayer => self
+                .ordered_cad_groups()
+                .into_iter()
+                .flat_map(|(_, members)| {
+                    members
+                        .into_iter()
+                        .filter_map(|i| self.boundaries.get(i))
+                        .map(|b| SelectedTreeItem::CadLayer(b.id.clone()))
+                })
+                .collect(),
+            SelectedTreeItemKind::SurfaceGroup => self
+                .ordered_surface_groups()
+                .into_iter()
+                .map(|(g, _)| SelectedTreeItem::SurfaceGroup(g))
+                .collect(),
+            SelectedTreeItemKind::Surface => self
+                .ordered_surface_groups()
+                .into_iter()
+                .flat_map(|(_, members)| {
+                    members
+                        .into_iter()
+                        .filter_map(|i| self.surfaces.get(i))
+                        .map(|s| SelectedTreeItem::Surface(s.id.clone()))
+                })
+                .collect(),
+        }
+    }
+
+    /// Handle a Layer Tree item click with optional `Ctrl` (toggle) and `Shift` (range) modifiers.
+    ///
+    /// Strictly enforces homogeneous multi-select:
+    /// - Only same-kind Groups together OR same-kind Layers together
+    /// - Never crosses Group <-> Layer
+    /// - Never crosses CAD <-> Surface domain
+    ///
+    /// Clicking an incompatible kind with `Ctrl` or `Shift` resets selection to the newly clicked item.
+    pub fn select_tree_item_click(
+        &mut self,
+        item: SelectedTreeItem,
+        ctrl: bool,
+        shift: bool,
+        ordered_same_kind: &[SelectedTreeItem],
+    ) {
+        // Synchronize legacy single-item field if tests or callers set it directly.
+        if self.selected_tree_items.is_empty() {
+            if let Some(ref single) = self.selected_tree_item {
+                self.selected_tree_items.push(single.clone());
+                if self.selection_anchor.is_none() {
+                    self.selection_anchor = Some(single.clone());
+                }
+            }
+        }
+
+        if !ctrl && !shift {
+            self.select_single_tree_item(item);
+            return;
+        }
+
+        let current_kind = self.selected_tree_items.first().map(SelectedTreeItem::kind);
+        let new_kind = item.kind();
+
+        if shift {
+            let anchor = self
+                .selection_anchor
+                .as_ref()
+                .or(self.selected_tree_item.as_ref())
+                .cloned();
+            if let Some(ref anchor_item) = anchor {
+                if anchor_item.kind() == new_kind {
+                    let a_pos = ordered_same_kind.iter().position(|x| x == anchor_item);
+                    let b_pos = ordered_same_kind.iter().position(|x| x == &item);
+                    if let (Some(ai), Some(bi)) = (a_pos, b_pos) {
+                        let (lo, hi) = if ai <= bi { (ai, bi) } else { (bi, ai) };
+                        let range_items = &ordered_same_kind[lo..=hi];
+                        if ctrl && current_kind == Some(new_kind) {
+                            for candidate in range_items {
+                                if !self.selected_tree_items.contains(candidate) {
+                                    self.selected_tree_items.push(candidate.clone());
+                                }
+                            }
+                        } else {
+                            self.selected_tree_items = range_items.to_vec();
+                        }
+                        self.selected_tree_item = Some(item);
+                        return;
+                    }
+                }
+            }
+            // Incompatible kind or missing anchor: reset cleanly to the clicked item.
+            self.select_single_tree_item(item);
+            return;
+        }
+
+        // Ctrl+Click (toggle within same kind; incompatible kind switches selection cleanly).
+        if current_kind != Some(new_kind) {
+            self.select_single_tree_item(item);
+            self.status_message = format!(
+                "Selection switched to {} (multi-select requires same kind).",
+                new_kind.plural_label()
+            );
+            return;
+        }
+
+        if let Some(pos) = self.selected_tree_items.iter().position(|x| x == &item) {
+            self.selected_tree_items.remove(pos);
+            self.selected_tree_item = self.selected_tree_items.last().cloned();
+            if self.selected_tree_items.is_empty() {
+                self.selection_anchor = None;
+            } else if self.selection_anchor.as_ref() == Some(&item) {
+                self.selection_anchor = self.selected_tree_items.last().cloned();
+            }
+        } else {
+            self.selected_tree_items.push(item.clone());
+            self.selected_tree_item = Some(item.clone());
+            self.selection_anchor = Some(item);
+        }
+    }
+
+    /// Convenience wrapper around [`Self::select_tree_item_click`] using canonical tree display order.
+    pub fn select_tree_item_with_modifiers(
+        &mut self,
+        item: SelectedTreeItem,
+        ctrl: bool,
+        shift: bool,
+    ) {
+        let ordered = self.ordered_tree_items_for_kind(item.kind());
+        self.select_tree_item_click(item, ctrl, shift, &ordered);
+    }
+
+    /// Returns `true` if a CAD group contains any `[External]` Read-Only (locked) layer.
+    pub fn is_cad_group_read_only_external(&self, group_name: &str) -> bool {
+        self.boundaries.iter().any(|b| {
+            b.resolved_file_group().eq_ignore_ascii_case(group_name)
+                && b.is_external()
+                && !b.is_writable()
+        })
+    }
+
+    /// Returns `true` if a Surface group contains any `[External]` Read-Only (locked) surface.
+    pub fn is_surface_group_read_only_external(&self, group_name: &str) -> bool {
+        self.surfaces.iter().any(|s| {
+            s.resolved_group_name().eq_ignore_ascii_case(group_name)
+                && s.is_external()
+                && !s.is_writable()
+        })
+    }
+
+    /// Returns `true` if `item` is (or contains) an `[External]` Read-Only (locked) asset.
+    pub fn is_tree_item_read_only_external(&self, item: &SelectedTreeItem) -> bool {
+        match item {
+            SelectedTreeItem::CadFile(g) => self.is_cad_group_read_only_external(g),
+            SelectedTreeItem::CadLayer(id) => self
+                .boundaries
+                .iter()
+                .find(|b| b.id == *id)
+                .is_some_and(|b| b.is_external() && !b.is_writable()),
+            SelectedTreeItem::SurfaceGroup(g) => self.is_surface_group_read_only_external(g),
+            SelectedTreeItem::Surface(id) => self
+                .surfaces
+                .iter()
+                .find(|s| s.id == *id)
+                .is_some_and(|s| s.is_external() && !s.is_writable()),
+        }
+    }
+
+    /// Returns `true` if `item` is (or contains) a missing external asset on disk.
+    pub fn is_tree_item_missing(&self, item: &SelectedTreeItem) -> bool {
+        match item {
+            SelectedTreeItem::CadFile(g) => self
+                .boundaries
+                .iter()
+                .any(|b| b.resolved_file_group().eq_ignore_ascii_case(g) && b.is_missing()),
+            SelectedTreeItem::CadLayer(id) => self
+                .boundaries
+                .iter()
+                .find(|b| b.id == *id)
+                .is_some_and(BoundaryLayerState::is_missing),
+            SelectedTreeItem::SurfaceGroup(g) => self
+                .surfaces
+                .iter()
+                .any(|s| s.resolved_group_name().eq_ignore_ascii_case(g) && s.is_missing()),
+            SelectedTreeItem::Surface(id) => self
+                .surfaces
+                .iter()
+                .find(|s| s.id == *id)
+                .is_some_and(SurfaceLayerState::is_missing),
+        }
+    }
+
+    /// Returns `true` if `item` maps to an internal `.hvxgrp`/`.hvxsfc` container eligible for disk deletion.
+    pub fn is_tree_item_disk_deletable(&self, item: &SelectedTreeItem) -> bool {
+        match item {
+            SelectedTreeItem::CadFile(g) => self.resolve_deletable_cad_group_hvxgrp(g).is_some(),
+            SelectedTreeItem::CadLayer(id) => self.resolve_deletable_cad_layer_hvxgrp(id).is_some(),
+            SelectedTreeItem::SurfaceGroup(g) => {
+                self.resolve_deletable_surface_group_hvxsfc(g).is_some()
+            }
+            SelectedTreeItem::Surface(id) => self.resolve_deletable_surface_hvxsfc(id).is_some(),
+        }
+    }
+
     /// Open the confirmation modal to delete a CAD group (and its internal `.hvxgrp` file if present).
     /// External and `.dgn` groups are never deleted from disk — they are unloaded from the Layer Tree only.
     pub fn request_delete_cad_group(&mut self, group_name: &str) {
@@ -9355,12 +9692,202 @@ impl AppState {
         }
     }
 
-    /// Execute the pending destructive delete confirmation modal.
-    pub fn confirm_delete_modal(&mut self) -> Result<(), AppError> {
-        let Some(modal) = self.delete_confirm_modal.take() else {
-            return Ok(());
+    /// Request bulk deletion for a homogeneous list of Layer Tree items.
+    ///
+    /// Guards:
+    /// - Rejects empty or heterogeneous (mixed-kind) batches.
+    /// - Blocks deletion if any item is `[External]` Read-Only (locked); use Unload instead.
+    /// - Internal `.hvxgrp` / `.hvxsfc` items require explicit modal confirmation (`DeleteConfirmTarget::Batch`).
+    /// - Non-disk-backed items are unloaded immediately with full state and VRAM cleanup.
+    pub fn request_delete_tree_items(
+        &mut self,
+        items: &[SelectedTreeItem],
+    ) -> Result<(), AppError> {
+        let Some(first) = items.first() else {
+            return Err(AppError::InvalidParameter(
+                "no Layer Tree items selected".to_string(),
+            ));
         };
-        match modal.target {
+        let kind = first.kind();
+        let mut deduped: Vec<SelectedTreeItem> = Vec::with_capacity(items.len());
+        for item in items {
+            if item.kind() != kind {
+                return Err(AppError::InvalidParameter(
+                    "bulk delete requires homogeneous selection of the same kind".to_string(),
+                ));
+            }
+            if !deduped.contains(item) {
+                deduped.push(item.clone());
+            }
+        }
+
+        if deduped
+            .iter()
+            .any(|item| self.is_tree_item_read_only_external(item))
+        {
+            return Err(AppError::InvalidParameter(
+                "cannot delete: selection contains [External] Read-Only item(s) — unlock or use Unload instead".to_string(),
+            ));
+        }
+
+        if deduped.len() == 1 {
+            match &deduped[0] {
+                SelectedTreeItem::CadFile(g) => self.request_delete_cad_group(g),
+                SelectedTreeItem::CadLayer(id) => self.request_delete_cad_layer(id),
+                SelectedTreeItem::SurfaceGroup(g) => self.request_delete_surface_group(g),
+                SelectedTreeItem::Surface(id) => self.request_delete_surface(id),
+            }
+            return Ok(());
+        }
+
+        let mut disk_items: Vec<DeleteConfirmTarget> = Vec::new();
+        let mut memory_items: Vec<SelectedTreeItem> = Vec::new();
+
+        for item in &deduped {
+            match item {
+                SelectedTreeItem::CadFile(group_name) => {
+                    if let Some(file_path) = self.resolve_deletable_cad_group_hvxgrp(group_name) {
+                        let layer_count = self
+                            .boundaries
+                            .iter()
+                            .filter(|b| b.resolved_file_group() == *group_name)
+                            .count();
+                        disk_items.push(DeleteConfirmTarget::CadGroup {
+                            group_name: group_name.clone(),
+                            file_path: Some(file_path),
+                            layer_count,
+                        });
+                    } else {
+                        memory_items.push(item.clone());
+                    }
+                }
+                SelectedTreeItem::CadLayer(boundary_id) => {
+                    if let Some((file_path, layer_name)) =
+                        self.resolve_deletable_cad_layer_hvxgrp(boundary_id)
+                    {
+                        disk_items.push(DeleteConfirmTarget::CadLayer {
+                            boundary_id: boundary_id.clone(),
+                            layer_name,
+                            file_path,
+                        });
+                    } else {
+                        memory_items.push(item.clone());
+                    }
+                }
+                SelectedTreeItem::SurfaceGroup(group_name) => {
+                    if let Some(file_path) = self.resolve_deletable_surface_group_hvxsfc(group_name)
+                    {
+                        let surface_count = self
+                            .surfaces
+                            .iter()
+                            .filter(|s| s.resolved_group_name() == *group_name)
+                            .count();
+                        disk_items.push(DeleteConfirmTarget::SurfaceGroup {
+                            group_name: group_name.clone(),
+                            file_path: Some(file_path),
+                            surface_count,
+                        });
+                    } else {
+                        memory_items.push(item.clone());
+                    }
+                }
+                SelectedTreeItem::Surface(surface_id) => {
+                    if let Some((file_path, surface_name)) =
+                        self.resolve_deletable_surface_hvxsfc(surface_id)
+                    {
+                        disk_items.push(DeleteConfirmTarget::Surface {
+                            surface_id: surface_id.clone(),
+                            surface_name,
+                            file_path,
+                        });
+                    } else {
+                        memory_items.push(item.clone());
+                    }
+                }
+            }
+        }
+
+        if !disk_items.is_empty() {
+            self.delete_confirm_modal = Some(DeleteConfirmModalState {
+                target: DeleteConfirmTarget::Batch {
+                    kind,
+                    disk_items,
+                    memory_items,
+                },
+            });
+            self.last_error = None;
+            return Ok(());
+        }
+
+        let removed = self.unload_tree_items_batch(&memory_items)?;
+        self.status_message = format!("Deleted {removed} {}.", kind.plural_label());
+        self.mark_project_dirty();
+        self.last_error = None;
+        Ok(())
+    }
+
+    /// Request bulk deletion for the active Layer Tree selection.
+    pub fn request_delete_selected_tree_items(&mut self) -> Result<(), AppError> {
+        let items = self.active_tree_selection();
+        self.request_delete_tree_items(&items)
+    }
+
+    /// Non-destructively unload a homogeneous batch of Layer Tree items (never touches disk files),
+    /// releasing all GPU mesh/line/point VRAM and cleaning up stale references.
+    pub fn unload_tree_items_batch(
+        &mut self,
+        items: &[SelectedTreeItem],
+    ) -> Result<usize, AppError> {
+        let Some(first) = items.first() else {
+            return Ok(0);
+        };
+        let kind = first.kind();
+        let mut deduped: Vec<SelectedTreeItem> = Vec::with_capacity(items.len());
+        for item in items {
+            if item.kind() != kind {
+                return Err(AppError::InvalidParameter(
+                    "bulk unload requires homogeneous selection of the same kind".to_string(),
+                ));
+            }
+            if !deduped.contains(item) {
+                deduped.push(item.clone());
+            }
+        }
+
+        let mut removed = 0usize;
+        for item in &deduped {
+            match item {
+                SelectedTreeItem::CadFile(group_name) => {
+                    self.unload_cad_file_group(group_name);
+                    removed += 1;
+                }
+                SelectedTreeItem::CadLayer(boundary_id) => {
+                    if self.unload_boundary(boundary_id).is_ok() {
+                        removed += 1;
+                    }
+                }
+                SelectedTreeItem::SurfaceGroup(group_name) => {
+                    self.unload_surface_group(group_name);
+                    removed += 1;
+                }
+                SelectedTreeItem::Surface(surface_id) => {
+                    if self.unload_surface(surface_id).is_ok() {
+                        removed += 1;
+                    }
+                }
+            }
+        }
+        self.status_message = format!("Unloaded {removed} {}.", kind.plural_label());
+        self.mark_project_dirty();
+        self.last_error = None;
+        Ok(removed)
+    }
+
+    fn execute_delete_confirm_target(
+        &mut self,
+        target: DeleteConfirmTarget,
+    ) -> Result<(), AppError> {
+        match target {
             DeleteConfirmTarget::CadGroup {
                 group_name,
                 file_path,
@@ -9407,7 +9934,37 @@ impl AppState {
                 let removed = self.delete_surface_and_persist(&surface_id)?;
                 self.status_message = format!("Deleted surface '{removed}' from .hvxsfc.");
             }
+            DeleteConfirmTarget::Batch {
+                kind,
+                disk_items,
+                memory_items,
+            } => {
+                let disk_count = disk_items.len();
+                for sub in disk_items {
+                    self.execute_delete_confirm_target(sub)?;
+                }
+                let mem_count = if memory_items.is_empty() {
+                    0
+                } else {
+                    self.unload_tree_items_batch(&memory_items)?
+                };
+                self.status_message = format!(
+                    "Deleted {} {}.",
+                    disk_count + mem_count,
+                    kind.plural_label()
+                );
+                self.mark_project_dirty();
+            }
         }
+        Ok(())
+    }
+
+    /// Execute the pending destructive delete confirmation modal.
+    pub fn confirm_delete_modal(&mut self) -> Result<(), AppError> {
+        let Some(modal) = self.delete_confirm_modal.take() else {
+            return Ok(());
+        };
+        self.execute_delete_confirm_target(modal.target)?;
         self.last_error = None;
         Ok(())
     }
@@ -9483,53 +10040,147 @@ impl AppState {
         Ok(removed_name)
     }
 
-    /// Open the modal dialog to move or copy a CAD layer or Surface to another group.
+    /// Open the modal dialog to move or copy a single CAD layer or Surface to another group.
     pub fn open_layer_transfer_dialog(
         &mut self,
         domain: GroupDomain,
         mode: LayerTransferMode,
         layer_id: &str,
     ) -> Result<(), AppError> {
-        let (layer_name, source_group, all_groups): (String, String, Vec<String>) = match domain {
-            GroupDomain::Cad => {
-                let bnd = self
-                    .boundaries
-                    .iter()
-                    .find(|b| b.id == layer_id)
-                    .ok_or_else(|| AppError::LayerNotFound(layer_id.to_string()))?;
-                let groups = self
-                    .ordered_cad_groups()
-                    .into_iter()
-                    .map(|(g, _)| g)
-                    .collect();
-                (bnd.name.clone(), bnd.resolved_file_group(), groups)
+        self.open_layer_transfer_dialog_batch(domain, mode, &[layer_id.to_string()])
+    }
+
+    /// Open the modal dialog to move or copy one or more homogeneous CAD layers or Surfaces to another group.
+    pub fn open_layer_transfer_dialog_batch(
+        &mut self,
+        domain: GroupDomain,
+        mode: LayerTransferMode,
+        layer_ids: &[String],
+    ) -> Result<(), AppError> {
+        if layer_ids.is_empty() {
+            return Err(AppError::InvalidParameter(
+                "no layers selected for transfer".to_string(),
+            ));
+        }
+        let mut deduped: Vec<String> = Vec::with_capacity(layer_ids.len());
+        for id in layer_ids {
+            if !deduped.contains(id) {
+                deduped.push(id.clone());
             }
-            GroupDomain::Surface => {
-                let surf = self
-                    .surfaces
-                    .iter()
-                    .find(|s| s.id == layer_id)
-                    .ok_or_else(|| AppError::LayerNotFound(layer_id.to_string()))?;
-                let groups = self
-                    .ordered_surface_groups()
-                    .into_iter()
-                    .map(|(g, _)| g)
-                    .collect();
-                (surf.name.clone(), surf.resolved_group_name(), groups)
-            }
+        }
+
+        let (summary_name, source_groups, all_writable_groups): (String, Vec<String>, Vec<String>) =
+            match domain {
+                GroupDomain::Cad => {
+                    let mut names = Vec::with_capacity(deduped.len());
+                    let mut groups = Vec::new();
+                    for id in &deduped {
+                        let bnd = self
+                            .boundaries
+                            .iter()
+                            .find(|b| b.id == *id)
+                            .ok_or_else(|| AppError::LayerNotFound(id.clone()))?;
+                        if bnd.is_missing() {
+                            return Err(AppError::InvalidParameter(format!(
+                                "CAD layer '{}' source file is missing on disk",
+                                bnd.name
+                            )));
+                        }
+                        if mode == LayerTransferMode::Move
+                            && bnd.is_external()
+                            && !bnd.is_writable()
+                        {
+                            return Err(AppError::InvalidParameter(format!(
+                                "cannot move [External] Read-Only CAD layer '{}' — use Copy or unlock first",
+                                bnd.name
+                            )));
+                        }
+                        names.push(bnd.name.clone());
+                        let g = bnd.resolved_file_group();
+                        if !groups.iter().any(|x: &String| x.eq_ignore_ascii_case(&g)) {
+                            groups.push(g);
+                        }
+                    }
+                    let summary = if names.len() == 1 {
+                        names[0].clone()
+                    } else {
+                        format!("{} CAD layers", names.len())
+                    };
+                    let writable = self
+                        .ordered_cad_groups()
+                        .into_iter()
+                        .map(|(g, _)| g)
+                        .filter(|g| !self.is_cad_group_read_only_external(g))
+                        .collect();
+                    (summary, groups, writable)
+                }
+                GroupDomain::Surface => {
+                    let mut names = Vec::with_capacity(deduped.len());
+                    let mut groups = Vec::new();
+                    for id in &deduped {
+                        let surf = self
+                            .surfaces
+                            .iter()
+                            .find(|s| s.id == *id)
+                            .ok_or_else(|| AppError::LayerNotFound(id.clone()))?;
+                        if surf.is_missing() {
+                            return Err(AppError::InvalidParameter(format!(
+                                "surface '{}' source file is missing on disk",
+                                surf.name
+                            )));
+                        }
+                        if mode == LayerTransferMode::Move
+                            && surf.is_external()
+                            && !surf.is_writable()
+                        {
+                            return Err(AppError::InvalidParameter(format!(
+                                "cannot move [External] Read-Only surface '{}' — use Copy or unlock first",
+                                surf.name
+                            )));
+                        }
+                        names.push(surf.name.clone());
+                        let g = surf.resolved_group_name();
+                        if !groups.iter().any(|x: &String| x.eq_ignore_ascii_case(&g)) {
+                            groups.push(g);
+                        }
+                    }
+                    let summary = if names.len() == 1 {
+                        names[0].clone()
+                    } else {
+                        format!("{} surfaces", names.len())
+                    };
+                    let writable = self
+                        .ordered_surface_groups()
+                        .into_iter()
+                        .map(|(g, _)| g)
+                        .filter(|g| !self.is_surface_group_read_only_external(g))
+                        .collect();
+                    (summary, groups, writable)
+                }
+            };
+
+        let single_source = if source_groups.len() == 1 {
+            Some(source_groups[0].clone())
+        } else {
+            None
+        };
+        let source_label = if let Some(ref g) = single_source {
+            g.clone()
+        } else {
+            format!("{} groups", source_groups.len())
         };
 
-        let available_groups: Vec<String> = match mode {
-            LayerTransferMode::Move => all_groups
+        let available_groups: Vec<String> = match (mode, &single_source) {
+            (LayerTransferMode::Move, Some(src)) => all_writable_groups
                 .into_iter()
-                .filter(|g| g != &source_group)
+                .filter(|g| !g.eq_ignore_ascii_case(src))
                 .collect(),
-            LayerTransferMode::Copy => all_groups,
+            _ => all_writable_groups,
         };
 
         let default_selected = available_groups
             .iter()
-            .find(|g| g.as_str() != source_group.as_str())
+            .find(|g| single_source.as_deref() != Some(g.as_str()))
             .or_else(|| available_groups.first())
             .cloned()
             .unwrap_or_default();
@@ -9539,9 +10190,11 @@ impl AppState {
         self.layer_transfer_dialog = Some(LayerTransferDialogState {
             domain,
             mode,
-            layer_id: layer_id.to_string(),
-            layer_name,
-            source_group,
+            target_kind: LayerTransferTargetKind::Layers,
+            layer_id: deduped[0].clone(),
+            item_ids: deduped,
+            layer_name: summary_name,
+            source_group: source_label,
             available_groups,
             selected_group: default_selected,
             create_new_group,
@@ -9552,8 +10205,180 @@ impl AppState {
         Ok(())
     }
 
-    /// Execute the active Layer Transfer (Move / Copy) modal dialog.
-    pub fn confirm_layer_transfer_dialog(&mut self) -> Result<String, AppError> {
+    /// Open the modal dialog to move or copy one or more homogeneous CAD or Surface groups into a target group.
+    pub fn open_group_transfer_dialog_batch(
+        &mut self,
+        domain: GroupDomain,
+        mode: LayerTransferMode,
+        group_names: &[String],
+    ) -> Result<(), AppError> {
+        if group_names.is_empty() {
+            return Err(AppError::InvalidParameter(
+                "no groups selected for transfer".to_string(),
+            ));
+        }
+        let mut deduped: Vec<String> = Vec::with_capacity(group_names.len());
+        for g in group_names {
+            if !deduped.iter().any(|x| x.eq_ignore_ascii_case(g)) {
+                deduped.push(g.clone());
+            }
+        }
+
+        let all_writable_groups: Vec<String> = match domain {
+            GroupDomain::Cad => {
+                let existing = self.ordered_cad_groups();
+                for g in &deduped {
+                    if !existing.iter().any(|(eg, _)| eg.eq_ignore_ascii_case(g)) {
+                        return Err(AppError::LayerNotFound(g.clone()));
+                    }
+                    if self.is_tree_item_missing(&SelectedTreeItem::CadFile(g.clone())) {
+                        return Err(AppError::InvalidParameter(format!(
+                            "CAD group '{g}' contains missing file(s) on disk"
+                        )));
+                    }
+                    if mode == LayerTransferMode::Move && self.is_cad_group_read_only_external(g) {
+                        return Err(AppError::InvalidParameter(format!(
+                            "cannot move [External] Read-Only CAD group '{g}' — use Copy or unlock first"
+                        )));
+                    }
+                }
+                existing
+                    .into_iter()
+                    .map(|(g, _)| g)
+                    .filter(|g| !self.is_cad_group_read_only_external(g))
+                    .collect()
+            }
+            GroupDomain::Surface => {
+                let existing = self.ordered_surface_groups();
+                for g in &deduped {
+                    if !existing.iter().any(|(eg, _)| eg.eq_ignore_ascii_case(g)) {
+                        return Err(AppError::LayerNotFound(g.clone()));
+                    }
+                    if self.is_tree_item_missing(&SelectedTreeItem::SurfaceGroup(g.clone())) {
+                        return Err(AppError::InvalidParameter(format!(
+                            "surface group '{g}' contains missing file(s) on disk"
+                        )));
+                    }
+                    if mode == LayerTransferMode::Move
+                        && self.is_surface_group_read_only_external(g)
+                    {
+                        return Err(AppError::InvalidParameter(format!(
+                            "cannot move [External] Read-Only surface group '{g}' — use Copy or unlock first"
+                        )));
+                    }
+                }
+                existing
+                    .into_iter()
+                    .map(|(g, _)| g)
+                    .filter(|g| !self.is_surface_group_read_only_external(g))
+                    .collect()
+            }
+        };
+
+        let available_groups: Vec<String> = match mode {
+            LayerTransferMode::Move => all_writable_groups
+                .into_iter()
+                .filter(|g| !deduped.iter().any(|s| s.eq_ignore_ascii_case(g)))
+                .collect(),
+            LayerTransferMode::Copy => all_writable_groups,
+        };
+        let default_selected = available_groups.first().cloned().unwrap_or_default();
+        let create_new_group = available_groups.is_empty();
+        let new_group_name = self.next_default_group_name(domain);
+        let summary_name = if deduped.len() == 1 {
+            deduped[0].clone()
+        } else {
+            format!(
+                "{} {}",
+                deduped.len(),
+                match domain {
+                    GroupDomain::Cad => "CAD groups",
+                    GroupDomain::Surface => "surface groups",
+                }
+            )
+        };
+
+        self.layer_transfer_dialog = Some(LayerTransferDialogState {
+            domain,
+            mode,
+            target_kind: LayerTransferTargetKind::Groups,
+            layer_id: deduped[0].clone(),
+            item_ids: deduped,
+            layer_name: summary_name,
+            source_group: "Layer Tree".to_string(),
+            available_groups,
+            selected_group: default_selected,
+            create_new_group,
+            new_group_name,
+            error: None,
+        });
+        self.last_error = None;
+        Ok(())
+    }
+
+    /// Open the Move / Copy transfer dialog for the active homogeneous Layer Tree selection.
+    pub fn open_transfer_dialog_for_selection(
+        &mut self,
+        mode: LayerTransferMode,
+    ) -> Result<(), AppError> {
+        let selection = self.active_tree_selection();
+        let Some(first) = selection.first() else {
+            return Err(AppError::InvalidParameter(
+                "no Layer Tree items selected".to_string(),
+            ));
+        };
+        let kind = first.kind();
+        if selection.iter().any(|it| it.kind() != kind) {
+            return Err(AppError::InvalidParameter(
+                "transfer requires homogeneous selection of the same kind".to_string(),
+            ));
+        }
+        match kind {
+            SelectedTreeItemKind::CadGroup => {
+                let groups: Vec<String> = selection
+                    .into_iter()
+                    .filter_map(|it| match it {
+                        SelectedTreeItem::CadFile(g) => Some(g),
+                        _ => None,
+                    })
+                    .collect();
+                self.open_group_transfer_dialog_batch(GroupDomain::Cad, mode, &groups)
+            }
+            SelectedTreeItemKind::CadLayer => {
+                let ids: Vec<String> = selection
+                    .into_iter()
+                    .filter_map(|it| match it {
+                        SelectedTreeItem::CadLayer(id) => Some(id),
+                        _ => None,
+                    })
+                    .collect();
+                self.open_layer_transfer_dialog_batch(GroupDomain::Cad, mode, &ids)
+            }
+            SelectedTreeItemKind::SurfaceGroup => {
+                let groups: Vec<String> = selection
+                    .into_iter()
+                    .filter_map(|it| match it {
+                        SelectedTreeItem::SurfaceGroup(g) => Some(g),
+                        _ => None,
+                    })
+                    .collect();
+                self.open_group_transfer_dialog_batch(GroupDomain::Surface, mode, &groups)
+            }
+            SelectedTreeItemKind::Surface => {
+                let ids: Vec<String> = selection
+                    .into_iter()
+                    .filter_map(|it| match it {
+                        SelectedTreeItem::Surface(id) => Some(id),
+                        _ => None,
+                    })
+                    .collect();
+                self.open_layer_transfer_dialog_batch(GroupDomain::Surface, mode, &ids)
+            }
+        }
+    }
+
+    /// Execute the active Layer Transfer (Move / Copy) modal dialog for all targeted items.
+    pub fn confirm_layer_transfer_dialog_batch(&mut self) -> Result<Vec<String>, AppError> {
         let Some(dialog) = self.layer_transfer_dialog.clone() else {
             return Err(AppError::InvalidParameter(
                 "no active layer transfer dialog".to_string(),
@@ -9570,16 +10395,480 @@ impl AppState {
             ));
         }
 
-        let result_id = match dialog.domain {
-            GroupDomain::Cad => {
-                self.transfer_cad_layer_to_group(&dialog.layer_id, &target_group, dialog.mode)?
+        let ids: Vec<String> = if dialog.item_ids.is_empty() {
+            vec![dialog.layer_id.clone()]
+        } else {
+            dialog.item_ids.clone()
+        };
+
+        let result_ids = match (dialog.domain, dialog.target_kind) {
+            (GroupDomain::Cad, LayerTransferTargetKind::Layers) => {
+                self.transfer_cad_layers_to_group_batch(&ids, &target_group, dialog.mode)?
             }
-            GroupDomain::Surface => {
-                self.transfer_surface_to_group(&dialog.layer_id, &target_group, dialog.mode)?
+            (GroupDomain::Surface, LayerTransferTargetKind::Layers) => {
+                self.transfer_surfaces_to_group_batch(&ids, &target_group, dialog.mode)?
+            }
+            (GroupDomain::Cad, LayerTransferTargetKind::Groups) => {
+                self.transfer_cad_groups_to_group_batch(&ids, &target_group, dialog.mode)?
+            }
+            (GroupDomain::Surface, LayerTransferTargetKind::Groups) => {
+                self.transfer_surface_groups_to_group_batch(&ids, &target_group, dialog.mode)?
             }
         };
         self.layer_transfer_dialog = None;
-        Ok(result_id)
+        Ok(result_ids)
+    }
+
+    /// Execute the active Layer Transfer (Move / Copy) modal dialog and return the primary resulting ID.
+    pub fn confirm_layer_transfer_dialog(&mut self) -> Result<String, AppError> {
+        let results = self.confirm_layer_transfer_dialog_batch()?;
+        Ok(results.into_iter().next().unwrap_or_default())
+    }
+
+    /// Bulk Move or Copy multiple CAD layers into `target_group` with Read-Only guards and safe auto-rename.
+    pub fn transfer_cad_layers_to_group_batch(
+        &mut self,
+        boundary_ids: &[String],
+        target_group: &str,
+        mode: LayerTransferMode,
+    ) -> Result<Vec<String>, AppError> {
+        let trimmed_group = target_group.trim();
+        if trimmed_group.is_empty() {
+            return Err(AppError::InvalidParameter(
+                "target group name cannot be empty".to_string(),
+            ));
+        }
+        if boundary_ids.is_empty() {
+            return Err(AppError::InvalidParameter(
+                "no CAD layers specified for transfer".to_string(),
+            ));
+        }
+        if self.is_cad_group_read_only_external(trimmed_group) {
+            return Err(AppError::InvalidParameter(format!(
+                "cannot transfer into [External] Read-Only CAD group '{trimmed_group}'"
+            )));
+        }
+
+        let mut deduped: Vec<String> = Vec::with_capacity(boundary_ids.len());
+        for id in boundary_ids {
+            if !deduped.contains(id) {
+                deduped.push(id.clone());
+            }
+        }
+
+        // Preflight validate every item before mutating any state or disk files.
+        let mut eligible: Vec<String> = Vec::with_capacity(deduped.len());
+        let mut skipped_same_group = 0usize;
+        for id in &deduped {
+            let bnd = self
+                .boundaries
+                .iter()
+                .find(|b| b.id == *id)
+                .ok_or_else(|| AppError::LayerNotFound(id.clone()))?;
+            if bnd.is_missing() {
+                return Err(AppError::InvalidParameter(format!(
+                    "CAD layer '{}' source file is missing on disk",
+                    bnd.name
+                )));
+            }
+            if mode == LayerTransferMode::Move && bnd.is_external() && !bnd.is_writable() {
+                return Err(AppError::InvalidParameter(format!(
+                    "cannot move [External] Read-Only CAD layer '{}' — use Copy or unlock first",
+                    bnd.name
+                )));
+            }
+            if mode == LayerTransferMode::Move
+                && bnd
+                    .resolved_file_group()
+                    .eq_ignore_ascii_case(trimmed_group)
+            {
+                skipped_same_group += 1;
+            } else {
+                eligible.push(id.clone());
+            }
+        }
+        if eligible.is_empty() {
+            return Err(AppError::InvalidParameter(format!(
+                "all selected CAD layers are already in group '{trimmed_group}'"
+            )));
+        }
+
+        let mut result_ids: Vec<String> = Vec::with_capacity(eligible.len());
+        for id in &eligible {
+            let res_id = self.transfer_cad_layer_to_group(id, trimmed_group, mode)?;
+            result_ids.push(res_id);
+        }
+
+        let selected: Vec<SelectedTreeItem> = result_ids
+            .iter()
+            .cloned()
+            .map(SelectedTreeItem::CadLayer)
+            .collect();
+        self.select_tree_items_batch(selected);
+        let verb = match mode {
+            LayerTransferMode::Move => "Moved",
+            LayerTransferMode::Copy => "Copied",
+        };
+        if result_ids.len() > 1 || skipped_same_group > 0 {
+            self.status_message = if skipped_same_group > 0 {
+                format!(
+                    "{verb} {} CAD layer(s) to '{trimmed_group}' ({skipped_same_group} already in target).",
+                    result_ids.len()
+                )
+            } else {
+                format!(
+                    "{verb} {} CAD layer(s) to '{trimmed_group}'.",
+                    result_ids.len()
+                )
+            };
+        }
+        Ok(result_ids)
+    }
+
+    /// Bulk Move or Copy multiple Surfaces into `target_group` with Read-Only guards and safe auto-rename.
+    pub fn transfer_surfaces_to_group_batch(
+        &mut self,
+        surface_ids: &[String],
+        target_group: &str,
+        mode: LayerTransferMode,
+    ) -> Result<Vec<String>, AppError> {
+        let trimmed_group = target_group.trim();
+        if trimmed_group.is_empty() {
+            return Err(AppError::InvalidParameter(
+                "target group name cannot be empty".to_string(),
+            ));
+        }
+        if surface_ids.is_empty() {
+            return Err(AppError::InvalidParameter(
+                "no surfaces specified for transfer".to_string(),
+            ));
+        }
+        if self.is_surface_group_read_only_external(trimmed_group) {
+            return Err(AppError::InvalidParameter(format!(
+                "cannot transfer into [External] Read-Only surface group '{trimmed_group}'"
+            )));
+        }
+
+        let mut deduped: Vec<String> = Vec::with_capacity(surface_ids.len());
+        for id in surface_ids {
+            if !deduped.contains(id) {
+                deduped.push(id.clone());
+            }
+        }
+
+        let mut eligible: Vec<String> = Vec::with_capacity(deduped.len());
+        let mut skipped_same_group = 0usize;
+        for id in &deduped {
+            let surf = self
+                .surfaces
+                .iter()
+                .find(|s| s.id == *id)
+                .ok_or_else(|| AppError::LayerNotFound(id.clone()))?;
+            if surf.is_missing() {
+                return Err(AppError::InvalidParameter(format!(
+                    "surface '{}' source file is missing on disk",
+                    surf.name
+                )));
+            }
+            if mode == LayerTransferMode::Move && surf.is_external() && !surf.is_writable() {
+                return Err(AppError::InvalidParameter(format!(
+                    "cannot move [External] Read-Only surface '{}' — use Copy or unlock first",
+                    surf.name
+                )));
+            }
+            if mode == LayerTransferMode::Move
+                && surf
+                    .resolved_group_name()
+                    .eq_ignore_ascii_case(trimmed_group)
+            {
+                skipped_same_group += 1;
+            } else {
+                eligible.push(id.clone());
+            }
+        }
+        if eligible.is_empty() {
+            return Err(AppError::InvalidParameter(format!(
+                "all selected surfaces are already in group '{trimmed_group}'"
+            )));
+        }
+
+        let mut result_ids: Vec<String> = Vec::with_capacity(eligible.len());
+        for id in &eligible {
+            let res_id = self.transfer_surface_to_group(id, trimmed_group, mode)?;
+            result_ids.push(res_id);
+        }
+
+        let selected: Vec<SelectedTreeItem> = result_ids
+            .iter()
+            .cloned()
+            .map(SelectedTreeItem::Surface)
+            .collect();
+        self.select_tree_items_batch(selected);
+        let verb = match mode {
+            LayerTransferMode::Move => "Moved",
+            LayerTransferMode::Copy => "Copied",
+        };
+        if result_ids.len() > 1 || skipped_same_group > 0 {
+            self.status_message = if skipped_same_group > 0 {
+                format!(
+                    "{verb} {} surface(s) to '{trimmed_group}' ({skipped_same_group} already in target).",
+                    result_ids.len()
+                )
+            } else {
+                format!(
+                    "{verb} {} surface(s) to '{trimmed_group}'.",
+                    result_ids.len()
+                )
+            };
+        }
+        Ok(result_ids)
+    }
+
+    /// Bulk Move or Copy all member layers of one or more CAD groups into `target_group`.
+    /// On Move, empty source groups (and their internal `.hvxgrp` files) are cleaned up;
+    /// `[External]` Read-Only groups are blocked on Move and never mutated on disk.
+    pub fn transfer_cad_groups_to_group_batch(
+        &mut self,
+        group_names: &[String],
+        target_group: &str,
+        mode: LayerTransferMode,
+    ) -> Result<Vec<String>, AppError> {
+        let trimmed_group = target_group.trim();
+        if trimmed_group.is_empty() {
+            return Err(AppError::InvalidParameter(
+                "target group name cannot be empty".to_string(),
+            ));
+        }
+        if group_names.is_empty() {
+            return Err(AppError::InvalidParameter(
+                "no CAD groups specified for transfer".to_string(),
+            ));
+        }
+        if self.is_cad_group_read_only_external(trimmed_group) {
+            return Err(AppError::InvalidParameter(format!(
+                "cannot transfer into [External] Read-Only CAD group '{trimmed_group}'"
+            )));
+        }
+
+        let existing = self.ordered_cad_groups();
+        let mut deduped: Vec<String> = Vec::with_capacity(group_names.len());
+        for g in group_names {
+            if !deduped.iter().any(|x| x.eq_ignore_ascii_case(g)) {
+                deduped.push(g.clone());
+            }
+        }
+
+        let mut member_ids: Vec<String> = Vec::new();
+        let mut removable_sources: Vec<(String, Option<PathBuf>)> = Vec::new();
+
+        for g in &deduped {
+            let Some((canonical_g, indices)) =
+                existing.iter().find(|(eg, _)| eg.eq_ignore_ascii_case(g))
+            else {
+                return Err(AppError::LayerNotFound(g.clone()));
+            };
+            if self.is_tree_item_missing(&SelectedTreeItem::CadFile(canonical_g.clone())) {
+                return Err(AppError::InvalidParameter(format!(
+                    "CAD group '{canonical_g}' contains missing file(s) on disk"
+                )));
+            }
+            if mode == LayerTransferMode::Move && self.is_cad_group_read_only_external(canonical_g)
+            {
+                return Err(AppError::InvalidParameter(format!(
+                    "cannot move [External] Read-Only CAD group '{canonical_g}' — use Copy or unlock first"
+                )));
+            }
+            if mode == LayerTransferMode::Move && canonical_g.eq_ignore_ascii_case(trimmed_group) {
+                continue;
+            }
+            for &idx in indices {
+                if let Some(bnd) = self.boundaries.get(idx) {
+                    member_ids.push(bnd.id.clone());
+                }
+            }
+            if mode == LayerTransferMode::Move {
+                let deletable = self.resolve_deletable_cad_group_hvxgrp(canonical_g);
+                removable_sources.push((canonical_g.clone(), deletable));
+            }
+        }
+
+        if mode == LayerTransferMode::Move && removable_sources.is_empty() {
+            return Err(AppError::InvalidParameter(format!(
+                "selected CAD group is already '{trimmed_group}'"
+            )));
+        }
+
+        self.ensure_cad_group(trimmed_group);
+        let mut result_ids = Vec::with_capacity(member_ids.len());
+        for id in &member_ids {
+            let res_id = self.transfer_cad_layer_to_group(id, trimmed_group, mode)?;
+            result_ids.push(res_id);
+        }
+
+        if mode == LayerTransferMode::Move {
+            for (src_group, deletable_path) in removable_sources {
+                self.cad_groups
+                    .retain(|g| !g.eq_ignore_ascii_case(&src_group));
+                if let Some(path) = deletable_path {
+                    if self.is_internal_deletable_path(&path, "hvxgrp") && path.is_file() {
+                        let still_referenced = self.boundaries.iter().any(|b| {
+                            b.source_path
+                                .as_deref()
+                                .is_some_and(|p| normalize_path_key(p) == normalize_path_key(&path))
+                        });
+                        if !still_referenced {
+                            std::fs::remove_file(&path).map_err(IoError::Io)?;
+                            self.loaded_file_fingerprints.remove(&path);
+                        }
+                    }
+                }
+            }
+            self.refresh_workspace_entries_sync();
+        }
+
+        let resolved = self
+            .ordered_cad_groups()
+            .into_iter()
+            .find(|(g, _)| g.eq_ignore_ascii_case(trimmed_group))
+            .map(|(g, _)| g)
+            .unwrap_or_else(|| trimmed_group.to_string());
+        self.select_single_tree_item(SelectedTreeItem::CadFile(resolved.clone()));
+        let verb = match mode {
+            LayerTransferMode::Move => "Moved",
+            LayerTransferMode::Copy => "Copied",
+        };
+        self.status_message = format!(
+            "{verb} {} CAD group(s) ({} layer(s)) into '{resolved}'.",
+            deduped.len(),
+            result_ids.len()
+        );
+        self.mark_project_dirty();
+        self.last_error = None;
+        Ok(result_ids)
+    }
+
+    /// Bulk Move or Copy all member surfaces of one or more Surface groups into `target_group`.
+    /// On Move, empty source groups (and their internal `.hvxsfc` files) are cleaned up;
+    /// `[External]` Read-Only groups are blocked on Move and never mutated on disk.
+    pub fn transfer_surface_groups_to_group_batch(
+        &mut self,
+        group_names: &[String],
+        target_group: &str,
+        mode: LayerTransferMode,
+    ) -> Result<Vec<String>, AppError> {
+        let trimmed_group = target_group.trim();
+        if trimmed_group.is_empty() {
+            return Err(AppError::InvalidParameter(
+                "target group name cannot be empty".to_string(),
+            ));
+        }
+        if group_names.is_empty() {
+            return Err(AppError::InvalidParameter(
+                "no surface groups specified for transfer".to_string(),
+            ));
+        }
+        if self.is_surface_group_read_only_external(trimmed_group) {
+            return Err(AppError::InvalidParameter(format!(
+                "cannot transfer into [External] Read-Only surface group '{trimmed_group}'"
+            )));
+        }
+
+        let existing = self.ordered_surface_groups();
+        let mut deduped: Vec<String> = Vec::with_capacity(group_names.len());
+        for g in group_names {
+            if !deduped.iter().any(|x| x.eq_ignore_ascii_case(g)) {
+                deduped.push(g.clone());
+            }
+        }
+
+        let mut member_ids: Vec<String> = Vec::new();
+        let mut removable_sources: Vec<(String, Option<PathBuf>)> = Vec::new();
+
+        for g in &deduped {
+            let Some((canonical_g, indices)) =
+                existing.iter().find(|(eg, _)| eg.eq_ignore_ascii_case(g))
+            else {
+                return Err(AppError::LayerNotFound(g.clone()));
+            };
+            if self.is_tree_item_missing(&SelectedTreeItem::SurfaceGroup(canonical_g.clone())) {
+                return Err(AppError::InvalidParameter(format!(
+                    "surface group '{canonical_g}' contains missing file(s) on disk"
+                )));
+            }
+            if mode == LayerTransferMode::Move
+                && self.is_surface_group_read_only_external(canonical_g)
+            {
+                return Err(AppError::InvalidParameter(format!(
+                    "cannot move [External] Read-Only surface group '{canonical_g}' — use Copy or unlock first"
+                )));
+            }
+            if mode == LayerTransferMode::Move && canonical_g.eq_ignore_ascii_case(trimmed_group) {
+                continue;
+            }
+            for &idx in indices {
+                if let Some(surf) = self.surfaces.get(idx) {
+                    member_ids.push(surf.id.clone());
+                }
+            }
+            if mode == LayerTransferMode::Move {
+                let deletable = self.resolve_deletable_surface_group_hvxsfc(canonical_g);
+                removable_sources.push((canonical_g.clone(), deletable));
+            }
+        }
+
+        if mode == LayerTransferMode::Move && removable_sources.is_empty() {
+            return Err(AppError::InvalidParameter(format!(
+                "selected surface group is already '{trimmed_group}'"
+            )));
+        }
+
+        self.ensure_surface_group(trimmed_group);
+        let mut result_ids = Vec::with_capacity(member_ids.len());
+        for id in &member_ids {
+            let res_id = self.transfer_surface_to_group(id, trimmed_group, mode)?;
+            result_ids.push(res_id);
+        }
+
+        if mode == LayerTransferMode::Move {
+            for (src_group, deletable_path) in removable_sources {
+                self.surface_groups
+                    .retain(|g| !g.eq_ignore_ascii_case(&src_group));
+                if let Some(path) = deletable_path {
+                    if self.is_internal_deletable_path(&path, "hvxsfc") && path.is_file() {
+                        let still_referenced = self.surfaces.iter().any(|s| {
+                            s.source_path
+                                .as_deref()
+                                .is_some_and(|p| normalize_path_key(p) == normalize_path_key(&path))
+                        });
+                        if !still_referenced {
+                            std::fs::remove_file(&path).map_err(IoError::Io)?;
+                            self.loaded_file_fingerprints.remove(&path);
+                        }
+                    }
+                }
+            }
+            self.refresh_workspace_entries_sync();
+        }
+
+        let resolved = self
+            .ordered_surface_groups()
+            .into_iter()
+            .find(|(g, _)| g.eq_ignore_ascii_case(trimmed_group))
+            .map(|(g, _)| g)
+            .unwrap_or_else(|| trimmed_group.to_string());
+        self.select_single_tree_item(SelectedTreeItem::SurfaceGroup(resolved.clone()));
+        let verb = match mode {
+            LayerTransferMode::Move => "Moved",
+            LayerTransferMode::Copy => "Copied",
+        };
+        self.status_message = format!(
+            "{verb} {} surface group(s) ({} surface(s)) into '{resolved}'.",
+            deduped.len(),
+            result_ids.len()
+        );
+        self.mark_project_dirty();
+        self.last_error = None;
+        Ok(result_ids)
     }
 
     fn resolve_writable_cad_group_hvxgrp(&self, target_group: &str) -> Option<PathBuf> {
@@ -9655,6 +10944,26 @@ impl AppState {
             .iter()
             .position(|b| b.id == boundary_id)
             .ok_or_else(|| AppError::LayerNotFound(boundary_id.to_string()))?;
+        if self.boundaries[src_idx].is_missing() {
+            return Err(AppError::InvalidParameter(format!(
+                "CAD layer '{}' source file is missing on disk",
+                self.boundaries[src_idx].name
+            )));
+        }
+        if mode == LayerTransferMode::Move
+            && self.boundaries[src_idx].is_external()
+            && !self.boundaries[src_idx].is_writable()
+        {
+            return Err(AppError::InvalidParameter(format!(
+                "cannot move [External] Read-Only CAD layer '{}' — use Copy or unlock first",
+                self.boundaries[src_idx].name
+            )));
+        }
+        if self.is_cad_group_read_only_external(trimmed_group) {
+            return Err(AppError::InvalidParameter(format!(
+                "cannot transfer into [External] Read-Only CAD group '{trimmed_group}'"
+            )));
+        }
         let source_group = self.boundaries[src_idx].resolved_file_group();
         if mode == LayerTransferMode::Move && source_group.eq_ignore_ascii_case(trimmed_group) {
             return Err(AppError::InvalidParameter(format!(
@@ -9924,6 +11233,26 @@ impl AppState {
             .iter()
             .position(|s| s.id == surface_id)
             .ok_or_else(|| AppError::LayerNotFound(surface_id.to_string()))?;
+        if self.surfaces[src_idx].is_missing() {
+            return Err(AppError::InvalidParameter(format!(
+                "surface '{}' source file is missing on disk",
+                self.surfaces[src_idx].name
+            )));
+        }
+        if mode == LayerTransferMode::Move
+            && self.surfaces[src_idx].is_external()
+            && !self.surfaces[src_idx].is_writable()
+        {
+            return Err(AppError::InvalidParameter(format!(
+                "cannot move [External] Read-Only surface '{}' — use Copy or unlock first",
+                self.surfaces[src_idx].name
+            )));
+        }
+        if self.is_surface_group_read_only_external(trimmed_group) {
+            return Err(AppError::InvalidParameter(format!(
+                "cannot transfer into [External] Read-Only surface group '{trimmed_group}'"
+            )));
+        }
         let source_group = self.surfaces[src_idx].resolved_group_name();
         if mode == LayerTransferMode::Move && source_group.eq_ignore_ascii_case(trimmed_group) {
             return Err(AppError::InvalidParameter(format!(

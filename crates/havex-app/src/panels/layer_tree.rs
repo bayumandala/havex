@@ -364,6 +364,10 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
     let mut open_new_group: Option<GroupDomain> = None;
     let mut open_rename_group: Option<(GroupDomain, String)> = None;
     let mut open_layer_transfer: Option<(GroupDomain, LayerTransferMode, String)> = None;
+    let mut open_group_transfer: Option<(GroupDomain, LayerTransferMode, Vec<String>)> = None;
+    let mut open_transfer_selection: Option<LayerTransferMode> = None;
+    let mut bulk_delete_items: Option<Vec<SelectedTreeItem>> = None;
+    let mut bulk_unload_items: Option<Vec<SelectedTreeItem>> = None;
     let mut build_surface_cad_id: Option<String> = None;
     let mut adopt_external_target: Option<ExternalTargetRef> = None;
     let mut toggle_unlock_external_target: Option<ExternalTargetRef> = None;
@@ -372,6 +376,38 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
     let in_project_mode = state.is_project_mode();
     let is_native_project = in_project_mode && state.project_mode == ProjectMode::Native;
     let worker_busy = state.worker.is_busy();
+
+    // Canonical display-order lists per homogeneous kind for Shift+Click range selection.
+    let ordered_cad_group_items: Vec<SelectedTreeItem> = file_groups
+        .iter()
+        .map(|(g, _)| SelectedTreeItem::CadFile(g.clone()))
+        .collect();
+    let ordered_cad_layer_items: Vec<SelectedTreeItem> = file_groups
+        .iter()
+        .flat_map(|(_, members)| {
+            members
+                .iter()
+                .filter_map(|&i| state.boundaries.get(i))
+                .map(|b| SelectedTreeItem::CadLayer(b.id.clone()))
+        })
+        .collect();
+    let ordered_surf_group_items: Vec<SelectedTreeItem> = surface_groups
+        .iter()
+        .map(|(g, _)| SelectedTreeItem::SurfaceGroup(g.clone()))
+        .collect();
+    let ordered_surf_items: Vec<SelectedTreeItem> = surface_groups
+        .iter()
+        .flat_map(|(_, members)| {
+            members
+                .iter()
+                .filter_map(|&i| state.surfaces.get(i))
+                .map(|s| SelectedTreeItem::Surface(s.id.clone()))
+        })
+        .collect();
+    let (click_ctrl, click_shift) =
+        ui.input(|i| (i.modifiers.ctrl || i.modifiers.command, i.modifiers.shift));
+    let initial_sel = state.active_tree_selection();
+    let bulk_flags = compute_bulk_selection_flags(state, &initial_sel);
 
     let available_h = ui.available_height().max(120.0);
     let splitter_h = 8.0_f32;
@@ -421,10 +457,8 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
                         .iter()
                         .any(|&i| state.boundaries.get(i).is_some_and(|b| b.visible));
                     let mut group_vis = any_visible;
-                    let group_selected = matches!(
-                        &state.selected_tree_item,
-                        Some(SelectedTreeItem::CadFile(g)) if g == group_name
-                    );
+                    let group_item = SelectedTreeItem::CadFile(group_name.clone());
+                    let group_selected = state.is_tree_item_selected(&group_item);
 
                     ui.push_id(group_name, |ui| {
                         let header_id = ui.make_persistent_id((
@@ -473,8 +507,17 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
                             group_label_text_x =
                                 lbl_resp.rect.min.x + ui.spacing().button_padding.x;
                             if lbl_resp.clicked() {
-                                state.selected_tree_item =
-                                    Some(SelectedTreeItem::CadFile(group_name.clone()));
+                                state.select_tree_item_click(
+                                    group_item.clone(),
+                                    click_ctrl,
+                                    click_shift,
+                                    &ordered_cad_group_items,
+                                );
+                            }
+                            if lbl_resp.secondary_clicked()
+                                && !state.is_tree_item_selected(&group_item)
+                            {
+                                state.select_single_tree_item(group_item.clone());
                             }
                             let group_ext_info: Option<(AssetOrigin, ExternalLinkStatus)> = {
                                 let mut found: Option<(AssetOrigin, ExternalLinkStatus)> = None;
@@ -521,7 +564,26 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
                                     None
                                 };
 
+                            let active_sel = state.active_tree_selection();
+                            let use_bulk_menu = active_sel.len() > 1
+                                && state.is_tree_item_selected(&group_item);
+                            let group_ro_external =
+                                state.is_cad_group_read_only_external(group_name);
+                            let group_has_missing = state.is_tree_item_missing(&group_item);
+
                             lbl_resp.context_menu(|ui| {
+                                if use_bulk_menu {
+                                    show_bulk_selection_context_menu(
+                                        ui,
+                                        &active_sel,
+                                        compute_bulk_selection_flags(state, &active_sel),
+                                        worker_busy,
+                                        &mut open_transfer_selection,
+                                        &mut bulk_delete_items,
+                                        &mut bulk_unload_items,
+                                    );
+                                    return;
+                                }
                                 if ui.button("Import Layer...").clicked() {
                                     action.import_cad_layer_into_group = Some(group_name.clone());
                                     ui.close();
@@ -529,6 +591,38 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
                                 if ui.button("Rename Group...").clicked() {
                                     open_rename_group =
                                         Some((GroupDomain::Cad, group_name.clone()));
+                                    ui.close();
+                                }
+                                ui.separator();
+                                if ui
+                                    .add_enabled(
+                                        !worker_busy && !group_has_missing && !group_ro_external,
+                                        egui::Button::new("Move Group to..."),
+                                    )
+                                    .on_disabled_hover_text(
+                                        "External Read-Only or missing CAD group cannot be moved (use Copy or Unlock)",
+                                    )
+                                    .clicked()
+                                {
+                                    open_group_transfer = Some((
+                                        GroupDomain::Cad,
+                                        LayerTransferMode::Move,
+                                        vec![group_name.clone()],
+                                    ));
+                                    ui.close();
+                                }
+                                if ui
+                                    .add_enabled(
+                                        !worker_busy && !group_has_missing,
+                                        egui::Button::new("Copy Group to..."),
+                                    )
+                                    .clicked()
+                                {
+                                    open_group_transfer = Some((
+                                        GroupDomain::Cad,
+                                        LayerTransferMode::Copy,
+                                        vec![group_name.clone()],
+                                    ));
                                     ui.close();
                                 }
                                 if let Some(ref dgn_path) = group_internal_dgn_path {
@@ -637,10 +731,13 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
                                         continue;
                                     };
                                     let bnd_id = bnd.id.clone();
-                                    let is_sel = matches!(
-                                        &state.selected_tree_item,
-                                        Some(SelectedTreeItem::CadLayer(id)) if id == &bnd_id
-                                    );
+                                    let cad_item = SelectedTreeItem::CadLayer(bnd_id.clone());
+                                    let is_sel = state.selected_tree_items.contains(&cad_item)
+                                        || state.selected_tree_item.as_ref() == Some(&cad_item);
+                                    let use_bulk_menu =
+                                        initial_sel.len() > 1 && initial_sel.contains(&cad_item);
+                                    let mut clicked_cad_row = false;
+                                    let mut right_clicked_cad_row = false;
                                     let can_build = bnd.can_build_surface();
                                     let has_surface = bnd.built_surface_id.is_some();
                                     let is_external = bnd.is_external();
@@ -684,11 +781,24 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
                                                 )
                                                 .on_hover_text(&bnd.name);
                                             if lbl_resp.clicked() {
-                                                state.selected_tree_item = Some(
-                                                    SelectedTreeItem::CadLayer(bnd_id.clone()),
-                                                );
+                                                clicked_cad_row = true;
+                                            }
+                                            if lbl_resp.secondary_clicked() && !is_sel {
+                                                right_clicked_cad_row = true;
                                             }
                                             lbl_resp.context_menu(|ui| {
+                                                if use_bulk_menu {
+                                                    show_bulk_selection_context_menu(
+                                                        ui,
+                                                        &initial_sel,
+                                                        bulk_flags,
+                                                        worker_busy,
+                                                        &mut open_transfer_selection,
+                                                        &mut bulk_delete_items,
+                                                        &mut bulk_unload_items,
+                                                    );
+                                                    return;
+                                                }
                                                 if can_build {
                                                     let tin_lbl = if has_surface {
                                                         "Rebuild TIN Surface..."
@@ -701,10 +811,16 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
                                                     }
                                                     ui.separator();
                                                 }
+                                                let can_move_single = !worker_busy
+                                                    && !is_missing
+                                                    && (!is_external || is_writable);
                                                 if ui
                                                     .add_enabled(
-                                                        !worker_busy && !is_missing,
+                                                        can_move_single,
                                                         egui::Button::new("Move to Group..."),
+                                                    )
+                                                    .on_disabled_hover_text(
+                                                        "External Read-Only or missing layer cannot be moved (use Copy or Unlock)",
                                                     )
                                                     .clicked()
                                                 {
@@ -833,6 +949,16 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
                                             );
                                         });
                                     });
+                                    if clicked_cad_row {
+                                        state.select_tree_item_click(
+                                            cad_item,
+                                            click_ctrl,
+                                            click_shift,
+                                            &ordered_cad_layer_items,
+                                        );
+                                    } else if right_clicked_cad_row {
+                                        state.select_single_tree_item(cad_item);
+                                    }
                                 }
                             });
                         });
@@ -881,10 +1007,8 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
                             .iter()
                             .any(|&i| state.surfaces.get(i).is_some_and(|s| s.visible));
                         let mut group_vis = any_visible;
-                        let group_selected = matches!(
-                            &state.selected_tree_item,
-                            Some(SelectedTreeItem::SurfaceGroup(g)) if g == group_name
-                        );
+                        let group_item = SelectedTreeItem::SurfaceGroup(group_name.clone());
+                        let group_selected = state.is_tree_item_selected(&group_item);
 
                         ui.push_id(("surf_group", group_name), |ui| {
                             let header_id = ui.make_persistent_id((
@@ -933,13 +1057,72 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
                                 group_label_text_x =
                                     lbl_resp.rect.min.x + ui.spacing().button_padding.x;
                                 if lbl_resp.clicked() {
-                                    state.selected_tree_item =
-                                        Some(SelectedTreeItem::SurfaceGroup(group_name.clone()));
+                                    state.select_tree_item_click(
+                                        group_item.clone(),
+                                        click_ctrl,
+                                        click_shift,
+                                        &ordered_surf_group_items,
+                                    );
                                 }
+                                if lbl_resp.secondary_clicked()
+                                    && !state.is_tree_item_selected(&group_item)
+                                {
+                                    state.select_single_tree_item(group_item.clone());
+                                }
+                                let active_sel = state.active_tree_selection();
+                                let use_bulk_menu = active_sel.len() > 1
+                                    && state.is_tree_item_selected(&group_item);
+                                let sfc_group_ro_ext =
+                                    state.is_surface_group_read_only_external(group_name);
+                                let sfc_group_missing = state.is_tree_item_missing(&group_item);
                                 lbl_resp.context_menu(|ui| {
+                                    if use_bulk_menu {
+                                        show_bulk_selection_context_menu(
+                                            ui,
+                                            &active_sel,
+                                            compute_bulk_selection_flags(state, &active_sel),
+                                            worker_busy,
+                                            &mut open_transfer_selection,
+                                            &mut bulk_delete_items,
+                                            &mut bulk_unload_items,
+                                        );
+                                        return;
+                                    }
                                     if ui.button("Rename Group...").clicked() {
                                         open_rename_group =
                                             Some((GroupDomain::Surface, group_name.clone()));
+                                        ui.close();
+                                    }
+                                    ui.separator();
+                                    if ui
+                                        .add_enabled(
+                                            !worker_busy && !sfc_group_missing && !sfc_group_ro_ext,
+                                            egui::Button::new("Move Group to..."),
+                                        )
+                                        .on_disabled_hover_text(
+                                            "External Read-Only or missing surface group cannot be moved (use Copy or Unlock)",
+                                        )
+                                        .clicked()
+                                    {
+                                        open_group_transfer = Some((
+                                            GroupDomain::Surface,
+                                            LayerTransferMode::Move,
+                                            vec![group_name.clone()],
+                                        ));
+                                        ui.close();
+                                    }
+                                    if ui
+                                        .add_enabled(
+                                            !worker_busy && !sfc_group_missing,
+                                            egui::Button::new("Copy Group to..."),
+                                        )
+                                        .clicked()
+                                    {
+                                        open_group_transfer = Some((
+                                            GroupDomain::Surface,
+                                            LayerTransferMode::Copy,
+                                            vec![group_name.clone()],
+                                        ));
                                         ui.close();
                                     }
                                     ui.separator();
@@ -992,10 +1175,13 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
                                     continue;
                                 };
                                 let surf_id = surf.id.clone();
-                                let is_sel = matches!(
-                                    &state.selected_tree_item,
-                                    Some(SelectedTreeItem::Surface(id)) if id == &surf_id
-                                );
+                                let surf_item = SelectedTreeItem::Surface(surf_id.clone());
+                                let is_sel = state.selected_tree_items.contains(&surf_item)
+                                    || state.selected_tree_item.as_ref() == Some(&surf_item);
+                                let use_bulk_menu =
+                                    initial_sel.len() > 1 && initial_sel.contains(&surf_item);
+                                let mut clicked_surf_row = false;
+                                let mut right_clicked_surf_row = false;
                                 let swatch_color = match surf.color_choice {
                                     SurfaceColorChoice::Solid => surf.solid_color,
                                     SurfaceColorChoice::Hypsometric => [0.35, 0.72, 0.65, 1.0],
@@ -1031,14 +1217,34 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
                                             )
                                             .on_hover_text(&hover_text);
                                         if lbl_resp.clicked() {
-                                            state.selected_tree_item =
-                                                Some(SelectedTreeItem::Surface(surf_id.clone()));
+                                            clicked_surf_row = true;
+                                        }
+                                        if lbl_resp.secondary_clicked() && !is_sel {
+                                            right_clicked_surf_row = true;
                                         }
                                         lbl_resp.context_menu(|ui| {
+                                            if use_bulk_menu {
+                                                show_bulk_selection_context_menu(
+                                                    ui,
+                                                    &initial_sel,
+                                                    bulk_flags,
+                                                    worker_busy,
+                                                    &mut open_transfer_selection,
+                                                    &mut bulk_delete_items,
+                                                    &mut bulk_unload_items,
+                                                );
+                                                return;
+                                            }
+                                            let can_move_single = !worker_busy
+                                                && !is_missing
+                                                && (!is_external || is_writable);
                                             if ui
                                                 .add_enabled(
-                                                    !worker_busy && !is_missing,
+                                                    can_move_single,
                                                     egui::Button::new("Move to Group..."),
+                                                )
+                                                .on_disabled_hover_text(
+                                                    "External Read-Only or missing surface cannot be moved (use Copy or Unlock)",
                                                 )
                                                 .clicked()
                                             {
@@ -1138,6 +1344,16 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
                                         );
                                     });
                                 });
+                                if clicked_surf_row {
+                                    state.select_tree_item_click(
+                                        surf_item,
+                                        click_ctrl,
+                                        click_shift,
+                                        &ordered_surf_items,
+                                    );
+                                } else if right_clicked_surf_row {
+                                    state.select_single_tree_item(surf_item);
+                                }
                             }
                             });
                             });
@@ -1219,13 +1435,81 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
                 .map(|s| (s.id.clone(), s.name.clone()))
                 .collect();
 
+            let active_selection = state.active_tree_selection();
             let selected = state.selected_tree_item.clone();
             egui::ScrollArea::both()
         .id_salt("layer_properties_scroll")
         .max_height(lower_content_h)
         .min_scrolled_height(lower_content_h)
         .auto_shrink([false, false])
-        .show(ui, |ui| match selected {
+        .show(ui, |ui| {
+            if active_selection.len() > 1 {
+                let kind = active_selection[0].kind();
+                let count = active_selection.len();
+                let sel_flags = compute_bulk_selection_flags(state, &active_selection);
+                let mut clear_sel = false;
+
+                ui.group(|ui| {
+                    ui.strong(format!("{count} {} selected", kind.plural_label()));
+                    if sel_flags.any_ro_external {
+                        ui.small(
+                            RichText::new(
+                                "Contains [External] Read-Only item(s): Move & Delete blocked (use Copy or Unload).",
+                            )
+                            .color(Color32::from_rgb(240, 185, 75)),
+                        );
+                    }
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .add_enabled(
+                                !worker_busy
+                                    && !sel_flags.any_missing
+                                    && !sel_flags.any_ro_external,
+                                egui::Button::new("Move to Group...").small(),
+                            )
+                            .clicked()
+                        {
+                            open_transfer_selection = Some(LayerTransferMode::Move);
+                        }
+                        if ui
+                            .add_enabled(
+                                !worker_busy && !sel_flags.any_missing,
+                                egui::Button::new("Copy to Group...").small(),
+                            )
+                            .clicked()
+                        {
+                            open_transfer_selection = Some(LayerTransferMode::Copy);
+                        }
+                        if !sel_flags.any_ro_external {
+                            let del_lbl = if sel_flags.any_disk_deletable {
+                                "Delete..."
+                            } else {
+                                "Delete"
+                            };
+                            if ui
+                                .add_enabled(!worker_busy, egui::Button::new(del_lbl).small())
+                                .clicked()
+                            {
+                                bulk_delete_items = Some(active_selection.clone());
+                            }
+                        } else if ui
+                            .add_enabled(!worker_busy, egui::Button::new("Unload Selected").small())
+                            .clicked()
+                        {
+                            bulk_unload_items = Some(active_selection.clone());
+                        }
+                        if ui.small_button("Clear Selection").clicked() {
+                            clear_sel = true;
+                        }
+                    });
+                });
+                if clear_sel {
+                    state.clear_tree_selection();
+                }
+                return;
+            }
+            match selected {
             None => {
                 ui.weak("Select a CAD layer or Surface above to inspect its properties.");
             }
@@ -1862,6 +2146,7 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
                     ui.weak("Selected surface is no longer loaded.");
                 }
             }
+        }
         });
         }
         LowerPaneTab::Display => {
@@ -1901,13 +2186,12 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
                                 continue;
                             };
                             let name_owned = name.to_string();
-                            let is_sel = match &state.selected_tree_item {
-                                Some(SelectedTreeItem::Surface(id)) => is_surface && id == layer_id,
-                                Some(SelectedTreeItem::CadLayer(id)) => {
-                                    !is_surface && id == layer_id
-                                }
-                                _ => false,
+                            let disp_item = if is_surface {
+                                SelectedTreeItem::Surface(layer_id.clone())
+                            } else {
+                                SelectedTreeItem::CadLayer(layer_id.clone())
                             };
+                            let is_sel = state.is_tree_item_selected(&disp_item);
 
                             ui.push_id(layer_id, |ui| {
                                 ui.horizontal(|ui| {
@@ -1955,11 +2239,7 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
                                         .on_hover_text(&name_owned)
                                         .clicked()
                                     {
-                                        state.selected_tree_item = Some(if is_surface {
-                                            SelectedTreeItem::Surface(layer_id.clone())
-                                        } else {
-                                            SelectedTreeItem::CadLayer(layer_id.clone())
-                                        });
+                                        state.select_single_tree_item(disp_item);
                                     }
                                 });
                             });
@@ -2090,6 +2370,30 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
         }
     }
 
+    if let Some((domain, mode, groups)) = open_group_transfer {
+        if let Err(err) = state.open_group_transfer_dialog_batch(domain, mode, &groups) {
+            state.last_error = Some(err.to_string());
+        }
+    }
+
+    if let Some(mode) = open_transfer_selection {
+        if let Err(err) = state.open_transfer_dialog_for_selection(mode) {
+            state.last_error = Some(err.to_string());
+        }
+    }
+
+    if let Some(items) = bulk_delete_items {
+        if let Err(err) = state.request_delete_tree_items(&items) {
+            state.last_error = Some(err.to_string());
+        }
+    }
+
+    if let Some(items) = bulk_unload_items {
+        if let Err(err) = state.unload_tree_items_batch(&items) {
+            state.last_error = Some(err.to_string());
+        }
+    }
+
     if let Some(target) = adopt_external_target {
         if let Err(err) = state.open_adopt_asset_modal(target) {
             state.last_error = Some(err.to_string());
@@ -2120,4 +2424,112 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
     }
 
     action
+}
+
+#[derive(Debug, Clone, Copy)]
+struct BulkSelectionFlags {
+    any_ro_external: bool,
+    any_missing: bool,
+    any_disk_deletable: bool,
+}
+
+fn compute_bulk_selection_flags(
+    state: &AppState,
+    selection: &[SelectedTreeItem],
+) -> BulkSelectionFlags {
+    BulkSelectionFlags {
+        any_ro_external: selection
+            .iter()
+            .any(|it| state.is_tree_item_read_only_external(it)),
+        any_missing: selection.iter().any(|it| state.is_tree_item_missing(it)),
+        any_disk_deletable: selection
+            .iter()
+            .any(|it| state.is_tree_item_disk_deletable(it)),
+    }
+}
+
+fn show_bulk_selection_context_menu(
+    ui: &mut egui::Ui,
+    selection: &[SelectedTreeItem],
+    flags: BulkSelectionFlags,
+    worker_busy: bool,
+    open_transfer_selection: &mut Option<LayerTransferMode>,
+    bulk_delete_items: &mut Option<Vec<SelectedTreeItem>>,
+    bulk_unload_items: &mut Option<Vec<SelectedTreeItem>>,
+) {
+    let Some(first) = selection.first() else {
+        return;
+    };
+    let count = selection.len();
+    let kind = first.kind().plural_label();
+    ui.strong(format!("{count} {kind} selected"));
+    ui.separator();
+
+    if ui
+        .add_enabled(
+            !worker_busy && !flags.any_missing && !flags.any_ro_external,
+            egui::Button::new(format!("Move {count} {kind} to Group...")),
+        )
+        .on_disabled_hover_text(
+            "Cannot move selection containing [External] Read-Only or missing item(s) (use Copy or Unlock)",
+        )
+        .clicked()
+    {
+        *open_transfer_selection = Some(LayerTransferMode::Move);
+        ui.close();
+    }
+    if ui
+        .add_enabled(
+            !worker_busy && !flags.any_missing,
+            egui::Button::new(format!("Copy {count} {kind} to Group...")),
+        )
+        .clicked()
+    {
+        *open_transfer_selection = Some(LayerTransferMode::Copy);
+        ui.close();
+    }
+    ui.separator();
+
+    if flags.any_ro_external {
+        ui.add_enabled(
+            false,
+            egui::Button::new(format!("Delete {count} {kind}... (Read-Only)")),
+        )
+        .on_disabled_hover_text(
+            "Selection contains [External] Read-Only item(s); external files are never deleted",
+        );
+        if ui
+            .add_enabled(
+                !worker_busy,
+                egui::Button::new(format!("Unload {count} {kind}")),
+            )
+            .on_hover_text("Unload from Layer Tree only (external files are never deleted)")
+            .clicked()
+        {
+            *bulk_unload_items = Some(selection.to_vec());
+            ui.close();
+        }
+    } else if flags.any_disk_deletable {
+        if ui
+            .add_enabled(
+                !worker_busy,
+                egui::Button::new(format!("Delete {count} {kind}...")),
+            )
+            .on_hover_text("Delete selected internal project items from disk")
+            .clicked()
+        {
+            *bulk_delete_items = Some(selection.to_vec());
+            ui.close();
+        }
+    } else if ui
+        .add_enabled(
+            !worker_busy,
+            egui::Button::new(format!("Delete {count} {kind}")),
+        )
+        .on_hover_text("Remove selected items from Layer Tree and release VRAM")
+        .clicked()
+    {
+        *bulk_delete_items = Some(selection.to_vec());
+        ui.close();
+    }
 }
