@@ -73,4 +73,8 @@ pub use section::{
     SectionProfileSegment, SectionSample, SurfaceSectionInput, SurfaceSectionProfile,
 };
 pub use tin::{canonical_edge, TinMesh};
-pub use volume::{compute_tin_volume, TinVolumeResult, COPLANAR_DZ_EPS};
+pub use volume::{
+    compute_tin_volume, compute_tin_volume_overlap_pair, compute_tin_volume_overlaps,
+    TinVolumeOverlapPair, TinVolumeOverlapSummary, TinVolumeOverlapTotal, TinVolumeResult,
+    COPLANAR_DZ_EPS,
+};

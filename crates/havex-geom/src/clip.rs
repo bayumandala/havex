@@ -361,13 +361,81 @@ pub(crate) struct UnionBoundaryTriangulation {
     pub(crate) polygons_local: Vec<(Vec<Vec2>, Vec<Vec<Vec2>>, Aabb2)>,
 }
 
-/// Triangulate the exact 2D geometric union of one or more `BoundaryPolygon`s into pairwise-disjoint
-/// CCW triangles in a shared `LocalFrame`.
-///
-/// Prevents double-counting when a boundary layer contains overlapping, nested, or duplicate polygons.
-pub(crate) fn triangulate_boundaries_union_local(
-    boundaries: &[BoundaryPolygon],
-) -> Result<UnionBoundaryTriangulation, GeomError> {
+/// Single triangle in the planar arrangement of overlapping boundary polygons,
+/// tagged with the sorted 0-based indices of all polygons containing its interior (`len >= 2`).
+pub(crate) struct OverlapArrangementTriangle {
+    pub(crate) world_tri: [Vec2; 3],
+    pub(crate) area_m2: f64,
+    pub(crate) members: Vec<usize>,
+}
+
+/// Planar arrangement triangulation restricted to regions covered by 2 or more boundary polygons.
+pub(crate) struct OverlapArrangement {
+    pub(crate) triangles: Vec<OverlapArrangementTriangle>,
+    pub(crate) aabb: Option<Aabb2>,
+}
+
+struct CleanedBoundary {
+    exterior: Vec<Vec2>,
+    holes: Vec<Vec<Vec2>>,
+    aabb: Aabb2,
+}
+
+struct BoundaryArrangementCdt {
+    frame: LocalFrame,
+    cdt: TinMesh,
+    union_aabb: Aabb2,
+    polygons_local: Vec<(Vec<Vec2>, Vec<Vec<Vec2>>, Aabb2)>,
+}
+
+fn clean_boundary_polygon(boundary: &BoundaryPolygon) -> Result<CleanedBoundary, GeomError> {
+    let mut exterior = clean_ring(&boundary.exterior, "exterior")?;
+    let local_frame = compute_ring_frame(&exterior)?;
+    let ext_area = signed_ring_area_local(&exterior, local_frame);
+    if ext_area.abs() <= 1e-12 {
+        return Err(GeomError::InvalidBoundaryPolygon(
+            "exterior ring has zero area".to_string(),
+        ));
+    }
+    if ext_area < 0.0 {
+        exterior.reverse();
+    }
+
+    let mut holes: Vec<Vec<Vec2>> = Vec::with_capacity(boundary.holes.len());
+    for (hi, hole) in boundary.holes.iter().enumerate() {
+        let mut cleaned = clean_ring(hole, &format!("hole[{hi}]"))?;
+        let h_area = signed_ring_area_local(&cleaned, local_frame);
+        if h_area.abs() <= 1e-12 {
+            return Err(GeomError::InvalidBoundaryPolygon(format!(
+                "hole[{hi}] has zero area"
+            )));
+        }
+        if h_area > 0.0 {
+            cleaned.reverse();
+        }
+        holes.push(cleaned);
+    }
+
+    let aabb = Aabb2::from_points(&exterior).ok_or_else(|| {
+        GeomError::InvalidBoundaryPolygon("could not compute exterior AABB".to_string())
+    })?;
+
+    Ok(CleanedBoundary {
+        exterior,
+        holes,
+        aabb,
+    })
+}
+
+/// Validate a single `BoundaryPolygon` using the same finite-coordinate, deduplication,
+/// and non-zero-area checks as union triangulation.
+pub(crate) fn validate_boundary_polygon(boundary: &BoundaryPolygon) -> Result<(), GeomError> {
+    clean_boundary_polygon(boundary).map(|_| ())
+}
+
+fn build_boundary_arrangement_cdt(
+    boundaries: &[&BoundaryPolygon],
+) -> Result<BoundaryArrangementCdt, GeomError> {
     if boundaries.is_empty() {
         return Err(GeomError::InvalidBoundaryPolygon(
             "at least one boundary polygon is required".to_string(),
@@ -381,50 +449,21 @@ pub(crate) fn triangulate_boundaries_union_local(
     let mut pt_count = 0usize;
 
     for boundary in boundaries {
-        let mut exterior = clean_ring(&boundary.exterior, "exterior")?;
-        let local_frame = compute_ring_frame(&exterior)?;
-        let ext_area = signed_ring_area_local(&exterior, local_frame);
-        if ext_area.abs() <= 1e-12 {
-            return Err(GeomError::InvalidBoundaryPolygon(
-                "exterior ring has zero area".to_string(),
-            ));
-        }
-        if ext_area < 0.0 {
-            exterior.reverse();
-        }
-
-        let mut holes: Vec<Vec<Vec2>> = Vec::with_capacity(boundary.holes.len());
-        for (hi, hole) in boundary.holes.iter().enumerate() {
-            let mut cleaned = clean_ring(hole, &format!("hole[{hi}]"))?;
-            let h_area = signed_ring_area_local(&cleaned, local_frame);
-            if h_area.abs() <= 1e-12 {
-                return Err(GeomError::InvalidBoundaryPolygon(format!(
-                    "hole[{hi}] has zero area"
-                )));
-            }
-            if h_area > 0.0 {
-                cleaned.reverse();
-            }
-            holes.push(cleaned);
-        }
-
-        let b_bb = Aabb2::from_points(&exterior).ok_or_else(|| {
-            GeomError::InvalidBoundaryPolygon("could not compute exterior AABB".to_string())
-        })?;
+        let cleaned = clean_boundary_polygon(boundary)?;
         union_aabb = Some(match union_aabb {
-            None => b_bb,
+            None => cleaned.aabb,
             Some(mut u) => {
-                u.expand_aabb(b_bb);
+                u.expand_aabb(cleaned.aabb);
                 u
             }
         });
 
-        for &p in &exterior {
+        for &p in &cleaned.exterior {
             sx += p.x;
             sy += p.y;
             pt_count += 1;
         }
-        cleaned_world.push((exterior, holes));
+        cleaned_world.push((cleaned.exterior, cleaned.holes));
     }
 
     let union_aabb = union_aabb.ok_or_else(|| {
@@ -501,14 +540,32 @@ pub(crate) fn triangulate_boundaries_union_local(
     let planar_edges = split_crossing_edges_local(&mut pts_3d, &edges);
     let cdt = build_cdt(&pts_3d, &planar_edges, 1e-14)?;
 
-    let mut triangles_local = Vec::with_capacity(cdt.triangles.len());
+    Ok(BoundaryArrangementCdt {
+        frame,
+        cdt,
+        union_aabb,
+        polygons_local,
+    })
+}
+
+/// Triangulate the exact 2D geometric union of one or more `BoundaryPolygon`s into pairwise-disjoint
+/// CCW triangles in a shared `LocalFrame`.
+///
+/// Prevents double-counting when a boundary layer contains overlapping, nested, or duplicate polygons.
+pub(crate) fn triangulate_boundaries_union_local(
+    boundaries: &[BoundaryPolygon],
+) -> Result<UnionBoundaryTriangulation, GeomError> {
+    let refs: Vec<&BoundaryPolygon> = boundaries.iter().collect();
+    let arr = build_boundary_arrangement_cdt(&refs)?;
+
+    let mut triangles_local = Vec::with_capacity(arr.cdt.triangles.len());
     let mut area_sum = 0.0;
     let mut area_comp = 0.0;
-    for &[i0, i1, i2] in &cdt.triangles {
+    for &[i0, i1, i2] in &arr.cdt.triangles {
         let (Some(a), Some(b), Some(c)) = (
-            cdt.vertex_vec3(i0),
-            cdt.vertex_vec3(i1),
-            cdt.vertex_vec3(i2),
+            arr.cdt.vertex_vec3(i0),
+            arr.cdt.vertex_vec3(i1),
+            arr.cdt.vertex_vec3(i2),
         ) else {
             continue;
         };
@@ -516,7 +573,7 @@ pub(crate) fn triangulate_boundaries_union_local(
         let b2 = b.xy();
         let c2 = c.xy();
         let centroid = Vec2::new((a2.x + b2.x + c2.x) / 3.0, (a2.y + b2.y + c2.y) / 3.0);
-        let inside_union = polygons_local.iter().any(|(ext_l, holes_l, bb_l)| {
+        let inside_union = arr.polygons_local.iter().any(|(ext_l, holes_l, bb_l)| {
             bb_l.contains_point(centroid)
                 && point_in_ring_raycast(centroid, ext_l)
                 && !holes_l.iter().any(|h| point_in_ring_raycast(centroid, h))
@@ -542,11 +599,87 @@ pub(crate) fn triangulate_boundaries_union_local(
     }
 
     Ok(UnionBoundaryTriangulation {
-        frame,
+        frame: arr.frame,
         triangles_local,
-        union_aabb,
+        union_aabb: arr.union_aabb,
         total_area_m2: area_sum + area_comp,
-        polygons_local,
+        polygons_local: arr.polygons_local,
+    })
+}
+
+/// Triangulate the exact 2D overlap regions (`multiplicity >= 2`) of two or more `BoundaryPolygon`s
+/// in a shared `LocalFrame`.
+///
+/// Each returned triangle is strictly interior to every polygon listed in `members` (sorted ascending)
+/// and strictly exterior to all other polygons, enabling exact pairwise intersection (`A ∩ B`) and
+/// exact `Sum(per-polygon) - Union` weighting (`weight = members.len() - 1`) without double-counting.
+pub(crate) fn triangulate_boundaries_overlaps_local(
+    boundaries: &[&BoundaryPolygon],
+) -> Result<OverlapArrangement, GeomError> {
+    if boundaries.len() < 2 {
+        for boundary in boundaries {
+            validate_boundary_polygon(boundary)?;
+        }
+        return Ok(OverlapArrangement {
+            triangles: Vec::new(),
+            aabb: None,
+        });
+    }
+
+    let arr = build_boundary_arrangement_cdt(boundaries)?;
+    let mut triangles = Vec::new();
+    let mut overlap_aabb: Option<Aabb2> = None;
+
+    for &[i0, i1, i2] in &arr.cdt.triangles {
+        let (Some(a), Some(b), Some(c)) = (
+            arr.cdt.vertex_vec3(i0),
+            arr.cdt.vertex_vec3(i1),
+            arr.cdt.vertex_vec3(i2),
+        ) else {
+            continue;
+        };
+        let a2 = a.xy();
+        let b2 = b.xy();
+        let c2 = c.xy();
+        let tri_area = 0.5 * orient2d_raw(a2, b2, c2).abs();
+        if tri_area <= 1e-14 {
+            continue;
+        }
+        let centroid = Vec2::new((a2.x + b2.x + c2.x) / 3.0, (a2.y + b2.y + c2.y) / 3.0);
+
+        let mut members = Vec::new();
+        for (poly_idx, (ext_l, holes_l, bb_l)) in arr.polygons_local.iter().enumerate() {
+            if bb_l.contains_point(centroid)
+                && point_in_ring_raycast(centroid, ext_l)
+                && !holes_l.iter().any(|h| point_in_ring_raycast(centroid, h))
+            {
+                members.push(poly_idx);
+            }
+        }
+
+        if members.len() >= 2 {
+            let wa = arr.frame.to_world_2d(a2);
+            let wb = arr.frame.to_world_2d(b2);
+            let wc = arr.frame.to_world_2d(c2);
+            let tri_bb = triangle_aabb2(wa, wb, wc);
+            overlap_aabb = Some(match overlap_aabb {
+                None => tri_bb,
+                Some(mut bb) => {
+                    bb.expand_aabb(tri_bb);
+                    bb
+                }
+            });
+            triangles.push(OverlapArrangementTriangle {
+                world_tri: [wa, wb, wc],
+                area_m2: tri_area,
+                members,
+            });
+        }
+    }
+
+    Ok(OverlapArrangement {
+        triangles,
+        aabb: overlap_aabb,
     })
 }
 
