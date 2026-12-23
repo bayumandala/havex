@@ -9,7 +9,6 @@ pub mod project;
 pub mod recipe;
 pub mod reports;
 pub mod settings;
-pub mod traits;
 
 pub use benchmark::{
     evaluate_metric, evaluate_optional_metric, BenchmarkCaseInputs, BenchmarkCaseKind,
@@ -20,7 +19,7 @@ pub use benchmark::{
 pub use gps_calibration::{
     GeoRefCalibration, GpsPresetEntry, GpsPresetStore, GPS_PRESET_STORE_SCHEMA_VERSION,
 };
-pub use layer::{BoundaryLayer, LayerKind, LayerMeta, SurfaceLayer};
+pub use layer::{BoundaryLayer, LayerKind, LayerMeta};
 pub use multi_seam::{MultiSeamConfig, OverdigConfig, SeamSpec};
 pub use plan_review::{
     CustomOverlaySpec, DzClassMetrics, FillInDesignMetrics, FillOutOfDesignMetrics, HotspotRecord,
@@ -31,10 +30,9 @@ pub use project::{
     AssetOrigin, CrsInfo, ExternalLinkMeta, ExternalLinkStatus, Project, ProjectMode,
 };
 pub use recipe::{
-    BenchmarkRecipe, BoundarySelection, ContourConfig, ContourRecipe, EdgeLengthMode,
-    LayerAuditRecipe, MultiSeamSrRecipe, OverdigRecipe, SanitizeConfig, SanitizeRecipe,
-    SectionLineConfig, TinBuildConfig, TinBuildRecipe, VolumeConfig, VolumeRecipe,
-    ZAggregationRule,
+    BoundarySelection, ContourConfig, ContourRecipe, EdgeLengthMode, LayerAuditRecipe,
+    MultiSeamSrRecipe, OverdigRecipe, SanitizeConfig, SanitizeRecipe, SectionLineConfig,
+    TinBuildConfig, TinBuildRecipe, VolumeConfig, VolumeRecipe, ZAggregationRule,
 };
 pub use reports::{
     format_sr, ContourSummary, EngineeringWarning, GridSanitySummary, MultiSeamSrBlockReport,
@@ -44,8 +42,7 @@ pub use reports::{
 pub use settings::{
     AreaUnit, AxisLabelConvention, CsvDelimiter, DefaultContourDxfMode, DefaultSectionDxfMode,
     ExportConventions, LengthUnit, MassUnit, MiningDefaults, ProjectInfoSettings, ProjectSettings,
-    SlopeFormat, UnitSettings, VolumeUnit, COMMON_UTM_PRESETS, CUBIC_METERS_PER_CUBIC_YARD,
-    METERS_PER_FOOT, METRIC_TONS_PER_SHORT_TON, SQ_METERS_PER_ACRE, SQ_METERS_PER_HECTARE,
-    SQ_METERS_PER_SQ_FOOT,
+    SlopeFormat, UnitSettings, ViewportBackground, ViewportProjection, VolumeUnit,
+    COMMON_UTM_PRESETS, CUBIC_METERS_PER_CUBIC_YARD, METERS_PER_FOOT, METRIC_TONS_PER_SHORT_TON,
+    SQ_METERS_PER_ACRE, SQ_METERS_PER_HECTARE, SQ_METERS_PER_SQ_FOOT,
 };
-pub use traits::{ElevationField, SlicePoint, Sliceable, SpatialLayer};

@@ -27,8 +27,8 @@ use havex_io::{
     exclude_boundary_polylines_from_raw, export_havvr_2d_zip, export_havvr_3d_zip,
     export_plan_review_zip, extract_boundary_features_with_mode, index_dgn_file,
     inspect_hvxgrp_file, list_project_workspace_entries, load_project, read_ascii_file,
-    read_dgn_file, read_dxf_file, resolve_asset_path, safe_write_bytes_with_backup,
-    sanitize_raw_data, save_project, upsert_surfaces_into_hvxsfc,
+    read_dgn_file, read_dxf_file, resolve_asset_path, restore_from_trash,
+    safe_write_bytes_with_backup, sanitize_raw_data, save_project, upsert_surfaces_into_hvxsfc,
     write_batch_sections_csv_with_options, write_batch_sections_dxf, write_contours_dxf_with_mode,
     write_multi_seam_sr_csv_with_options, write_overdig_report_csv_with_options,
     write_section_csv_with_options, write_section_dxf, write_tin_dxf_3dface_with_breaklines,
@@ -37,8 +37,8 @@ use havex_io::{
     FileFingerprint, Havvr2dExportInput, Havvr2dLayerSpec, Havvr3dExportInput, Havvr3dSurfaceInput,
     HavvrPackageExportResult, HvxGrpIndex, HvxSfcIndex, HvxSfcSurfaceEntry, HvxSfcSurfaceInput,
     IoError, PlanReviewExportInput, PlanReviewExportResult, ProjectBundle, ProjectFsEntry,
-    ProjectOpenKind, RawImportData, SafeWriteOptions, SectionDxfOptions, SurfaceConflictPolicy,
-    DEFAULT_MAX_BACKUPS,
+    ProjectOpenKind, RawImportData, RestoreOutcome, SafeWriteOptions, SectionDxfOptions,
+    SurfaceConflictPolicy, DEFAULT_MAX_BACKUPS,
 };
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -698,6 +698,32 @@ pub enum JobRequest {
         surfaces: Vec<Havvr3dSurfacePayload>,
         geo_ref: Option<GeoRefCalibration>,
     },
+    /// Restore a large entry from Project Trash (`.havex/trash/`) off the UI thread.
+    RestoreFromTrash {
+        project_root: PathBuf,
+        trash_id: String,
+        safe_opts: SafeWriteOptions,
+    },
+}
+
+impl JobRequest {
+    /// Returns `true` if this job writes, renames, or deletes files on disk and therefore
+    /// must never be dropped/raced by a subsequent `WorkerManager::submit`.
+    pub const fn is_disk_mutating(&self) -> bool {
+        matches!(
+            self,
+            Self::SaveProject { .. }
+                | Self::SaveDesignBytes { .. }
+                | Self::BuildAndSaveSurface { .. }
+                | Self::AdoptExternalAsset { .. }
+                | Self::ConvertProjectDgnToHvxgrp { .. }
+                | Self::ExportFile { .. }
+                | Self::ExportPlanReviewZip { .. }
+                | Self::ExportHavvr2dZip { .. }
+                | Self::ExportHavvr3dZip { .. }
+                | Self::RestoreFromTrash { .. }
+        )
+    }
 }
 
 /// Source input payload for [`JobRequest::BuildAndSaveSurface`].
@@ -895,6 +921,10 @@ pub enum JobResult {
         result: HavvrPackageExportResult,
         elapsed_ms: f64,
     },
+    TrashRestored {
+        outcome: RestoreOutcome,
+        elapsed_ms: f64,
+    },
 }
 
 /// Terminal outcome emitted when a background job finishes, cancels, or errors.
@@ -918,16 +948,18 @@ pub struct ActiveJobStatus {
 /// Handle to a running background job with cooperative cancellation.
 struct RunningJob {
     job_id: u64,
+    disk_mutating: bool,
     cancel_token: Arc<AtomicBool>,
     progress_rx: mpsc::Receiver<JobProgress>,
     outcome_rx: mpsc::Receiver<JobOutcome>,
 }
 
-/// Manages background jobs executed on the `rayon` thread pool with non-blocking polling
-/// and cooperative `AtomicBool` cancellation.
+/// Manages background jobs executed on the `rayon` thread pool with non-blocking polling,
+/// cooperative `AtomicBool` cancellation, and serialization of disk-mutating jobs.
 pub struct WorkerManager {
     next_job_id: u64,
     running: Option<RunningJob>,
+    queued: std::collections::VecDeque<(String, JobRequest)>,
 }
 
 impl Default for WorkerManager {
@@ -941,13 +973,14 @@ impl WorkerManager {
         Self {
             next_job_id: 1,
             running: None,
+            queued: std::collections::VecDeque::new(),
         }
     }
 
-    /// Returns `true` if a background job is currently running.
+    /// Returns `true` if a background job is currently running or queued.
     #[inline]
     pub fn is_busy(&self) -> bool {
-        self.running.is_some()
+        self.running.is_some() || !self.queued.is_empty()
     }
 
     /// Request cooperative cancellation of the currently active job, if any.
@@ -961,24 +994,16 @@ impl WorkerManager {
         }
     }
 
-    /// Dispatch a [`JobRequest`] onto the `rayon` global thread pool.
-    ///
-    /// If another job is already running, its cancel token is signaled first before replacing
-    /// the active handle so the UI never deadlocks waiting for a stale job.
-    pub fn submit(&mut self, label: impl Into<String>, request: JobRequest) -> ActiveJobStatus {
-        if let Some(prev) = self.running.take() {
-            prev.cancel_token.store(true, Ordering::SeqCst);
-        }
-
+    fn spawn_job(&mut self, label: String, request: JobRequest) -> ActiveJobStatus {
         let job_id = self.next_job_id;
         self.next_job_id = self.next_job_id.wrapping_add(1).max(1);
+        let disk_mutating = request.is_disk_mutating();
 
         let cancel_token = Arc::new(AtomicBool::new(false));
         let (progress_tx, progress_rx) = mpsc::channel();
         let (outcome_tx, outcome_rx) = mpsc::channel();
 
         let token_clone = Arc::clone(&cancel_token);
-        let label_str = label.into();
 
         rayon::spawn(move || {
             let outcome = execute_job(job_id, request, &token_clone, &progress_tx);
@@ -987,6 +1012,7 @@ impl WorkerManager {
 
         self.running = Some(RunningJob {
             job_id,
+            disk_mutating,
             cancel_token,
             progress_rx,
             outcome_rx,
@@ -994,12 +1020,40 @@ impl WorkerManager {
 
         ActiveJobStatus {
             job_id,
-            label: label_str,
+            label,
             fraction: 0.0,
             stage: "Queued".to_string(),
             message: "Starting background worker...".to_string(),
             cancel_requested: false,
         }
+    }
+
+    /// Dispatch a [`JobRequest`] onto the `rayon` global thread pool.
+    ///
+    /// If a disk-mutating job is currently running, the new request is queued so the in-flight
+    /// write/convert finishes safely without file races or dropped outcomes. Otherwise, an active
+    /// compute/read job is cooperatively cancelled before starting the new one.
+    pub fn submit(&mut self, label: impl Into<String>, request: JobRequest) -> ActiveJobStatus {
+        let label_str = label.into();
+        if let Some(ref prev) = self.running {
+            if prev.disk_mutating {
+                let queued_id = self.next_job_id;
+                self.queued.push_back((label_str.clone(), request));
+                return ActiveJobStatus {
+                    job_id: queued_id,
+                    label: label_str,
+                    fraction: 0.0,
+                    stage: "Queued".to_string(),
+                    message: "Waiting for active file operation to finish...".to_string(),
+                    cancel_requested: false,
+                };
+            }
+        }
+        if let Some(prev) = self.running.take() {
+            prev.cancel_token.store(true, Ordering::SeqCst);
+        }
+
+        self.spawn_job(label_str, request)
     }
 
     /// Spawn a custom cancellable closure on the `rayon` thread pool (useful for deterministic
@@ -1029,6 +1083,7 @@ impl WorkerManager {
 
         self.running = Some(RunningJob {
             job_id,
+            disk_mutating: false,
             cancel_token,
             progress_rx,
             outcome_rx,
@@ -1047,6 +1102,9 @@ impl WorkerManager {
     /// Non-blocking poll for progress updates and terminal job outcome.
     pub fn poll(&mut self) -> (Vec<JobProgress>, Option<JobOutcome>) {
         let Some(ref job) = self.running else {
+            if let Some((label, req)) = self.queued.pop_front() {
+                let _ = self.spawn_job(label, req);
+            }
             return (Vec::new(), None);
         };
 
@@ -1066,6 +1124,9 @@ impl WorkerManager {
 
         if outcome.is_some() {
             self.running = None;
+            if let Some((label, req)) = self.queued.pop_front() {
+                let _ = self.spawn_job(label, req);
+            }
         }
 
         (updates, outcome)
@@ -2969,6 +3030,49 @@ fn execute_job(
                 job_id,
                 result: Box::new(JobResult::Havvr3dExportDone {
                     result: res,
+                    elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+                }),
+            }
+        }
+        JobRequest::RestoreFromTrash {
+            project_root,
+            trash_id,
+            safe_opts,
+        } => {
+            // Cooperative cancel is checked strictly BEFORE mutating disk / removing trash.
+            if is_cancelled(cancel) {
+                return JobOutcome::Cancelled {
+                    job_id,
+                    stage: "Restore from Trash".to_string(),
+                };
+            }
+            send_progress(
+                progress_tx,
+                job_id,
+                0.25,
+                "Restoring from Trash",
+                format!("Restoring '{trash_id}' from Project Trash..."),
+            );
+            let outcome = match restore_from_trash(&project_root, &trash_id, &safe_opts) {
+                Ok(o) => o,
+                Err(e) => {
+                    return JobOutcome::Failed {
+                        job_id,
+                        error: e.to_string(),
+                    };
+                }
+            };
+            send_progress(
+                progress_tx,
+                job_id,
+                1.0,
+                "Complete",
+                format!("Restored '{}'.", outcome.final_name),
+            );
+            JobOutcome::Completed {
+                job_id,
+                result: Box::new(JobResult::TrashRestored {
+                    outcome,
                     elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
                 }),
             }

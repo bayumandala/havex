@@ -38,7 +38,8 @@ fn vs_main(in: VertexInput) -> VertexOutput {
     let world_rtc = in.position_rtc + material.chunk_offset_rtc.xyz;
     var clip = camera.view_proj * vec4<f32>(world_rtc, 1.0);
     // Reverse-Z micro depth bias (near=1.0, far=0.0): breaks coplanar TIN ties per display order.
-    clip.z = clip.z + material.chunk_offset_rtc.w * clip.w;
+    // `camera.eye_rtc.w` scales the bias for linear Orthographic depth so offsets stay ~mm.
+    clip.z = clip.z + material.chunk_offset_rtc.w * camera.eye_rtc.w * clip.w;
     out.clip_position = clip;
     out.world_rtc = world_rtc;
     out.smooth_normal = in.normal.xyz;

@@ -292,7 +292,7 @@ pub(crate) fn show_boundary_calc_section(
             );
         } else {
             ui.add_space(4.0);
-            let name_width = (ui.available_width() - 120.0).max(220.0);
+            let name_width = (ui.available_width() - 180.0).max(110.0);
             Grid::new(format!("vol_bnd_list_{tab_tag}"))
                 .num_columns(3)
                 .striped(true)
@@ -318,8 +318,10 @@ pub(crate) fn show_boundary_calc_section(
                         };
                         ui.monospace(id_label);
                         ui.add(
+                            // Use min_size so egui::Grid expands the Name column beyond the header label width.
                             egui::TextEdit::singleline(&mut entry.name)
                                 .desired_width(name_width)
+                                .min_size(egui::vec2(name_width, 0.0))
                                 .hint_text("Polygon name"),
                         );
                         if ui.small_button("x").clicked() {

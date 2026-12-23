@@ -154,16 +154,6 @@ pub struct OverdigRecipe {
     pub config: OverdigConfig,
 }
 
-/// Audit recipe tracking how a `BenchmarkSuiteReport` was executed.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BenchmarkRecipe {
-    pub manifest_path: String,
-    pub executed_at_unix: u64,
-    pub filter: Option<String>,
-    pub check_determinism: bool,
-    pub strict: bool,
-}
-
 /// Deterministic parameters for extracting vector elevation contours from a TIN surface.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ContourConfig {

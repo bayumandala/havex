@@ -640,3 +640,25 @@ fn point_lod_prefix_draws_full_close_and_decimates_far_with_zero_extra_memory() 
     assert!(far_count < total);
     assert!(far_count as usize >= havex_render::POINT_LOD_MIN_COUNT);
 }
+
+#[test]
+fn orthographic_depth_bias_scales_to_physical_centimeters_and_millimeters() {
+    let mut cam = Camera64::new([500_000.0, 9_800_000.0, 0.0]).unwrap();
+    cam.projection = havex_render::ProjectionMode::Orthographic;
+    let half_d = cam.ortho_half_depth();
+    let line_u = havex_render::LineUniform::with_viewport_and_camera(1280, 720, &cam);
+    let physical_line_offset_m = f64::from(line_u.params[0]) * 2.0 * half_d;
+    assert!(
+        (physical_line_offset_m - 0.02).abs() < 1e-3,
+        "expected ~0.02 m orthographic line offset, got {physical_line_offset_m} m"
+    );
+    let cam_u = cam.to_uniform(16.0 / 9.0).unwrap();
+    let max_mesh_offset_m = f64::from(cam_u.eye_rtc[3])
+        * f64::from(havex_render::mesh_gpu::MAX_MESH_ORDER_DEPTH_BIAS)
+        * 2.0
+        * half_d;
+    assert!(
+        (max_mesh_offset_m - 0.002).abs() < 1e-4,
+        "expected ~0.002 m orthographic mesh tie-break, got {max_mesh_offset_m} m"
+    );
+}

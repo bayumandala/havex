@@ -3,7 +3,7 @@ use egui::{Color32, RichText};
 use havex_domain::{
     AreaUnit, AxisLabelConvention, CrsInfo, CsvDelimiter, DefaultContourDxfMode,
     DefaultSectionDxfMode, LengthUnit, MassUnit, ProjectSettings, SlopeFormat, UnitSettings,
-    VolumeUnit, COMMON_UTM_PRESETS,
+    ViewportBackground, ViewportProjection, VolumeUnit, COMMON_UTM_PRESETS,
 };
 use havex_geom::{utm_epsg, BenchmarkPoint};
 
@@ -260,6 +260,49 @@ fn show_project_info_tab(ui: &mut egui::Ui, dialog: &mut crate::state::ProjectSe
             );
         });
     });
+
+    ui.add_space(8.0);
+    ui.separator();
+    ui.strong("3D Viewport");
+    ui.small("Projection model saved per project (can also be toggled from the viewport toolbar).");
+    ui.add_space(4.0);
+    egui::Grid::new("proj_settings_viewport_grid")
+        .num_columns(2)
+        .spacing([12.0, 6.0])
+        .show(ui, |ui| {
+            ui.label("Projection Mode:");
+            egui::ComboBox::from_id_salt("proj_settings_viewport_projection")
+                .width(240.0)
+                .selected_text(dialog.draft_settings.viewport_projection.label())
+                .show_ui(ui, |ui| {
+                    for mode in [
+                        ViewportProjection::Perspective,
+                        ViewportProjection::Orthographic,
+                    ] {
+                        ui.selectable_value(
+                            &mut dialog.draft_settings.viewport_projection,
+                            mode,
+                            mode.label(),
+                        );
+                    }
+                });
+            ui.end_row();
+
+            ui.label("Background Color:");
+            egui::ComboBox::from_id_salt("proj_settings_viewport_background")
+                .width(240.0)
+                .selected_text(dialog.draft_settings.viewport_background.label())
+                .show_ui(ui, |ui| {
+                    for bg in ViewportBackground::ALL {
+                        ui.selectable_value(
+                            &mut dialog.draft_settings.viewport_background,
+                            bg,
+                            bg.label(),
+                        );
+                    }
+                });
+            ui.end_row();
+        });
 }
 
 fn show_units_tab(ui: &mut egui::Ui, dialog: &mut crate::state::ProjectSettingsDialogState) {

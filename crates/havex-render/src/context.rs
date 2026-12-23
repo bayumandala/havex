@@ -468,7 +468,8 @@ impl RenderPipelines {
         }
         let aspect = f64::from(viewport_width) / f64::from(viewport_height);
         self.update_camera(queue, camera, aspect)?;
-        let line_uniform = LineUniform::with_viewport(viewport_width, viewport_height);
+        let line_uniform =
+            LineUniform::with_viewport_and_camera(viewport_width, viewport_height, camera);
         queue.write_buffer(
             &self.line_uniform_buffer,
             0,

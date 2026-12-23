@@ -1528,3 +1528,28 @@ fn live_saving_persists_initialized_project_and_respects_minescape_sidecar_reado
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn group_name_validation_blocks_path_traversal_and_plan_review_pins_boundary() {
+    let mut state = AppState::new();
+    assert!(state.create_cad_group("../escape").is_err());
+    assert!(state.create_cad_group("Pit A/Phase 1").is_err());
+    assert!(state.create_surface_group("Pit:Bad").is_err());
+    let grp = state.create_cad_group("Pit_A").unwrap();
+    assert!(state.rename_cad_group(&grp, "../escape").is_err());
+    assert!(state.rename_cad_group(&grp, "Sub\\Dir").is_err());
+
+    state
+        .volume
+        .plan_review_boundaries
+        .entries
+        .push(havex_app::state::VolumeBoundaryEntry {
+            boundary_layer_id: "bnd_pr_1".to_string(),
+            feature_id: 1,
+            name: "Eval_PR".to_string(),
+            custom_polygon: None,
+        });
+    assert!(state.is_boundary_pinned("bnd_pr_1"));
+    state.volume.plan_review.master_block_layer_id = Some("bnd_mb_1".to_string());
+    assert!(state.is_boundary_pinned("bnd_mb_1"));
+}

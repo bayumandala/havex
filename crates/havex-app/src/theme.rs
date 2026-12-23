@@ -122,6 +122,8 @@ pub fn configure_typography(ctx: &egui::Context) {
         style
             .text_styles
             .insert(TextStyle::Monospace, font_mono(SIZE_DATA));
+        // Avoid dark I-beam text cursor blending into dark panels on static labels.
+        style.interaction.selectable_labels = false;
     });
 
     // 3-level dark-mode tonal hierarchy.
@@ -163,5 +165,6 @@ mod tests {
             Some(&font_mono(12.0))
         );
         assert_eq!(style.visuals.weak_text_color, Some(TEXT_SECONDARY));
+        assert!(!style.interaction.selectable_labels);
     }
 }

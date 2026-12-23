@@ -18,15 +18,7 @@ pub struct PointInstance {
     pub color_rgba8: [u8; 4],
 }
 
-#[inline]
-fn pack_rgba8(color: [f32; 4]) -> [u8; 4] {
-    [
-        (color[0].clamp(0.0, 1.0) * 255.0).round() as u8,
-        (color[1].clamp(0.0, 1.0) * 255.0).round() as u8,
-        (color[2].clamp(0.0, 1.0) * 255.0).round() as u8,
-        (color[3].clamp(0.0, 1.0) * 255.0).round() as u8,
-    ]
-}
+use crate::line_gpu::pack_rgba8;
 
 impl PointInstance {
     pub const ATTRIBUTES: [wgpu::VertexAttribute; 2] = wgpu::vertex_attr_array![
@@ -284,6 +276,7 @@ impl PointLayerManager {
 
     /// Remove a point layer, freeing both CPU staging and GPU VRAM immediately.
     pub fn remove_layer(&mut self, layer_id: &str) -> bool {
+        self.layer_orders.remove(layer_id);
         self.layers.remove(layer_id).is_some()
     }
 

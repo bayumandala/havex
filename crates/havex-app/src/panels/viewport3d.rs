@@ -49,8 +49,9 @@ pub fn show_viewport3d(
         let uv = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0));
         ui.painter().image(tex_id, rect, uv, Color32::WHITE);
     } else {
+        let [r, g, b] = state.project_settings.viewport_background.srgb_u8();
         ui.painter()
-            .rect_filled(rect, 0.0, Color32::from_rgb(18, 22, 28));
+            .rect_filled(rect, 0.0, Color32::from_rgb(r, g, b));
     }
 
     // 2. Camera64 orbit / pan / zoom controls (full f64).
@@ -646,6 +647,13 @@ fn draw_text_annotations(ui: &egui::Ui, state: &AppState, rect: Rect) {
     let painter = ui.painter_at(rect);
     let vw = f64::from(rect.width());
     let vh = f64::from(rect.height());
+    if vw <= 1.0 || vh <= 1.0 {
+        return;
+    }
+    let Ok(vp) = state.camera.view_proj_reverse_z_f64(vw / vh) else {
+        return;
+    };
+    let origin = state.camera.project_origin;
     let cull_rect = rect.expand(40.0);
     let text_font = theme::font_mono(theme::SIZE_DATA);
     let anno_font = theme::font_ui(theme::SIZE_MICRO);
@@ -660,7 +668,23 @@ fn draw_text_annotations(ui: &egui::Ui, state: &AppState, rect: Rect) {
         if drawn >= MAX_VISIBLE_LABELS {
             return false;
         }
-        if let Some((sx, sy)) = state.project_world_to_screen(pos_world, vw, vh) {
+        let clip = vp
+            * glam::DVec4::new(
+                pos_world.x - origin[0],
+                pos_world.y - origin[1],
+                pos_world.z - origin[2],
+                1.0,
+            );
+        if clip.w <= 1e-9 || !clip.w.is_finite() {
+            return true;
+        }
+        let ndc = clip.truncate() / clip.w;
+        if !(0.0..=1.0).contains(&ndc.z) || !ndc.x.is_finite() || !ndc.y.is_finite() {
+            return true;
+        }
+        let sx = ((ndc.x + 1.0) * 0.5 * vw) as f32;
+        let sy = ((1.0 - ndc.y) * 0.5 * vh) as f32;
+        {
             let p = Pos2::new(rect.min.x + sx, rect.min.y + sy);
             if !cull_rect.contains(p) {
                 return true;
@@ -740,8 +764,15 @@ fn draw_pivot_axis_overlay(ui: &egui::Ui, state: &AppState, rect: Rect) {
     }
 
     // Constant screen-space arm length (~14% of viewport half-height at pivot depth).
-    let pivot_dist = origin_world.distance_3d(state.camera.eye_world()).max(0.1);
-    let arm_m = (pivot_dist * (0.5 * state.camera.fov_y_rad).tan() * 0.14).max(0.1);
+    let arm_m = match state.camera.projection {
+        havex_render::ProjectionMode::Perspective => {
+            let pivot_dist = origin_world.distance_3d(state.camera.eye_world()).max(0.1);
+            (pivot_dist * (0.5 * state.camera.fov_y_rad).tan() * 0.14).max(0.1)
+        }
+        havex_render::ProjectionMode::Orthographic => {
+            (state.camera.ortho_half_height() * 0.14).max(0.1)
+        }
+    };
     let axes = [
         (
             Vec3::new(origin_world.x + arm_m, origin_world.y, origin_world.z),

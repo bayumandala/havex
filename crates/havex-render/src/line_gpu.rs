@@ -52,7 +52,7 @@ pub struct LineSegment {
 }
 
 #[inline]
-fn pack_rgba8(color: [f32; 4]) -> [u8; 4] {
+pub(crate) fn pack_rgba8(color: [f32; 4]) -> [u8; 4] {
     [
         (color[0].clamp(0.0, 1.0) * 255.0).round() as u8,
         (color[1].clamp(0.0, 1.0) * 255.0).round() as u8,
@@ -129,6 +129,20 @@ impl LineUniform {
             params: [1e-4, 0.0, 0.0, 0.0],
             viewport: [w, h, 1.0 / w, 1.0 / h],
         }
+    }
+
+    /// Build a projection-aware line uniform so Orthographic linear depth nudges lines
+    /// by ~2 cm instead of `1e-4 * 2 * ortho_half_depth` (~10 m).
+    pub fn with_viewport_and_camera(
+        width: u32,
+        height: u32,
+        camera: &crate::camera::Camera64,
+    ) -> Self {
+        let mut u = Self::with_viewport(width, height);
+        if camera.projection == crate::camera::ProjectionMode::Orthographic {
+            u.params[0] = (0.02 / (2.0 * camera.ortho_half_depth())) as f32;
+        }
+        u
     }
 }
 
@@ -509,6 +523,7 @@ impl LineLayerManager {
 
     /// Remove all line overlays associated with `layer_id`.
     pub fn remove_layer_overlays(&mut self, layer_id: &str) -> usize {
+        self.layer_orders.remove(layer_id);
         let keys: Vec<LineOverlayKey> = self
             .overlays
             .keys()

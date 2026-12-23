@@ -1,5 +1,5 @@
 use crate::project::AssetOrigin;
-use crate::recipe::{LayerAuditRecipe, TinBuildRecipe};
+use crate::recipe::LayerAuditRecipe;
 use havex_geom::Aabb3;
 use serde::{Deserialize, Serialize};
 
@@ -71,17 +71,6 @@ impl LayerMeta {
             Some(AssetOrigin::Internal { .. }) | None => true,
         }
     }
-}
-
-/// Domain metadata for a triangulated 2.5D TIN surface layer.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct SurfaceLayer {
-    pub layer_meta: LayerMeta,
-    pub vertex_count: usize,
-    pub triangle_count: usize,
-    pub area_2d: f64,
-    pub aabb: Aabb3,
-    pub tin_recipe: Option<TinBuildRecipe>,
 }
 
 /// Domain metadata for a closed 2D clipping/evaluation boundary polygon layer.

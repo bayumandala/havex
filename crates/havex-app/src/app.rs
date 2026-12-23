@@ -10,7 +10,7 @@ use crate::panels::volume_panel::show_volume_panel;
 use crate::state::{
     AppState, BuildSurfaceCropMode, BuildSurfaceDialogSource, DeleteConfirmTarget,
     DgnGroupConflictMode, GroupDialogMode, GroupDomain, InteractionMode, LayerTransferMode,
-    LayerTransferTargetKind,
+    LayerTransferTargetKind, TrashConfirmAction,
 };
 use crate::worker::ExternalTargetRef;
 use egui::{Color32, RichText, TextureId};
@@ -122,12 +122,11 @@ impl GpuViewportBridge {
                     label: Some("havex-app-viewport-encoder"),
                 });
 
-        let clear_color = wgpu::Color {
-            r: 0.08,
-            g: 0.10,
-            b: 0.13,
-            a: 1.0,
-        };
+        let [r, g, b, a] = state
+            .project_settings
+            .viewport_background
+            .clear_color_linear();
+        let clear_color = wgpu::Color { r, g, b, a };
 
         let stats = self
             .pipelines
@@ -753,6 +752,17 @@ impl HavexApp {
         if let Some(target) = action.relink_external_target {
             self.pending_import_dialog = Some(PendingImportDialog::RelinkExternal(target));
         }
+        if let Some(trash_id) = action.restore_trash_id {
+            if let Err(err) = self.state.request_restore_trash_entry(&trash_id) {
+                self.state.last_error = Some(err.to_string());
+            }
+        }
+        if let Some(trash_id) = action.purge_trash_id {
+            self.state.open_purge_trash_modal(&trash_id);
+        }
+        if action.empty_trash {
+            self.state.open_empty_trash_modal();
+        }
     }
 }
 
@@ -976,6 +986,18 @@ impl eframe::App for HavexApp {
                 {
                     self.state.set_top_view_north_up();
                 }
+                let is_ortho = self.state.project_settings.viewport_projection
+                    == havex_domain::ViewportProjection::Orthographic;
+                let proj_tooltip = if is_ortho {
+                    "Projection: Orthographic (Parallel)\nClick to switch to Perspective (3D)"
+                } else {
+                    "Projection: Perspective (3D)\nClick to switch to Orthographic (Parallel)"
+                };
+                if cad_icon_button(ui, CadToolIcon::ProjectionMode, is_ortho, proj_tooltip)
+                    .clicked()
+                {
+                    self.state.toggle_viewport_projection();
+                }
                 let zoom_win_active = self.state.interaction_mode == InteractionMode::ZoomWindow;
                 if cad_icon_button(
                     ui,
@@ -1026,6 +1048,14 @@ impl eframe::App for HavexApp {
                 .clicked()
                 {
                     self.state.show_annotations = !self.state.show_annotations;
+                }
+                let bg = self.state.project_settings.viewport_background;
+                let bg_tooltip = format!(
+                    "Cycle Background Colour\nCurrent: {}\nClick to cycle: Default -> Black -> White -> Blue",
+                    bg.label()
+                );
+                if cad_icon_button(ui, CadToolIcon::CycleBackground, false, &bg_tooltip).clicked() {
+                    self.state.cycle_viewport_background();
                 }
 
                 ui.separator();
@@ -1177,9 +1207,24 @@ impl eframe::App for HavexApp {
         self.show_readonly_save_modal(&ctx);
         self.show_dgn_conflict_modal(&ctx);
         self.show_delete_confirm_modal(&ctx);
+        self.show_trash_confirm_modal(&ctx);
         show_project_settings_modal(&ctx, &mut self.state);
+        self.state.tick_live_save();
 
-        ctx.request_repaint();
+        if self.state.worker.is_busy()
+            || self.state.build_tin_preview.has_pending_work()
+            || self.pending_import_dialog.is_some()
+        {
+            ctx.request_repaint();
+        } else if self.state.live_save_dirty && self.state.is_live_save_eligible() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(
+                self.state.live_save_debounce_ms.max(100),
+            ));
+        }
+    }
+
+    fn on_exit(&mut self) {
+        let _ = self.state.flush_live_save_sync();
     }
 }
 
@@ -2907,112 +2952,130 @@ impl HavexApp {
             return;
         };
 
-        let (title, summary, detail_path, confirm_label): (String, String, Option<String>, String) =
-            match &modal.target {
-                DeleteConfirmTarget::CadGroup {
-                    group_name,
-                    file_path,
-                    layer_count,
-                } => (
-                    "Delete CAD Group".to_string(),
-                    format!(
-                        "Permanently delete CAD group '{group_name}' ({layer_count} layer(s)) and its .hvxgrp file from disk?"
-                    ),
-                    file_path
-                        .as_ref()
-                        .map(|p| format!("File: {}", p.display())),
-                    "Delete Group".to_string(),
+        let (title, summary, detail_path, note, confirm_label): (
+            String,
+            String,
+            Option<String>,
+            String,
+            String,
+        ) = match &modal.target {
+            DeleteConfirmTarget::CadGroup {
+                group_name,
+                file_path,
+                layer_count,
+            } => (
+                "Move to Trash".to_string(),
+                format!("Move CAD group '{group_name}' ({layer_count} layer(s)) to Project Trash?"),
+                file_path
+                    .as_ref()
+                    .map(|p| format!("File: {}", p.display())),
+                "Item will be moved to Project Trash and can be restored from Project Explorer › Trash.".to_string(),
+                "Move to Trash".to_string(),
+            ),
+            DeleteConfirmTarget::CadLayer {
+                layer_name,
+                file_path,
+                ..
+            } => (
+                "Move to Trash".to_string(),
+                format!("Move CAD layer '{layer_name}' to Project Trash?"),
+                Some(format!("Container: {}", file_path.display())),
+                "Item will be moved to Project Trash and can be restored from Project Explorer › Trash.".to_string(),
+                "Move to Trash".to_string(),
+            ),
+            DeleteConfirmTarget::SurfaceGroup {
+                group_name,
+                file_path,
+                surface_count,
+            } => (
+                "Move to Trash".to_string(),
+                format!(
+                    "Move surface group '{group_name}' ({surface_count} surface(s)) to Project Trash?"
                 ),
-                DeleteConfirmTarget::CadLayer {
-                    layer_name,
-                    file_path,
-                    ..
-                } => (
-                    "Delete CAD Layer".to_string(),
-                    format!(
-                        "Permanently delete CAD layer '{layer_name}' from its .hvxgrp container?"
-                    ),
-                    Some(format!("Container: {}", file_path.display())),
-                    "Delete Layer".to_string(),
-                ),
-                DeleteConfirmTarget::SurfaceGroup {
-                    group_name,
-                    file_path,
-                    surface_count,
-                } => (
-                    "Delete Surface Group".to_string(),
-                    format!(
-                        "Permanently delete surface group '{group_name}' ({surface_count} surface(s)) and its .hvxsfc file from disk?"
-                    ),
-                    file_path
-                        .as_ref()
-                        .map(|p| format!("File: {}", p.display())),
-                    "Delete Group".to_string(),
-                ),
-                DeleteConfirmTarget::Surface {
-                    surface_name,
-                    file_path,
-                    ..
-                } => (
-                    "Delete Surface".to_string(),
-                    format!(
-                        "Permanently delete surface '{surface_name}' from its .hvxsfc container?"
-                    ),
-                    Some(format!("Container: {}", file_path.display())),
-                    "Delete Surface".to_string(),
-                ),
-                DeleteConfirmTarget::Batch {
-                    kind,
-                    disk_items,
-                    memory_items,
-                } => {
-                    let disk_count = disk_items.len();
-                    let mem_count = memory_items.len();
-                    let total = disk_count + mem_count;
-                    let summary = if mem_count > 0 {
-                        format!(
-                            "Permanently delete {disk_count} {} from disk and unload {mem_count} in-memory item(s)?",
-                            kind.plural_label()
-                        )
-                    } else {
-                        format!(
-                            "Permanently delete {disk_count} {} from disk?",
-                            kind.plural_label()
-                        )
-                    };
-                    let mut preview: Vec<String> = disk_items
-                        .iter()
-                        .take(5)
-                        .filter_map(|t| match t {
-                            DeleteConfirmTarget::CadGroup { group_name, .. }
-                            | DeleteConfirmTarget::SurfaceGroup { group_name, .. } => {
-                                Some(group_name.clone())
-                            }
-                            DeleteConfirmTarget::CadLayer { layer_name, .. } => {
-                                Some(layer_name.clone())
-                            }
-                            DeleteConfirmTarget::Surface { surface_name, .. } => {
-                                Some(surface_name.clone())
-                            }
-                            DeleteConfirmTarget::Batch { .. } => None,
-                        })
-                        .collect();
-                    if disk_count > 5 {
-                        preview.push(format!("... +{} more", disk_count - 5));
-                    }
-                    let detail = if preview.is_empty() {
-                        None
-                    } else {
-                        Some(format!("Items: {}", preview.join(", ")))
-                    };
+                file_path
+                    .as_ref()
+                    .map(|p| format!("File: {}", p.display())),
+                "Item will be moved to Project Trash and can be restored from Project Explorer › Trash.".to_string(),
+                "Move to Trash".to_string(),
+            ),
+            DeleteConfirmTarget::Surface {
+                surface_name,
+                file_path,
+                ..
+            } => (
+                "Move to Trash".to_string(),
+                format!("Move surface '{surface_name}' to Project Trash?"),
+                Some(format!("Container: {}", file_path.display())),
+                "Item will be moved to Project Trash and can be restored from Project Explorer › Trash.".to_string(),
+                "Move to Trash".to_string(),
+            ),
+            DeleteConfirmTarget::Batch {
+                kind,
+                disk_items,
+                memory_items,
+            } => {
+                let disk_count = disk_items.len();
+                let mem_count = memory_items.len();
+                let total = disk_count + mem_count;
+                let (title, summary, note, confirm_label) = if disk_count > 0 && mem_count > 0 {
                     (
-                        format!("Delete {total} {}", kind.plural_label()),
-                        summary,
-                        detail,
-                        format!("Delete {total} Items"),
+                        format!("Move {disk_count} to Trash & Remove {mem_count}"),
+                        format!(
+                            "Move {disk_count} saved {} to Project Trash and remove {mem_count} unsaved in-memory item(s) from session?",
+                            kind.plural_label()
+                        ),
+                        "Saved items can be restored from Project Explorer › Trash. Not saved on disk — removing from session cannot be restored from Trash.".to_string(),
+                        format!("Confirm ({total} Items)"),
                     )
+                } else if disk_count > 0 {
+                    (
+                        "Move to Trash".to_string(),
+                        format!(
+                            "Move {disk_count} {} to Project Trash?",
+                            kind.plural_label()
+                        ),
+                        "Item will be moved to Project Trash and can be restored from Project Explorer › Trash.".to_string(),
+                        format!("Move {disk_count} to Trash"),
+                    )
+                } else {
+                    (
+                        format!("Remove {mem_count} {}", kind.plural_label()),
+                        format!(
+                            "Remove {mem_count} unsaved {} from the current session?",
+                            kind.plural_label()
+                        ),
+                        "Not saved on disk — removing from session cannot be restored from Trash.".to_string(),
+                        format!("Remove {mem_count} Items"),
+                    )
+                };
+                let mut preview: Vec<String> = disk_items
+                    .iter()
+                    .take(5)
+                    .filter_map(|t| match t {
+                        DeleteConfirmTarget::CadGroup { group_name, .. }
+                        | DeleteConfirmTarget::SurfaceGroup { group_name, .. } => {
+                            Some(group_name.clone())
+                        }
+                        DeleteConfirmTarget::CadLayer { layer_name, .. } => {
+                            Some(layer_name.clone())
+                        }
+                        DeleteConfirmTarget::Surface { surface_name, .. } => {
+                            Some(surface_name.clone())
+                        }
+                        DeleteConfirmTarget::Batch { .. } => None,
+                    })
+                    .collect();
+                if disk_count > 5 {
+                    preview.push(format!("... +{} more", disk_count - 5));
                 }
-            };
+                let detail = if preview.is_empty() {
+                    None
+                } else {
+                    Some(format!("Items: {}", preview.join(", ")))
+                };
+                (title, summary, detail, note, confirm_label)
+            }
+        };
 
         let mut confirm = false;
         let mut cancel = false;
@@ -3027,7 +3090,7 @@ impl HavexApp {
             .resizable(false)
             .default_width(440.0)
             .show(ctx, |ui| {
-                ui.label(RichText::new(&summary).color(Color32::from_rgb(245, 115, 95)));
+                ui.label(RichText::new(&summary).color(Color32::from_rgb(245, 185, 85)));
                 if let Some(ref path_line) = detail_path {
                     ui.add_space(4.0);
                     ui.label(
@@ -3036,14 +3099,14 @@ impl HavexApp {
                     );
                 }
                 ui.add_space(4.0);
-                ui.small("This action modifies or removes internal project data on disk.");
+                ui.small(&note);
                 if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                     cancel = true;
                 }
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     if ui
-                        .button(RichText::new(confirm_label).color(Color32::from_rgb(245, 115, 95)))
+                        .button(RichText::new(confirm_label).color(Color32::from_rgb(245, 185, 85)))
                         .clicked()
                     {
                         confirm = true;
@@ -3065,6 +3128,96 @@ impl HavexApp {
             self.state.delete_confirm_modal = None;
         }
     }
+
+    fn show_trash_confirm_modal(&mut self, ctx: &egui::Context) {
+        let Some(modal) = self.state.trash_confirm_modal.clone() else {
+            return;
+        };
+
+        let format_bytes = |bytes: u64| -> String {
+            const KB: f64 = 1024.0;
+            const MB: f64 = 1024.0 * 1024.0;
+            const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+            let b = bytes as f64;
+            if b >= GB {
+                format!("{:.1} GB", b / GB)
+            } else if b >= MB {
+                format!("{:.1} MB", b / MB)
+            } else if b >= KB {
+                format!("{:.0} KB", b / KB)
+            } else {
+                format!("{bytes} B")
+            }
+        };
+
+        let (title, body, confirm_label) = match &modal.action {
+            TrashConfirmAction::PurgeEntry {
+                display_name,
+                payload_len,
+                ..
+            } => (
+                "Delete Permanently".to_string(),
+                format!(
+                    "Permanently delete '{display_name}' ({}) from Project Trash? This action is irreversible and the item can no longer be restored.",
+                    format_bytes(*payload_len)
+                ),
+                "Delete Permanently".to_string(),
+            ),
+            TrashConfirmAction::EmptyTrash {
+                item_count,
+                total_bytes,
+            } => (
+                "Empty Project Trash".to_string(),
+                format!(
+                    "Permanently delete all {item_count} item(s) ({}) from Project Trash? This action is irreversible and none of these items can be restored.",
+                    format_bytes(*total_bytes)
+                ),
+                "Empty Trash".to_string(),
+            ),
+        };
+
+        let mut confirm = false;
+        let mut cancel = false;
+        let mut open = true;
+        egui::Window::new(title)
+            .id(egui::Id::unique("havex_trash_confirm_modal"))
+            .order(egui::Order::Foreground)
+            .default_pos(ctx.content_rect().center())
+            .pivot(egui::Align2::CENTER_CENTER)
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(440.0)
+            .show(ctx, |ui| {
+                ui.label(RichText::new(&body).color(Color32::from_rgb(245, 115, 95)));
+                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    cancel = true;
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .button(RichText::new(confirm_label).color(Color32::from_rgb(245, 115, 95)))
+                        .clicked()
+                    {
+                        confirm = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+
+        if !open {
+            cancel = true;
+        }
+        if confirm {
+            if let Err(err) = self.state.confirm_trash_modal() {
+                self.state.last_error = Some(err.to_string());
+            }
+        } else if cancel {
+            self.state.trash_confirm_modal = None;
+        }
+    }
 }
 
 /// Compact 1:1 CAD toolbar icon identifiers.
@@ -3072,9 +3225,11 @@ impl HavexApp {
 enum CadToolIcon {
     FitExtents,
     TopView,
+    ProjectionMode,
     ZoomWindow,
     XyzAxis,
     Annotation,
+    CycleBackground,
 }
 
 /// Square 1:1 CAD-style icon button matching the current toolbar button height.
@@ -3177,6 +3332,32 @@ fn paint_cad_icon(
             painter.line_segment([right_top, center], outline);
             painter.line_segment([center, bottom], outline);
         }
+        CadToolIcon::ProjectionMode => {
+            let front_stroke = egui::Stroke::new(1.3, fg);
+            let back_stroke = egui::Stroke::new(
+                1.0,
+                Color32::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), 160),
+            );
+            if selected {
+                // Orthographic (Parallel): equal-size front & back squares with parallel edges.
+                let f = [p(0.06, 0.34), p(0.66, 0.34), p(0.66, 0.94), p(0.06, 0.94)];
+                let b = [p(0.34, 0.06), p(0.94, 0.06), p(0.94, 0.66), p(0.34, 0.66)];
+                for i in 0..4 {
+                    painter.line_segment([b[i], b[(i + 1) % 4]], back_stroke);
+                    painter.line_segment([f[i], b[i]], back_stroke);
+                    painter.line_segment([f[i], f[(i + 1) % 4]], front_stroke);
+                }
+            } else {
+                // Perspective (3D): larger front square tapering to smaller back square.
+                let f = [p(0.06, 0.28), p(0.72, 0.28), p(0.72, 0.94), p(0.06, 0.94)];
+                let b = [p(0.46, 0.06), p(0.92, 0.06), p(0.92, 0.52), p(0.46, 0.52)];
+                for i in 0..4 {
+                    painter.line_segment([b[i], b[(i + 1) % 4]], back_stroke);
+                    painter.line_segment([f[i], b[i]], back_stroke);
+                    painter.line_segment([f[i], f[(i + 1) % 4]], front_stroke);
+                }
+            }
+        }
         CadToolIcon::ZoomWindow => {
             // Selection box (upper-left) + magnifying glass (lower-right)
             let box_rect = egui::Rect::from_min_max(p(0.0, 0.0), p(0.72, 0.72));
@@ -3212,6 +3393,46 @@ fn paint_cad_icon(
             painter.line_segment([p(0.50, 0.08), p(0.80, 0.76)], a_stroke);
             painter.line_segment([p(0.31, 0.54), p(0.69, 0.54)], a_stroke);
             painter.line_segment([p(0.10, 0.94), p(0.90, 0.94)], egui::Stroke::new(1.3, fg));
+        }
+        CadToolIcon::CycleBackground => {
+            // RGB Venn diagram (3 overlapping circles: Blue top, Red bottom-left, Green bottom-right)
+            // with additive-style overlap accents and white center.
+            let c = r.center();
+            let rad = w.min(h) * 0.31;
+            let off = rad * 0.62;
+            let top = egui::pos2(c.x, c.y - off);
+            let left = egui::pos2(c.x - off * 0.866, c.y + off * 0.52);
+            let right = egui::pos2(c.x + off * 0.866, c.y + off * 0.52);
+
+            painter.circle_filled(top, rad, Color32::from_rgb(76, 161, 232));
+            painter.circle_filled(left, rad, Color32::from_rgb(232, 83, 96));
+            painter.circle_filled(right, rad, Color32::from_rgb(92, 199, 130));
+
+            let mid_r = rad * 0.44;
+            // Red + Blue overlap (purple)
+            painter.circle_filled(
+                egui::pos2((top.x + left.x) * 0.5, (top.y + left.y) * 0.5),
+                mid_r,
+                Color32::from_rgb(156, 122, 214),
+            );
+            // Blue + Green overlap (cyan)
+            painter.circle_filled(
+                egui::pos2((top.x + right.x) * 0.5, (top.y + right.y) * 0.5),
+                mid_r,
+                Color32::from_rgb(72, 200, 206),
+            );
+            // Red + Green overlap (yellow)
+            painter.circle_filled(
+                egui::pos2((left.x + right.x) * 0.5, (left.y + right.y) * 0.5),
+                mid_r,
+                Color32::from_rgb(245, 216, 102),
+            );
+            // Center triple-overlap (white)
+            painter.circle_filled(
+                egui::pos2(c.x, c.y + off * 0.04),
+                rad * 0.40,
+                Color32::WHITE,
+            );
         }
     }
 }

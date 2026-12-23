@@ -737,6 +737,82 @@ fn default_surface_warm_cache_budget_mb() -> u32 {
     DEFAULT_SURFACE_WARM_CACHE_BUDGET_MB
 }
 
+/// 3D viewport camera projection mode persisted per project in `project.json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ViewportProjection {
+    /// Standard 3D perspective projection (default).
+    #[default]
+    Perspective,
+    /// Parallel orthographic projection (no perspective distortion; CAD/Minescape style).
+    Orthographic,
+}
+
+impl ViewportProjection {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Perspective => "Perspective (3D)",
+            Self::Orthographic => "Orthographic (Parallel)",
+        }
+    }
+}
+
+/// 3D viewport background color preset persisted per project in `project.json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ViewportBackground {
+    /// Current default dark slate background.
+    #[default]
+    Default,
+    /// Pure black background (`#000000`).
+    Black,
+    /// Pure white background (`#FFFFFF`).
+    White,
+    /// Deep CAD/MineScape blue background (`#004178`, `rgb(0, 65, 120)`).
+    Blue,
+}
+
+impl ViewportBackground {
+    pub const ALL: [Self; 4] = [Self::Default, Self::Black, Self::White, Self::Blue];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Default => "Default",
+            Self::Black => "Black",
+            Self::White => "White",
+            Self::Blue => "Blue",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Default => Self::Black,
+            Self::Black => Self::White,
+            Self::White => Self::Blue,
+            Self::Blue => Self::Default,
+        }
+    }
+
+    /// Linear RGBA clear color for `wgpu::TextureFormat::Rgba8UnormSrgb` targets.
+    pub fn clear_color_linear(self) -> [f64; 4] {
+        match self {
+            Self::Default => [0.08, 0.10, 0.13, 1.0],
+            Self::Black => [0.0, 0.0, 0.0, 1.0],
+            Self::White => [1.0, 1.0, 1.0, 1.0],
+            // Exact IEC 61966-2-1 sRGB -> linear for #004178 (R=0, G=65, B=120).
+            Self::Blue => [0.0, 0.052860647, 0.18782077, 1.0],
+        }
+    }
+
+    /// Display sRGB `[r, g, b]` for UI fallback and swatches.
+    pub fn srgb_u8(self) -> [u8; 3] {
+        match self {
+            Self::Default => [80, 89, 101],
+            Self::Black => [0, 0, 0],
+            Self::White => [255, 255, 255],
+            Self::Blue => [0, 65, 120],
+        }
+    }
+}
+
 /// Persisted project-level settings stored inside `project.json`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProjectSettings {
@@ -751,6 +827,12 @@ pub struct ProjectSettings {
     /// RAM budget in MiB for hidden Warm surface layers before LRU eviction to Cold (`32..=4096`).
     #[serde(default = "default_surface_warm_cache_budget_mb")]
     pub surface_warm_cache_budget_mb: u32,
+    /// 3D viewport camera projection mode (`Perspective` or `Orthographic`).
+    #[serde(default)]
+    pub viewport_projection: ViewportProjection,
+    /// 3D viewport background color preset (`Default`, `Black`, `White`, or `Blue`).
+    #[serde(default)]
+    pub viewport_background: ViewportBackground,
 }
 
 impl Default for ProjectSettings {
@@ -761,6 +843,8 @@ impl Default for ProjectSettings {
             mining_defaults: MiningDefaults::default(),
             export: ExportConventions::default(),
             surface_warm_cache_budget_mb: default_surface_warm_cache_budget_mb(),
+            viewport_projection: ViewportProjection::default(),
+            viewport_background: ViewportBackground::default(),
         }
     }
 }
@@ -773,6 +857,8 @@ impl ProjectSettings {
             mining_defaults: self.mining_defaults.sanitized(),
             export: self.export.sanitized(),
             surface_warm_cache_budget_mb: self.surface_warm_cache_budget_mb.clamp(32, 4096),
+            viewport_projection: self.viewport_projection,
+            viewport_background: self.viewport_background,
         }
     }
 }
@@ -839,5 +925,41 @@ mod tests {
         assert_eq!(clean.export.dxf_decimals, 6);
         assert!((clean.mining_defaults.coal_sg - 1.30).abs() < 1e-12);
         assert!((clean.mining_defaults.coal_recovery - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn viewport_projection_defaults_to_perspective_and_preserves_sanitized() {
+        let def = ProjectSettings::default();
+        assert_eq!(def.viewport_projection, ViewportProjection::Perspective);
+        assert_eq!(def.viewport_projection.label(), "Perspective (3D)");
+
+        let mut ortho = def;
+        ortho.viewport_projection = ViewportProjection::Orthographic;
+        assert_eq!(
+            ortho.sanitized().viewport_projection,
+            ViewportProjection::Orthographic
+        );
+        assert_eq!(ortho.viewport_projection.label(), "Orthographic (Parallel)");
+    }
+
+    #[test]
+    fn viewport_background_cycles_all_four_presets_and_preserves_sanitized() {
+        let def = ProjectSettings::default();
+        assert_eq!(def.viewport_background, ViewportBackground::Default);
+        assert_eq!(
+            ViewportBackground::Default.next(),
+            ViewportBackground::Black
+        );
+        assert_eq!(ViewportBackground::Black.next(), ViewportBackground::White);
+        assert_eq!(ViewportBackground::White.next(), ViewportBackground::Blue);
+        assert_eq!(ViewportBackground::Blue.next(), ViewportBackground::Default);
+        assert_eq!(ViewportBackground::Blue.srgb_u8(), [0, 65, 120]);
+
+        let mut custom = def;
+        custom.viewport_background = ViewportBackground::Blue;
+        assert_eq!(
+            custom.sanitized().viewport_background,
+            ViewportBackground::Blue
+        );
     }
 }

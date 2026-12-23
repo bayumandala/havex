@@ -157,6 +157,7 @@ fn show_root_group_header(
             let icon_resp = paint_icon(ui, icon_color);
             let label_resp = ui.add(
                 egui::Label::new(crate::theme::text_ui_medium(title, crate::theme::SIZE_UI))
+                    .selectable(false)
                     .sense(Sense::click()),
             );
             icon_resp.union(label_resp)

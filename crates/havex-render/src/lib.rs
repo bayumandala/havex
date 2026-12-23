@@ -8,7 +8,9 @@ pub mod line_gpu;
 pub mod mesh_gpu;
 pub mod point_gpu;
 
-pub use camera::{Camera64, CameraUniform, Frustum64, Plane64, MAX_PITCH_RAD, MIN_CAMERA_DISTANCE};
+pub use camera::{
+    Camera64, CameraUniform, Frustum64, Plane64, ProjectionMode, MAX_PITCH_RAD, MIN_CAMERA_DISTANCE,
+};
 pub use chunk::{
     build_spatial_chunks, compute_project_origin, cull_chunks, rtc_f32_to_world_f64,
     world_to_rtc_f32, ChunkBuildOptions, MeshVertex, SpatialChunk, DEFAULT_CHUNK_TARGET_TRIANGLES,

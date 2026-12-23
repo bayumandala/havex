@@ -120,6 +120,16 @@ impl Frustum64 {
     }
 }
 
+/// 3D camera projection mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ProjectionMode {
+    /// Standard perspective projection (foreshortening with depth).
+    #[default]
+    Perspective,
+    /// Parallel orthographic projection (no perspective distortion; CAD/Minescape style).
+    Orthographic,
+}
+
 /// Full `f64` orbit/pan/zoom 3D camera operating in local RTC space (`X=Easting, Y=Northing, Z=Up`).
 ///
 /// All transforms, frustum planes, and picking rays stay in `f64` to guarantee millimeter precision
@@ -142,6 +152,8 @@ pub struct Camera64 {
     pub near: f64,
     /// Far clip distance in meters (`> near`, mapped to `0.0` in reverse-Z NDC).
     pub far: f64,
+    /// Active projection mode (`Perspective` or `Orthographic`).
+    pub projection: ProjectionMode,
 }
 
 impl Camera64 {
@@ -163,7 +175,39 @@ impl Camera64 {
             fov_y_rad: 45.0_f64.to_radians(),
             near: 0.5,
             far: 50_000.0,
+            projection: ProjectionMode::Perspective,
         })
+    }
+
+    /// Vertical half-height in meters at `target_rtc`, shared between Perspective and Orthographic
+    /// so switching projection modes preserves exact scale at the focus target.
+    #[inline]
+    pub fn ortho_half_height(&self) -> f64 {
+        (self.distance * (0.5 * self.fov_y_rad).tan()).max(1e-4)
+    }
+
+    /// Half-depth in meters of the symmetric orthographic depth range centered on `target_rtc`.
+    #[inline]
+    pub fn ortho_half_depth(&self) -> f64 {
+        self.far.max(self.distance * 4.0).max(5_000.0)
+    }
+
+    /// Depth of a world-space point matching the `t` metric returned by [`Self::screen_to_world_ray`].
+    #[inline]
+    pub fn view_depth_world(&self, point_world: Vec3) -> f64 {
+        match self.projection {
+            ProjectionMode::Perspective => point_world.distance_3d(self.eye_world()),
+            ProjectionMode::Orthographic => {
+                let (forward, _, _) = self.basis_rtc();
+                let near_origin_rtc = self.target_rtc - forward * self.ortho_half_depth();
+                let p_rtc = DVec3::new(
+                    point_world.x - self.project_origin[0],
+                    point_world.y - self.project_origin[1],
+                    point_world.z - self.project_origin[2],
+                );
+                (p_rtc - near_origin_rtc).dot(forward)
+            }
+        }
     }
 
     /// Update `project_origin` while preserving the camera's world-space target position.
@@ -352,7 +396,11 @@ impl Camera64 {
                     let ry = offset.dot(up).abs();
                     let rz = offset.dot(back);
                     let d_xy = (rx / tan_half_x).max(ry / tan_half_y) * FIT_BUFFER;
-                    required_dist = required_dist.max(rz + d_xy.max(near * 1.2));
+                    let corner_dist = match self.projection {
+                        ProjectionMode::Perspective => rz + d_xy.max(near * 1.2),
+                        ProjectionMode::Orthographic => d_xy,
+                    };
+                    required_dist = required_dist.max(corner_dist);
                 }
             }
         }
@@ -377,7 +425,7 @@ impl Camera64 {
         )
     }
 
-    /// Finite reverse-Z perspective projection matrix (`f64`):
+    /// Finite reverse-Z projection matrix (`f64`):
     /// maps `near -> 1.0` and `far -> 0.0` in `wgpu` NDC `[0, 1]`.
     pub fn projection_reverse_z_f64(&self, aspect: f64) -> Result<DMat4, RenderError> {
         if !aspect.is_finite() || aspect <= 0.0 {
@@ -403,17 +451,34 @@ impl Camera64 {
             ));
         }
 
-        let f = 1.0 / (0.5 * self.fov_y_rad).tan();
-        let denom = self.far - self.near;
-        let a = self.near / denom;
-        let b = (self.near * self.far) / denom;
+        match self.projection {
+            ProjectionMode::Perspective => {
+                let f = 1.0 / (0.5 * self.fov_y_rad).tan();
+                let denom = self.far - self.near;
+                let a = self.near / denom;
+                let b = (self.near * self.far) / denom;
 
-        Ok(DMat4::from_cols(
-            DVec4::new(f / aspect, 0.0, 0.0, 0.0),
-            DVec4::new(0.0, f, 0.0, 0.0),
-            DVec4::new(0.0, 0.0, a, -1.0),
-            DVec4::new(0.0, 0.0, b, 0.0),
-        ))
+                Ok(DMat4::from_cols(
+                    DVec4::new(f / aspect, 0.0, 0.0, 0.0),
+                    DVec4::new(0.0, f, 0.0, 0.0),
+                    DVec4::new(0.0, 0.0, a, -1.0),
+                    DVec4::new(0.0, 0.0, b, 0.0),
+                ))
+            }
+            ProjectionMode::Orthographic => {
+                let half_h = self.ortho_half_height();
+                let half_w = half_h * aspect;
+                let half_d = self.ortho_half_depth();
+                let inv_2d = 1.0 / (2.0 * half_d);
+
+                Ok(DMat4::from_cols(
+                    DVec4::new(1.0 / half_w, 0.0, 0.0, 0.0),
+                    DVec4::new(0.0, 1.0 / half_h, 0.0, 0.0),
+                    DVec4::new(0.0, 0.0, inv_2d, 0.0),
+                    DVec4::new(0.0, 0.0, (self.distance + half_d) * inv_2d, 1.0),
+                ))
+            }
+        }
     }
 
     /// Combined reverse-Z view-projection matrix in `f64` RTC space.
@@ -431,11 +496,28 @@ impl Camera64 {
     pub fn to_uniform(&self, aspect: f64) -> Result<CameraUniform, RenderError> {
         let vp64 = self.view_proj_reverse_z_f64(aspect)?;
         let vp32 = vp64.as_mat4();
-        let eye = self.eye_rtc();
+        // In Orthographic mode, place eye_rtc on the near plane so shader view_dir stays
+        // in front of all visible geometry even when zoomed in past target_rtc.
+        let eye = match self.projection {
+            ProjectionMode::Perspective => self.eye_rtc(),
+            ProjectionMode::Orthographic => {
+                let (forward, _, _) = self.basis_rtc();
+                self.target_rtc - forward * self.ortho_half_depth()
+            }
+        };
+        let mesh_bias_scale = match self.projection {
+            ProjectionMode::Perspective => 1.0_f32,
+            ProjectionMode::Orthographic => {
+                // Keep max coplanar mesh tie-break <= ~2 mm in linear Orthographic depth.
+                let target_depth_bias = 0.002 / (2.0 * self.ortho_half_depth());
+                ((target_depth_bias as f32) / crate::mesh_gpu::MAX_MESH_ORDER_DEPTH_BIAS)
+                    .clamp(0.0, 1.0)
+            }
+        };
         let light = DVec3::new(0.45, -0.35, 0.82).normalize();
         Ok(CameraUniform {
             view_proj: vp32.to_cols_array_2d(),
-            eye_rtc: [eye.x as f32, eye.y as f32, eye.z as f32, 1.0],
+            eye_rtc: [eye.x as f32, eye.y as f32, eye.z as f32, mesh_bias_scale],
             light_dir_ambient: [light.x as f32, light.y as f32, light.z as f32, 0.28],
         })
     }
@@ -469,13 +551,123 @@ impl Camera64 {
         let ndc_x = (2.0 * screen_x / viewport_width) - 1.0;
         let ndc_y = 1.0 - (2.0 * screen_y / viewport_height);
         let aspect = viewport_width / viewport_height;
-        let tan_half_y = (0.5 * self.fov_y_rad).tan();
-
         let (forward, right, up) = self.basis_rtc();
-        let dir = (forward + right * (ndc_x * aspect * tan_half_y) + up * (ndc_y * tan_half_y))
-            .normalize();
 
-        let origin_world = self.eye_world();
-        Ok(Ray3D::new(origin_world, Vec3::new(dir.x, dir.y, dir.z))?)
+        match self.projection {
+            ProjectionMode::Perspective => {
+                let tan_half_y = (0.5 * self.fov_y_rad).tan();
+                let dir =
+                    (forward + right * (ndc_x * aspect * tan_half_y) + up * (ndc_y * tan_half_y))
+                        .normalize();
+                let origin_world = self.eye_world();
+                Ok(Ray3D::new(origin_world, Vec3::new(dir.x, dir.y, dir.z))?)
+            }
+            ProjectionMode::Orthographic => {
+                let half_h = self.ortho_half_height();
+                let half_w = half_h * aspect;
+                let near_origin_rtc = self.target_rtc - forward * self.ortho_half_depth()
+                    + right * (ndc_x * half_w)
+                    + up * (ndc_y * half_h);
+                let origin_world = Vec3::new(
+                    self.project_origin[0] + near_origin_rtc.x,
+                    self.project_origin[1] + near_origin_rtc.y,
+                    self.project_origin[2] + near_origin_rtc.z,
+                );
+                Ok(Ray3D::new(
+                    origin_world,
+                    Vec3::new(forward.x, forward.y, forward.z),
+                )?)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn orthographic_reverse_z_maps_near_target_far_and_matches_perspective_scale(
+    ) -> Result<(), RenderError> {
+        let mut cam = Camera64::new([500_000.0, 9_800_000.0, 100.0])?;
+        let aspect = 16.0 / 9.0;
+        let (forward, right, up) = cam.basis_rtc();
+
+        // Point offset 25 m right & 15 m up on the target plane should project to the exact
+        // same NDC in both Perspective and Orthographic (zero jump on toggle).
+        let p_on_target = cam.target_rtc + right * 25.0 + up * 15.0;
+
+        cam.projection = ProjectionMode::Perspective;
+        let vp_persp = cam.view_proj_reverse_z_f64(aspect)?;
+        let c_persp = vp_persp * DVec4::new(p_on_target.x, p_on_target.y, p_on_target.z, 1.0);
+        let ndc_persp = c_persp.truncate() / c_persp.w;
+
+        cam.projection = ProjectionMode::Orthographic;
+        let vp_ortho = cam.view_proj_reverse_z_f64(aspect)?;
+        let c_ortho = vp_ortho * DVec4::new(p_on_target.x, p_on_target.y, p_on_target.z, 1.0);
+        assert!((c_ortho.w - 1.0).abs() < 1e-12);
+        assert!((c_ortho.x - ndc_persp.x).abs() < 1e-12);
+        assert!((c_ortho.y - ndc_persp.y).abs() < 1e-12);
+        assert!((c_ortho.z - 0.5).abs() < 1e-12);
+
+        // Points closer or farther along forward keep identical screen XY (no foreshortening).
+        let p_closer = p_on_target - forward * 400.0;
+        let p_farther = p_on_target + forward * 400.0;
+        let c_closer = vp_ortho * DVec4::new(p_closer.x, p_closer.y, p_closer.z, 1.0);
+        let c_farther = vp_ortho * DVec4::new(p_farther.x, p_farther.y, p_farther.z, 1.0);
+        assert!((c_closer.x - c_ortho.x).abs() < 1e-12);
+        assert!((c_closer.y - c_ortho.y).abs() < 1e-12);
+        assert!((c_farther.x - c_ortho.x).abs() < 1e-12);
+        assert!((c_farther.y - c_ortho.y).abs() < 1e-12);
+        assert!(c_closer.z > c_ortho.z && c_ortho.z > c_farther.z);
+
+        // Near -> 1.0, Far -> 0.0 in reverse-Z.
+        let half_d = cam.ortho_half_depth();
+        let p_near = cam.target_rtc - forward * half_d;
+        let p_far = cam.target_rtc + forward * half_d;
+        let c_near = vp_ortho * DVec4::new(p_near.x, p_near.y, p_near.z, 1.0);
+        let c_far = vp_ortho * DVec4::new(p_far.x, p_far.y, p_far.z, 1.0);
+        assert!((c_near.z - 1.0).abs() < 1e-12);
+        assert!(c_far.z.abs() < 1e-12);
+        Ok(())
+    }
+
+    #[test]
+    fn orthographic_screen_rays_are_parallel_and_hit_target_on_utm_coords(
+    ) -> Result<(), RenderError> {
+        let origin = [542_100.0, 9_876_500.0, 120.0];
+        let mut cam = Camera64::new(origin)?;
+        cam.projection = ProjectionMode::Orthographic;
+
+        let r_center = cam.screen_to_world_ray(400.0, 300.0, 800.0, 600.0)?;
+        let r_corner = cam.screen_to_world_ray(100.0, 150.0, 800.0, 600.0)?;
+
+        // Parallel directions.
+        assert!((r_center.direction.x - r_corner.direction.x).abs() < 1e-12);
+        assert!((r_center.direction.y - r_corner.direction.y).abs() < 1e-12);
+        assert!((r_center.direction.z - r_corner.direction.z).abs() < 1e-12);
+
+        // Center ray passes exactly through target_world at t == view_depth_world(target_world).
+        let target = cam.target_world();
+        let depth = cam.view_depth_world(target);
+        let hit = Vec3::new(
+            r_center.origin.x + r_center.direction.x * depth,
+            r_center.origin.y + r_center.direction.y * depth,
+            r_center.origin.z + r_center.direction.z * depth,
+        );
+        assert!(hit.distance_3d(target) < 1e-9);
+        Ok(())
+    }
+
+    #[test]
+    fn orthographic_frustum_culling_accepts_inside_and_rejects_outside() -> Result<(), RenderError>
+    {
+        let mut cam = Camera64::new([500_000.0, 9_800_000.0, 0.0])?;
+        cam.projection = ProjectionMode::Orthographic;
+        let frustum = cam.frustum_f64(16.0 / 9.0)?;
+
+        assert!(frustum.intersects_aabb_rtc([-10.0, -10.0, -10.0], [10.0, 10.0, 10.0]));
+        assert!(!frustum.intersects_aabb_rtc([50_000.0, 50_000.0, 0.0], [50_100.0, 50_100.0, 10.0]));
+        Ok(())
     }
 }

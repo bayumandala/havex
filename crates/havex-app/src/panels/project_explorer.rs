@@ -12,7 +12,7 @@ use crate::state::AppState;
 use crate::worker::ExternalTargetRef;
 use egui::{Color32, RichText, Sense, Vec2 as EguiVec2};
 use havex_domain::{AssetOrigin, ExternalLinkStatus, ProjectMode};
-use havex_io::ProjectFsEntry;
+use havex_io::{ProjectFsEntry, TrashItemKind};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
@@ -26,6 +26,18 @@ pub struct ProjectExplorerAction {
     pub adopt_external_target: Option<ExternalTargetRef>,
     pub toggle_unlock_external_target: Option<ExternalTargetRef>,
     pub relink_external_target: Option<ExternalTargetRef>,
+    pub restore_trash_id: Option<String>,
+    pub purge_trash_id: Option<String>,
+    pub empty_trash: bool,
+}
+
+fn trash_kind_label_and_color(kind: TrashItemKind) -> (&'static str, Color32) {
+    match kind {
+        TrashItemKind::CadLayer => ("CAD Layer", Color32::from_rgb(110, 210, 175)),
+        TrashItemKind::Surface => ("Surface", Color32::from_rgb(235, 168, 92)),
+        TrashItemKind::CadGroupFile => ("CAD Group", Color32::from_rgb(108, 188, 250)),
+        TrashItemKind::SurfaceGroupFile => ("Surface Group", Color32::from_rgb(235, 192, 92)),
+    }
 }
 
 /// Flattened visible row for O(visible) virtualized rendering inside `ScrollArea::show_rows`.
@@ -525,7 +537,13 @@ pub fn show_project_explorer(ui: &mut egui::Ui, state: &mut AppState) -> Project
     });
     ui.add_space(2.0);
 
-    let ext_scroll_h = ui.available_height().max(48.0);
+    let lower_avail_h = ui.available_height().max(72.0);
+    let trash_reserve_h = if state.project_dir.is_some() {
+        (lower_avail_h * 0.42).clamp(32.0, 180.0)
+    } else {
+        0.0
+    };
+    let ext_scroll_h = (lower_avail_h - trash_reserve_h).max(40.0);
     egui::ScrollArea::both()
         .id_salt("project_explorer_external_links_scroll")
         .min_scrolled_height(ext_scroll_h)
@@ -654,6 +672,142 @@ pub fn show_project_explorer(ui: &mut egui::Ui, state: &mut AppState) -> Project
                 });
             }
         });
+
+    // -------------------------------------------------------------------------
+    // Project Trash Section (active only when a project folder is open)
+    // -------------------------------------------------------------------------
+    if state.project_dir.is_some() {
+        ui.separator();
+        let entry_count = state.trash_list.entries.len();
+        let corrupt_count = state.trash_list.corrupt.len();
+        let header_title = format!("Trash ({entry_count})");
+
+        egui::CollapsingHeader::new(
+            crate::theme::text_ui_medium(header_title, crate::theme::SIZE_UI)
+                .color(crate::theme::TEXT_PRIMARY),
+        )
+        .id_salt("project_explorer_trash_section")
+        .default_open(entry_count > 0 || corrupt_count > 0)
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                if corrupt_count > 0 {
+                    ui.label(
+                        RichText::new(format!("[! {corrupt_count} corrupt]"))
+                            .font(crate::theme::font_mono(crate::theme::SIZE_MICRO))
+                            .color(Color32::from_rgb(245, 165, 65)),
+                    )
+                    .on_hover_text(
+                        "One or more entries in .havex/trash/ have corrupt manifests and cannot be restored.",
+                    );
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add_enabled(
+                            !busy && (entry_count > 0 || corrupt_count > 0),
+                            egui::Button::new("Empty Trash").small(),
+                        )
+                        .on_hover_text("Permanently delete all items in Project Trash")
+                        .clicked()
+                    {
+                        action.empty_trash = true;
+                    }
+                });
+            });
+
+            if entry_count == 0 && corrupt_count == 0 {
+                ui.weak("Trash is empty.");
+                return;
+            }
+
+            let trash_scroll_h = ui.available_height().max(48.0);
+            egui::ScrollArea::both()
+                .id_salt("project_explorer_trash_scroll")
+                .max_height(trash_scroll_h)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                    for entry in &state.trash_list.entries {
+                        let m = &entry.manifest;
+                        let (kind_label, kind_color) = trash_kind_label_and_color(m.kind);
+                        let display_name = m
+                            .original_entry_name
+                            .as_deref()
+                            .unwrap_or(m.group_display_name.as_str());
+                        let size_str = format_size_compact(m.payload_len);
+                        let hover = format!(
+                            "Name: {display_name}\nKind: {kind_label}\nOriginal Group: {}\nDeleted (UTC): {}\nSize: {size_str}\nOriginal Path: {}",
+                            m.group_display_name, m.deleted_at_utc, m.original_rel_path
+                        );
+
+                        ui.push_id(&m.trash_id, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!("[{kind_label}]"))
+                                        .font(crate::theme::font_mono(crate::theme::SIZE_MICRO))
+                                        .color(kind_color),
+                                );
+                                let resp = ui
+                                    .label(crate::theme::text_mono(display_name, font_data))
+                                    .on_hover_text(hover);
+                                ui.label(
+                                    crate::theme::text_mono(
+                                        format!(
+                                            "{} · {} · {size_str}",
+                                            m.group_display_name, m.deleted_at_utc
+                                        ),
+                                        crate::theme::SIZE_MICRO,
+                                    )
+                                    .color(crate::theme::TEXT_SECONDARY),
+                                );
+                                if ui
+                                    .add_enabled(!busy, egui::Button::new("Restore").small())
+                                    .clicked()
+                                {
+                                    action.restore_trash_id = Some(m.trash_id.clone());
+                                }
+                                if ui
+                                    .add_enabled(
+                                        !busy,
+                                        egui::Button::new(
+                                            RichText::new("×")
+                                                .color(Color32::from_rgb(245, 115, 95)),
+                                        )
+                                        .small(),
+                                    )
+                                    .on_hover_text("Delete Permanently...")
+                                    .clicked()
+                                {
+                                    action.purge_trash_id = Some(m.trash_id.clone());
+                                }
+
+                                resp.context_menu(|ui| {
+                                    if ui
+                                        .add_enabled(!busy, egui::Button::new("Restore"))
+                                        .clicked()
+                                    {
+                                        action.restore_trash_id = Some(m.trash_id.clone());
+                                        ui.close();
+                                    }
+                                    if ui
+                                        .add_enabled(
+                                            !busy,
+                                            egui::Button::new(
+                                                RichText::new("Delete Permanently...")
+                                                    .color(Color32::from_rgb(245, 115, 95)),
+                                            ),
+                                        )
+                                        .clicked()
+                                    {
+                                        action.purge_trash_id = Some(m.trash_id.clone());
+                                        ui.close();
+                                    }
+                                });
+                            });
+                        });
+                    }
+                });
+        });
+    }
 
     action
 }
