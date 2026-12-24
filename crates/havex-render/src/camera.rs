@@ -132,6 +132,78 @@ pub enum ProjectionMode {
 
 /// Full `f64` orbit/pan/zoom 3D camera operating in local RTC space (`X=Easting, Y=Northing, Z=Up`).
 ///
+/// Standard 3D CAD / MineScape viewport camera orientations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewOrientation {
+    /// Plan view from above (+Z), North (+Y) up, East (+X) right.
+    Top,
+    /// Plan view from below (-Z).
+    Bottom,
+    /// Side elevation from West (-X), looking East (+X).
+    Left,
+    /// Side elevation from East (+X), looking West (-X).
+    Right,
+    /// Front elevation from South (-Y), looking North (+Y).
+    Front,
+    /// Back elevation from North (+Y), looking South (-Y).
+    Back,
+    /// Isometric view from North-East (+E, +N, +Z).
+    Ne,
+    /// Isometric view from North-West (-E, +N, +Z).
+    Nw,
+    /// Isometric view from South-East (+E, -N, +Z).
+    Se,
+    /// Isometric view from South-West (-E, -N, +Z).
+    Sw,
+}
+
+impl ViewOrientation {
+    pub const ORTHOGONAL: [Self; 6] = [
+        Self::Top,
+        Self::Bottom,
+        Self::Left,
+        Self::Right,
+        Self::Front,
+        Self::Back,
+    ];
+
+    pub const ISOMETRIC: [Self; 4] = [Self::Ne, Self::Nw, Self::Se, Self::Sw];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Top => "Top",
+            Self::Bottom => "Bottom",
+            Self::Left => "Left",
+            Self::Right => "Right",
+            Self::Front => "Front",
+            Self::Back => "Back",
+            Self::Ne => "NE",
+            Self::Nw => "NW",
+            Self::Se => "SE",
+            Self::Sw => "SW",
+        }
+    }
+
+    /// `(yaw_rad, pitch_rad)` matching `Camera64::eye_rtc` (`+X = East`, `+Y = North`, `+Z = Up`).
+    pub fn yaw_pitch_rad(self) -> (f64, f64) {
+        use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
+        // True isometric elevation: atan(1 / sqrt(2)) ~= 35.26438968 deg.
+        let iso_pitch = std::f64::consts::FRAC_1_SQRT_2.atan();
+        match self {
+            Self::Top => (0.0, MAX_PITCH_RAD),
+            Self::Bottom => (0.0, -MAX_PITCH_RAD),
+            Self::Left => (3.0 * FRAC_PI_2, 0.0),
+            Self::Right => (FRAC_PI_2, 0.0),
+            Self::Front => (0.0, 0.0),
+            Self::Back => (PI, 0.0),
+            Self::Ne => (3.0 * FRAC_PI_4, iso_pitch),
+            Self::Nw => (5.0 * FRAC_PI_4, iso_pitch),
+            Self::Se => (FRAC_PI_4, iso_pitch),
+            Self::Sw => (7.0 * FRAC_PI_4, iso_pitch),
+        }
+    }
+}
+
 /// All transforms, frustum planes, and picking rays stay in `f64` to guarantee millimeter precision
 /// on large UTM coordinates. Matrices are downcast to `f32` only when building [`CameraUniform`].
 #[derive(Debug, Clone, PartialEq)]
@@ -341,8 +413,30 @@ impl Camera64 {
 
     /// Orient camera to perpendicular top-down plan view with North (`+Y`) up and East (`+X`) right.
     pub fn set_top_view_north_up(&mut self) {
-        self.yaw_rad = 0.0;
-        self.pitch_rad = MAX_PITCH_RAD;
+        self.set_orientation(ViewOrientation::Top);
+    }
+
+    /// Orient camera to a standard orthogonal or cardinal isometric preset while preserving
+    /// `target_rtc` and `distance`.
+    pub fn set_orientation(&mut self, orientation: ViewOrientation) {
+        let (yaw, pitch) = orientation.yaw_pitch_rad();
+        self.yaw_rad = yaw;
+        self.pitch_rad = pitch.clamp(-MAX_PITCH_RAD, MAX_PITCH_RAD);
+    }
+
+    /// Set the orbit target from full `f64` UTM world coordinates `[E, N, Z]`.
+    pub fn set_target_world(&mut self, target_world: [f64; 3]) -> Result<(), RenderError> {
+        if !target_world.iter().all(|v| v.is_finite()) {
+            return Err(RenderError::InvalidCameraParameter(
+                "target_world must be finite",
+            ));
+        }
+        self.target_rtc = DVec3::new(
+            target_world[0] - self.project_origin[0],
+            target_world[1] - self.project_origin[1],
+            target_world[2] - self.project_origin[2],
+        );
+        Ok(())
     }
 
     /// Frame a world-space `Aabb3` tightly inside the viewport with a thin margin and adjust
@@ -668,6 +762,51 @@ mod tests {
 
         assert!(frustum.intersects_aabb_rtc([-10.0, -10.0, -10.0], [10.0, 10.0, 10.0]));
         assert!(!frustum.intersects_aabb_rtc([50_000.0, 50_000.0, 0.0], [50_100.0, 50_100.0, 10.0]));
+        Ok(())
+    }
+
+    #[test]
+    fn view_orientations_place_eye_in_expected_cardinal_quadrants() -> Result<(), RenderError> {
+        let mut cam = Camera64::new([500_000.0, 9_800_000.0, 100.0])?;
+        cam.distance = 100.0;
+
+        cam.set_orientation(ViewOrientation::Top);
+        assert!(cam.eye_rtc().z > 99.0);
+
+        cam.set_orientation(ViewOrientation::Bottom);
+        assert!(cam.eye_rtc().z < -99.0);
+
+        cam.set_orientation(ViewOrientation::Front);
+        assert!(cam.eye_rtc().y < -99.0 && cam.eye_rtc().z.abs() < 1e-9);
+
+        cam.set_orientation(ViewOrientation::Back);
+        assert!(cam.eye_rtc().y > 99.0 && cam.eye_rtc().z.abs() < 1e-9);
+
+        cam.set_orientation(ViewOrientation::Left);
+        assert!(cam.eye_rtc().x < -99.0 && cam.eye_rtc().z.abs() < 1e-9);
+
+        cam.set_orientation(ViewOrientation::Right);
+        assert!(cam.eye_rtc().x > 99.0 && cam.eye_rtc().z.abs() < 1e-9);
+
+        cam.set_orientation(ViewOrientation::Ne);
+        assert!(cam.eye_rtc().x > 0.0 && cam.eye_rtc().y > 0.0 && cam.eye_rtc().z > 0.0);
+
+        cam.set_orientation(ViewOrientation::Nw);
+        assert!(cam.eye_rtc().x < 0.0 && cam.eye_rtc().y > 0.0 && cam.eye_rtc().z > 0.0);
+
+        cam.set_orientation(ViewOrientation::Se);
+        assert!(cam.eye_rtc().x > 0.0 && cam.eye_rtc().y < 0.0 && cam.eye_rtc().z > 0.0);
+
+        cam.set_orientation(ViewOrientation::Sw);
+        assert!(cam.eye_rtc().x < 0.0 && cam.eye_rtc().y < 0.0 && cam.eye_rtc().z > 0.0);
+
+        // set_target_world roundtrip on large UTM coordinates.
+        let utm = [542_345.678, 9_876_543.210, 123.456];
+        cam.set_target_world(utm)?;
+        let rt = cam.target_world();
+        assert!((rt.x - utm[0]).abs() < 1e-9);
+        assert!((rt.y - utm[1]).abs() < 1e-9);
+        assert!((rt.z - utm[2]).abs() < 1e-9);
         Ok(())
     }
 }

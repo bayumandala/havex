@@ -679,6 +679,81 @@ fn write_section_rows<W: Write>(
     Ok(())
 }
 
+/// Named table section for structured Analyse CSV export.
+#[derive(Debug, Clone)]
+pub struct AnalyseCsvSection<'a> {
+    pub title: &'a str,
+    pub headers: &'a [&'a str],
+    pub rows: Vec<Vec<String>>,
+}
+
+/// Write structured Analyse result tables to a CSV file (comma-delimited).
+pub fn write_analyse_csv(
+    path: impl AsRef<Path>,
+    sections: &[AnalyseCsvSection<'_>],
+) -> Result<(), IoError> {
+    write_analyse_csv_with_delimiter(path, sections, ',')
+}
+
+/// Write structured Analyse result tables to a CSV file using a custom delimiter (e.g. `,` or `;`).
+pub fn write_analyse_csv_with_delimiter(
+    path: impl AsRef<Path>,
+    sections: &[AnalyseCsvSection<'_>],
+    delimiter: char,
+) -> Result<(), IoError> {
+    let file = File::create(path)?;
+    write_analyse_csv_writer_with_delimiter(file, sections, delimiter)
+}
+
+/// Write structured Analyse result tables as CSV to any `Write` sink (comma-delimited).
+pub fn write_analyse_csv_writer<W: Write>(
+    writer: W,
+    sections: &[AnalyseCsvSection<'_>],
+) -> Result<(), IoError> {
+    write_analyse_csv_writer_with_delimiter(writer, sections, ',')
+}
+
+/// Write structured Analyse result tables as CSV to any `Write` sink using a custom delimiter.
+pub fn write_analyse_csv_writer_with_delimiter<W: Write>(
+    writer: W,
+    sections: &[AnalyseCsvSection<'_>],
+    delimiter: char,
+) -> Result<(), IoError> {
+    let mut out = BufWriter::new(writer);
+    let mut wrote_any = false;
+    let mut delim_buf = [0u8; 4];
+    let delim_str = delimiter.encode_utf8(&mut delim_buf);
+    for section in sections {
+        if section.rows.is_empty() {
+            continue;
+        }
+        if wrote_any {
+            writeln!(out)?;
+        }
+        wrote_any = true;
+        writeln!(
+            out,
+            "Section{delim_str}{}",
+            escape_csv_field_with_delim(section.title, delimiter)
+        )?;
+        let header_line: Vec<String> = section
+            .headers
+            .iter()
+            .map(|h| escape_csv_field_with_delim(h, delimiter))
+            .collect();
+        writeln!(out, "{}", header_line.join(delim_str))?;
+        for row in &section.rows {
+            let line: Vec<String> = row
+                .iter()
+                .map(|cell| escape_csv_field_with_delim(cell, delimiter))
+                .collect();
+            writeln!(out, "{}", line.join(delim_str))?;
+        }
+    }
+    out.flush()?;
+    Ok(())
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {

@@ -2,7 +2,7 @@ use crate::dxf_reader::RawImportData;
 use crate::error::IoError;
 use havex_geom::{
     Aabb2, BatchSectionItem, BoundaryFeature, BoundaryPolygon, ContourPolyline, LocalFrame,
-    SurfaceSectionProfile, TinMesh, Vec2, Vec3,
+    Polyline3D, SurfaceSectionProfile, TextAnnotation, TinMesh, Vec2, Vec3,
 };
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -366,6 +366,99 @@ pub fn write_batch_sections_dxf_writer<W: Write>(
         let x_offset = (col as f64) * eff_col_spacing;
         let y_offset = -((row as f64) * eff_row_spacing);
         write_profiles_entities(&mut writer, &item.profiles, options, x_offset, y_offset)?;
+    }
+
+    writeln!(writer, "  0\nENDSEC\n  0\nEOF")?;
+    writer.flush()?;
+    Ok(())
+}
+
+/// Export Analyse 3D polylines/lines and text annotations to an ASCII DXF R12 file
+/// using full `f64` world coordinates (6 decimal places, no local shift).
+pub fn write_analyse_dxf(
+    path: &Path,
+    polylines: &[Polyline3D],
+    labels: &[TextAnnotation],
+) -> Result<(), IoError> {
+    let file = File::create(path)?;
+    let writer = BufWriter::with_capacity(64 * 1024, file);
+    write_analyse_dxf_writer(writer, polylines, labels)
+}
+
+/// Write Analyse 3D polylines/lines and text annotations as ASCII DXF R12 to any `Write` sink.
+pub fn write_analyse_dxf_writer<W: Write>(
+    mut writer: W,
+    polylines: &[Polyline3D],
+    labels: &[TextAnnotation],
+) -> Result<(), IoError> {
+    write_dxf_r12_header(&mut writer)?;
+
+    for poly in polylines {
+        if poly.vertices.len() < 2 {
+            continue;
+        }
+        for v in &poly.vertices {
+            if !v.is_finite() {
+                return Err(IoError::InvalidConfig(
+                    "analyse DXF polyline contains non-finite coordinate".to_string(),
+                ));
+            }
+        }
+        let layer = sanitize_dxf_layer_name(None, &poly.layer);
+        if !poly.closed && poly.vertices.len() == 2 {
+            let p0 = poly.vertices[0];
+            let p1 = poly.vertices[1];
+            writeln!(
+                writer,
+                "  0\nLINE\n  8\n{layer}\n 10\n{:.6}\n 20\n{:.6}\n 30\n{:.6}\n 11\n{:.6}\n 21\n{:.6}\n 31\n{:.6}",
+                p0.x, p0.y, p0.z, p1.x, p1.y, p1.z
+            )?;
+        } else {
+            let flags = if poly.closed { 9 } else { 8 };
+            writeln!(
+                writer,
+                "  0\nPOLYLINE\n  8\n{layer}\n 66\n1\n 70\n{flags}\n 10\n0.000000\n 20\n0.000000\n 30\n0.000000"
+            )?;
+            for v in &poly.vertices {
+                writeln!(
+                    writer,
+                    "  0\nVERTEX\n  8\n{layer}\n 10\n{:.6}\n 20\n{:.6}\n 30\n{:.6}\n 70\n32",
+                    v.x, v.y, v.z
+                )?;
+            }
+            writeln!(writer, "  0\nSEQEND\n  8\n{layer}")?;
+        }
+    }
+
+    for label in labels {
+        if !label.position.is_finite()
+            || !label.height.is_finite()
+            || label.height <= 0.0
+            || !label.rotation_deg.is_finite()
+        {
+            return Err(IoError::InvalidConfig(
+                "analyse DXF text label contains invalid coordinate, height, or rotation"
+                    .to_string(),
+            ));
+        }
+        let clean_text: String = label
+            .text
+            .chars()
+            .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
+            .collect();
+        if clean_text.trim().is_empty() {
+            continue;
+        }
+        let layer = sanitize_dxf_layer_name(None, &label.layer);
+        writeln!(
+            writer,
+            "  0\nTEXT\n  8\n{layer}\n 10\n{:.6}\n 20\n{:.6}\n 30\n{:.6}\n 40\n{:.4}\n  1\n{clean_text}\n 50\n{:.4}",
+            label.position.x,
+            label.position.y,
+            label.position.z,
+            label.height,
+            label.rotation_deg
+        )?;
     }
 
     writeln!(writer, "  0\nENDSEC\n  0\nEOF")?;

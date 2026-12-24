@@ -813,6 +813,83 @@ impl ViewportBackground {
     }
 }
 
+/// Schema version for exported `.hvxview` camera bookmark files.
+pub const HVXVIEW_SCHEMA_VERSION: u32 = 1;
+
+/// Saved 3D viewport camera viewpoint stored in full `f64` UTM world coordinates.
+///
+/// Storing `target_world` (instead of RTC-relative coordinates) ensures bookmarks remain exact
+/// even if the project's local RTC origin shifts across sessions or when shared via `.hvxview`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CameraBookmark {
+    pub name: String,
+    /// Orbit target / look-at pivot in full `f64` UTM meters `[E, N, Z]`.
+    pub target_world: [f64; 3],
+    /// Orbit radius from target to camera eye in meters (`> 0`).
+    pub distance: f64,
+    /// Camera azimuth around +Z in radians.
+    pub yaw_rad: f64,
+    /// Camera elevation angle in radians.
+    pub pitch_rad: f64,
+    /// Active projection mode (`Perspective` or `Orthographic`).
+    #[serde(default)]
+    pub projection: ViewportProjection,
+}
+
+impl CameraBookmark {
+    /// Validate and normalize a bookmark, returning `None` if any numeric field is non-finite,
+    /// `distance <= 0.0`, or `name` is blank.
+    pub fn sanitized(&self) -> Option<Self> {
+        let trimmed = self.name.trim();
+        if trimmed.is_empty()
+            || !self.target_world.iter().all(|v| v.is_finite())
+            || !self.distance.is_finite()
+            || self.distance <= 0.0
+            || !self.yaw_rad.is_finite()
+            || !self.pitch_rad.is_finite()
+        {
+            return None;
+        }
+        Some(Self {
+            name: trimmed.to_string(),
+            target_world: self.target_world,
+            distance: self.distance.clamp(0.1, 1_000_000.0),
+            yaw_rad: self.yaw_rad.rem_euclid(std::f64::consts::TAU),
+            pitch_rad: self.pitch_rad.clamp(-1.569, 1.569),
+            projection: self.projection,
+        })
+    }
+}
+
+/// Portable `.hvxview` JSON container for exporting and importing saved camera bookmarks.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ViewBookmarkFile {
+    #[serde(default = "default_hvxview_schema_version")]
+    pub schema_version: u32,
+    #[serde(default)]
+    pub bookmarks: Vec<CameraBookmark>,
+}
+
+fn default_hvxview_schema_version() -> u32 {
+    HVXVIEW_SCHEMA_VERSION
+}
+
+impl ViewBookmarkFile {
+    pub fn new(bookmarks: Vec<CameraBookmark>) -> Self {
+        Self {
+            schema_version: HVXVIEW_SCHEMA_VERSION,
+            bookmarks: bookmarks
+                .iter()
+                .filter_map(CameraBookmark::sanitized)
+                .collect(),
+        }
+    }
+
+    pub fn sanitized(&self) -> Self {
+        Self::new(self.bookmarks.clone())
+    }
+}
+
 /// Persisted project-level settings stored inside `project.json`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProjectSettings {
@@ -833,6 +910,9 @@ pub struct ProjectSettings {
     /// 3D viewport background color preset (`Default`, `Black`, `White`, or `Blue`).
     #[serde(default)]
     pub viewport_background: ViewportBackground,
+    /// Saved 3D viewport camera bookmarks persisted per project.
+    #[serde(default)]
+    pub camera_bookmarks: Vec<CameraBookmark>,
 }
 
 impl Default for ProjectSettings {
@@ -845,6 +925,7 @@ impl Default for ProjectSettings {
             surface_warm_cache_budget_mb: default_surface_warm_cache_budget_mb(),
             viewport_projection: ViewportProjection::default(),
             viewport_background: ViewportBackground::default(),
+            camera_bookmarks: Vec::new(),
         }
     }
 }
@@ -859,6 +940,11 @@ impl ProjectSettings {
             surface_warm_cache_budget_mb: self.surface_warm_cache_budget_mb.clamp(32, 4096),
             viewport_projection: self.viewport_projection,
             viewport_background: self.viewport_background,
+            camera_bookmarks: self
+                .camera_bookmarks
+                .iter()
+                .filter_map(CameraBookmark::sanitized)
+                .collect(),
         }
     }
 }
@@ -961,5 +1047,39 @@ mod tests {
             custom.sanitized().viewport_background,
             ViewportBackground::Blue
         );
+    }
+
+    #[test]
+    fn camera_bookmarks_sanitize_and_roundtrip_hvxview() {
+        let valid = CameraBookmark {
+            name: "  Pit North Wall  ".to_string(),
+            target_world: [542_123.456, 9_876_543.210, 85.5],
+            distance: 320.0,
+            yaw_rad: 1.25,
+            pitch_rad: 0.6,
+            projection: ViewportProjection::Orthographic,
+        };
+        let invalid_nan = CameraBookmark {
+            name: "Broken".to_string(),
+            target_world: [f64::NAN, 0.0, 0.0],
+            distance: 100.0,
+            yaw_rad: 0.0,
+            pitch_rad: 0.5,
+            projection: ViewportProjection::Perspective,
+        };
+        let invalid_blank = CameraBookmark {
+            name: "   ".to_string(),
+            target_world: [0.0, 0.0, 0.0],
+            distance: 100.0,
+            yaw_rad: 0.0,
+            pitch_rad: 0.5,
+            projection: ViewportProjection::Perspective,
+        };
+
+        let file = ViewBookmarkFile::new(vec![valid, invalid_nan, invalid_blank]);
+        assert_eq!(file.schema_version, HVXVIEW_SCHEMA_VERSION);
+        assert_eq!(file.bookmarks.len(), 1);
+        assert_eq!(file.bookmarks[0].name, "Pit North Wall");
+        assert_eq!(file.sanitized(), file);
     }
 }

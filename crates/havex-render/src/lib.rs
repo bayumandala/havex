@@ -9,7 +9,8 @@ pub mod mesh_gpu;
 pub mod point_gpu;
 
 pub use camera::{
-    Camera64, CameraUniform, Frustum64, Plane64, ProjectionMode, MAX_PITCH_RAD, MIN_CAMERA_DISTANCE,
+    Camera64, CameraUniform, Frustum64, Plane64, ProjectionMode, ViewOrientation, MAX_PITCH_RAD,
+    MIN_CAMERA_DISTANCE,
 };
 pub use chunk::{
     build_spatial_chunks, compute_project_origin, cull_chunks, rtc_f32_to_world_f64,

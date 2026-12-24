@@ -21,6 +21,7 @@ pub mod project_io;
 pub mod safe_write;
 pub mod sanitize;
 pub mod trash;
+pub mod view_bookmark;
 
 pub use ascii_reader::{
     read_ascii_file, read_ascii_reader, AsciiColumnMap, AsciiFormatConfig, Delimiter,
@@ -35,16 +36,18 @@ pub use cad_style::{
     truecolor_to_rgba, CadEntityStyle, CadLayerStyle, LineTypePattern,
 };
 pub use csv_writer::{
-    write_batch_sections_csv, write_batch_sections_csv_with_options,
-    write_batch_sections_csv_writer, write_batch_sections_csv_writer_with_options,
-    write_multi_seam_sr_csv, write_multi_seam_sr_csv_with_options, write_multi_seam_sr_csv_writer,
+    write_analyse_csv, write_analyse_csv_with_delimiter, write_analyse_csv_writer,
+    write_analyse_csv_writer_with_delimiter, write_batch_sections_csv,
+    write_batch_sections_csv_with_options, write_batch_sections_csv_writer,
+    write_batch_sections_csv_writer_with_options, write_multi_seam_sr_csv,
+    write_multi_seam_sr_csv_with_options, write_multi_seam_sr_csv_writer,
     write_multi_seam_sr_csv_writer_with_options, write_overdig_report_csv,
     write_overdig_report_csv_with_options, write_overdig_report_csv_writer,
     write_overdig_report_csv_writer_with_options, write_section_csv,
     write_section_csv_with_options, write_section_csv_writer,
     write_section_csv_writer_with_options, write_volume_report_csv,
     write_volume_report_csv_with_options, write_volume_report_csv_writer,
-    write_volume_report_csv_writer_with_options,
+    write_volume_report_csv_writer_with_options, AnalyseCsvSection,
 };
 pub use dgn_reader::{
     index_dgn_bytes, index_dgn_file, inspect_dgn_bytes, inspect_dgn_file, read_dgn_bytes,
@@ -62,12 +65,13 @@ pub use dxf_reader::{
 };
 pub use dxf_writer::{
     exclude_boundary_polylines_from_raw, extract_boundary_features,
-    extract_boundary_features_with_mode, extract_boundary_polygon, write_batch_sections_dxf,
-    write_batch_sections_dxf_writer, write_contours_dxf, write_contours_dxf_with_mode,
-    write_contours_dxf_with_mode_writer, write_contours_dxf_writer, write_section_dxf,
-    write_section_dxf_writer, write_tin_dxf_3dface, write_tin_dxf_3dface_with_breaklines,
-    write_tin_dxf_3dface_with_breaklines_writer, write_tin_dxf_3dface_writer, BoundaryHoleMode,
-    ContourDxfMode, SectionDxfMode, SectionDxfOptions,
+    extract_boundary_features_with_mode, extract_boundary_polygon, write_analyse_dxf,
+    write_analyse_dxf_writer, write_batch_sections_dxf, write_batch_sections_dxf_writer,
+    write_contours_dxf, write_contours_dxf_with_mode, write_contours_dxf_with_mode_writer,
+    write_contours_dxf_writer, write_section_dxf, write_section_dxf_writer, write_tin_dxf_3dface,
+    write_tin_dxf_3dface_with_breaklines, write_tin_dxf_3dface_with_breaklines_writer,
+    write_tin_dxf_3dface_writer, BoundaryHoleMode, ContourDxfMode, SectionDxfMode,
+    SectionDxfOptions,
 };
 pub use error::IoError;
 pub use gps_presets_io::{default_gps_presets_path, load_gps_presets, save_gps_presets};
@@ -135,3 +139,4 @@ pub use trash::{
     trash_layer, CorruptTrashEntry, RestoreOutcome, TrashEntry, TrashEntryMeta, TrashItemKind,
     TrashListResult, TrashManifest, TRASH_SCHEMA_VERSION,
 };
+pub use view_bookmark::{load_view_bookmarks_hvxview, save_view_bookmarks_hvxview};
