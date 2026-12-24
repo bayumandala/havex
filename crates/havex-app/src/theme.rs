@@ -34,6 +34,84 @@ pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(156, 166, 180);
 /// Muted grid ticks, units, and inactive metadata (~45% luminance).
 pub const TEXT_MUTED: Color32 = Color32::from_rgb(112, 122, 138);
 
+/// Semantic status colors for dialogs and inline feedback.
+pub const COLOR_ERROR: Color32 = Color32::from_rgb(245, 110, 110);
+pub const COLOR_WARNING: Color32 = Color32::from_rgb(245, 185, 85);
+pub const COLOR_SUCCESS: Color32 = Color32::from_rgb(120, 215, 155);
+pub const COLOR_INFO: Color32 = Color32::from_rgb(120, 190, 255);
+
+/// Primary action button (calm accent blue with high-contrast white text).
+pub fn primary_button(label: impl Into<String>) -> egui::Button<'static> {
+    egui::Button::new(
+        RichText::new(label.into())
+            .font(font_ui_medium(SIZE_UI))
+            .color(Color32::WHITE),
+    )
+    .fill(Color32::from_rgb(37, 99, 235))
+}
+
+/// Cautionary action button (amber tint for Move to Trash / Unlock / Convert).
+pub fn warning_button(label: impl Into<String>) -> egui::Button<'static> {
+    egui::Button::new(
+        RichText::new(label.into())
+            .font(font_ui_medium(SIZE_UI))
+            .color(Color32::from_rgb(255, 224, 150)),
+    )
+    .fill(Color32::from_rgb(110, 72, 18))
+    .stroke(egui::Stroke::new(1.0, Color32::from_rgb(217, 145, 42)))
+}
+
+/// Irreversible destructive action button (crimson fill with white text).
+pub fn danger_button(label: impl Into<String>) -> egui::Button<'static> {
+    egui::Button::new(
+        RichText::new(label.into())
+            .font(font_ui_medium(SIZE_UI))
+            .color(Color32::WHITE),
+    )
+    .fill(Color32::from_rgb(185, 45, 45))
+}
+
+/// Consume `Key::Escape` once so it closes only the active interaction or topmost modal.
+pub fn consume_escape_key(ctx: &egui::Context) -> bool {
+    ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+}
+
+/// Build a centered, draggable `egui::Window` that always re-centers whenever newly opened.
+///
+/// Returns `(window, just_opened)`. Callers may override `.resizable(true)`, `.collapsible(true)`,
+/// or `.default_width(...)`, and use `just_opened` to trigger one-shot initial focus or reset
+/// transient UI filters without stealing focus on subsequent frames.
+pub fn centered_dialog_window<'open>(
+    ctx: &egui::Context,
+    id: egui::Id,
+    title: impl Into<egui::WidgetText>,
+    open: &'open mut bool,
+) -> (egui::Window<'open>, bool) {
+    let curr_frame = ctx.cumulative_frame_nr();
+    let frame_key = id.with("havex_modal_last_frame");
+    let prev_frame = ctx.data_mut(|d| d.get_temp::<u64>(frame_key));
+    let just_opened = !matches!(
+        prev_frame,
+        Some(prev) if prev == curr_frame || prev.saturating_add(1) == curr_frame
+    );
+    ctx.data_mut(|d| d.insert_temp(frame_key, curr_frame));
+
+    let center = ctx.content_rect().center();
+    let mut window = egui::Window::new(title)
+        .id(id)
+        .order(egui::Order::Foreground)
+        .default_pos(center)
+        .pivot(egui::Align2::CENTER_CENTER)
+        .constrain(true)
+        .open(open)
+        .collapsible(false)
+        .resizable(false);
+    if just_opened {
+        window = window.current_pos(center);
+    }
+    (window, just_opened)
+}
+
 const INTER_REGULAR_TTF: &[u8] = include_bytes!("../assets/fonts/Inter-Regular.ttf");
 const INTER_MEDIUM_TTF: &[u8] = include_bytes!("../assets/fonts/Inter-Medium.ttf");
 const JETBRAINS_MONO_REGULAR_TTF: &[u8] =
@@ -166,5 +244,78 @@ mod tests {
         );
         assert_eq!(style.visuals.weak_text_color, Some(TEXT_SECONDARY));
         assert!(!style.interaction.selectable_labels);
+    }
+
+    #[test]
+    fn centered_dialog_recenters_on_reopen_and_stays_draggable_while_open() {
+        let ctx = egui::Context::default();
+        let id = egui::Id::unique("test_centered_dialog");
+        let mut opened_flags = Vec::new();
+
+        // Frame 1: first open -> just_opened = true
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let mut open = true;
+            let (win, just_opened) = centered_dialog_window(ui.ctx(), id, "Test", &mut open);
+            opened_flags.push(just_opened);
+            win.show(ui.ctx(), |ui| {
+                ui.label("body");
+            });
+        });
+        out.textures_delta.clear();
+
+        // Frame 2: consecutive open -> just_opened = false (user drag preserved)
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let mut open = true;
+            let (win, just_opened) = centered_dialog_window(ui.ctx(), id, "Test", &mut open);
+            opened_flags.push(just_opened);
+            win.show(ui.ctx(), |ui| {
+                ui.label("body");
+            });
+        });
+        out.textures_delta.clear();
+
+        // Frame 3: dialog hidden (e.g. closed or Pick in 3D active)
+        let mut out = ctx.run_ui(egui::RawInput::default(), |_ui| {});
+        out.textures_delta.clear();
+
+        // Frame 4: reopened -> just_opened = true (re-centered)
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let mut open = true;
+            let (win, just_opened) = centered_dialog_window(ui.ctx(), id, "Test", &mut open);
+            opened_flags.push(just_opened);
+            win.show(ui.ctx(), |ui| {
+                ui.label("body");
+            });
+        });
+        out.textures_delta.clear();
+
+        assert_eq!(opened_flags, vec![true, false, true]);
+    }
+
+    #[test]
+    fn consume_escape_key_prevents_same_frame_bleed_through() {
+        let ctx = egui::Context::default();
+        let mut input = egui::RawInput::default();
+        input.events.push(egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+
+        let mut first = false;
+        let mut second = false;
+        let mut out = ctx.run_ui(input, |ui| {
+            first = consume_escape_key(ui.ctx());
+            second = consume_escape_key(ui.ctx());
+        });
+        out.textures_delta.clear();
+
+        assert!(first, "first consumer (e.g. Pick in 3D) must receive Esc");
+        assert!(
+            !second,
+            "second consumer (e.g. TIN dialog in same frame) must not receive Esc"
+        );
     }
 }

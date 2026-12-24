@@ -15,7 +15,7 @@ struct SettingsSubmit {
     apply_defaults: bool,
 }
 
-/// Render the `File → Project Settings...` modal dialog (4 tabs: Project Info, Units, Mining Defaults, Export).
+/// Render modal `File → Pengaturan Proyek...` (5 tab: Info Proyek, Satuan, Default Tambang, Ekspor, Kalibrasi GPS).
 pub fn show_project_settings_modal(ctx: &egui::Context, state: &mut AppState) {
     let mut submit: Option<SettingsSubmit> = None;
     let mut close_modal = false;
@@ -23,49 +23,50 @@ pub fn show_project_settings_modal(ctx: &egui::Context, state: &mut AppState) {
     let gps_cal = &mut state.gps_calibration;
     if let Some(dialog) = state.project_settings_dialog.as_mut() {
         let mut open = true;
-        egui::Window::new("Project Settings")
-            .id(egui::Id::unique("havex_project_settings_modal"))
-            .order(egui::Order::Foreground)
-            .default_pos(ctx.content_rect().center())
-            .pivot(egui::Align2::CENTER_CENTER)
-            .open(&mut open)
-            .collapsible(false)
+        let (window, _just_opened) = crate::theme::centered_dialog_window(
+            ctx,
+            egui::Id::unique("havex_project_settings_modal"),
+            "Pengaturan Proyek",
+            &mut open,
+        );
+        window
             .resizable(true)
-            .default_width(580.0)
-            .min_width(480.0)
+            .default_width(600.0)
+            .min_width(500.0)
             .show(ctx, |ui| {
                 // Tab bar
                 ui.horizontal_wrapped(|ui| {
                     ui.selectable_value(
                         &mut dialog.active_tab,
                         ProjectSettingsTab::ProjectInfo,
-                        "Project Info & CRS",
+                        "Info Proyek & CRS",
                     );
                     ui.selectable_value(
                         &mut dialog.active_tab,
                         ProjectSettingsTab::Units,
-                        "Units & Format",
+                        "Satuan & Format",
                     );
                     ui.selectable_value(
                         &mut dialog.active_tab,
                         ProjectSettingsTab::MiningDefaults,
-                        "Mining Defaults",
+                        "Default Tambang",
                     );
                     ui.selectable_value(
                         &mut dialog.active_tab,
                         ProjectSettingsTab::Export,
-                        "Export",
+                        "Ekspor",
                     );
                     ui.selectable_value(
                         &mut dialog.active_tab,
                         ProjectSettingsTab::GpsCalibration,
-                        "GPS Calibration (Havvr)",
+                        "Kalibrasi GPS (Havvr)",
                     );
                 });
                 ui.separator();
 
                 egui::ScrollArea::vertical()
-                    .max_height(380.0)
+                    .min_scrolled_height(360.0)
+                    .max_height(400.0)
                     .show(ui, |ui| match dialog.active_tab {
                         ProjectSettingsTab::ProjectInfo => show_project_info_tab(ui, dialog),
                         ProjectSettingsTab::Units => show_units_tab(ui, dialog),
@@ -76,29 +77,26 @@ pub fn show_project_settings_modal(ctx: &egui::Context, state: &mut AppState) {
                         }
                     });
 
-                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                if crate::theme::consume_escape_key(ctx) {
                     close_modal = true;
                 }
 
                 if let Some(ref err) = dialog.error {
                     ui.add_space(4.0);
-                    ui.label(RichText::new(err).color(Color32::from_rgb(245, 110, 110)));
+                    ui.label(RichText::new(err).color(crate::theme::COLOR_ERROR));
                 }
 
                 ui.separator();
                 ui.horizontal(|ui| {
-                    ui.small("Settings are saved in project.json when saving the .havex project.");
+                    ui.small("Pengaturan disimpan ke project.json saat menyimpan proyek .havex.");
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Cancel").clicked() {
-                            close_modal = true;
-                        }
-                        if ui.button("Apply & Save").clicked() {
+                        if ui.add(crate::theme::primary_button("Terapkan & Simpan")).clicked() {
                             let epsg_trimmed = dialog.draft_epsg_text.trim();
                             let parsed_epsg = if epsg_trimmed.is_empty() {
                                 Ok(None)
                             } else {
                                 epsg_trimmed.parse::<u32>().map(Some).map_err(|_| {
-                                    "EPSG code must be a positive integer (e.g. 32750)".to_string()
+                                    "[Info Proyek & CRS] Kode EPSG harus berupa bilangan bulat positif (mis. 32750).".to_string()
                                 })
                             };
 
@@ -125,6 +123,9 @@ pub fn show_project_settings_modal(ctx: &egui::Context, state: &mut AppState) {
                                     dialog.error = Some(msg);
                                 }
                             }
+                        }
+                        if ui.button("Batal").clicked() {
+                            close_modal = true;
                         }
                     });
                 });
@@ -162,19 +163,19 @@ fn show_project_info_tab(ui: &mut egui::Ui, dialog: &mut crate::state::ProjectSe
         .num_columns(2)
         .spacing([12.0, 6.0])
         .show(ui, |ui| {
-            ui.label("Project Name:");
+            ui.label("Nama Proyek:");
             ui.add(egui::TextEdit::singleline(&mut dialog.draft_name).desired_width(300.0));
             ui.end_row();
 
             ui.label("Site / Pit:");
             ui.add(
                 egui::TextEdit::singleline(&mut dialog.draft_settings.info.site_name)
-                    .hint_text("Optional site or pit name")
+                    .hint_text("Nama site atau pit (opsional)")
                     .desired_width(300.0),
             );
             ui.end_row();
 
-            ui.label("Description:");
+            ui.label("Deskripsi:");
             ui.add(
                 egui::TextEdit::multiline(&mut dialog.draft_settings.info.description)
                     .desired_rows(2)
@@ -184,21 +185,21 @@ fn show_project_info_tab(ui: &mut egui::Ui, dialog: &mut crate::state::ProjectSe
         });
 
     ui.add_space(8.0);
-    ui.strong("Coordinate Reference System (CRS)");
-    ui.small("1 project = 1 UTM zone (metadata only, no automatic reprojection).");
+    ui.strong("Sistem Referensi Koordinat (CRS)");
+    ui.small("1 proyek = 1 zona UTM (hanya metadata, tanpa reproyeksi otomatis).");
     ui.add_space(4.0);
 
     egui::Grid::new("proj_settings_crs_grid")
         .num_columns(2)
         .spacing([12.0, 6.0])
         .show(ui, |ui| {
-            ui.label("UTM Preset:");
+            ui.label("Preset UTM:");
             let selected_preset = dialog
                 .draft_crs
                 .epsg
                 .and_then(|e| COMMON_UTM_PRESETS.iter().find(|&&(code, _)| code == e))
                 .map(|(code, name)| format!("EPSG:{code} — {name}"))
-                .unwrap_or_else(|| "Custom / Unspecified".to_string());
+                .unwrap_or_else(|| "Kustom / Belum Ditentukan".to_string());
 
             egui::ComboBox::from_id_salt("proj_settings_utm_preset")
                 .width(300.0)
@@ -216,24 +217,24 @@ fn show_project_info_tab(ui: &mut egui::Ui, dialog: &mut crate::state::ProjectSe
                 });
             ui.end_row();
 
-            ui.label("EPSG Code:");
+            ui.label("Kode EPSG:");
             ui.add(
                 egui::TextEdit::singleline(&mut dialog.draft_epsg_text)
-                    .hint_text("e.g. 32750")
+                    .hint_text("mis. 32750")
                     .desired_width(140.0),
             );
             ui.end_row();
 
-            ui.label("CRS Name:");
+            ui.label("Nama CRS:");
             ui.add(egui::TextEdit::singleline(&mut dialog.draft_crs.name).desired_width(300.0));
             ui.end_row();
         });
 
     ui.add_space(8.0);
-    ui.strong("Project RTC Origin (Canonical Meters)");
+    ui.strong("Origin RTC Proyek (Meter Kanonik)");
     ui.checkbox(
         &mut dialog.draft_settings.info.lock_project_origin,
-        "Lock manual RTC origin [E, N, Z] (unchecked = auto from first layer)",
+        "Kunci origin RTC manual [E, N, Z] (tidak dicentang = otomatis dari layer pertama)",
     );
     ui.add_enabled_ui(dialog.draft_settings.info.lock_project_origin, |ui| {
         ui.horizontal(|ui| {
@@ -263,14 +264,14 @@ fn show_project_info_tab(ui: &mut egui::Ui, dialog: &mut crate::state::ProjectSe
 
     ui.add_space(8.0);
     ui.separator();
-    ui.strong("3D Viewport");
-    ui.small("Projection model saved per project (can also be toggled from the viewport toolbar).");
+    ui.strong("Viewport 3D");
+    ui.small("Mode proyeksi disimpan per proyek (bisa juga diubah dari toolbar viewport).");
     ui.add_space(4.0);
     egui::Grid::new("proj_settings_viewport_grid")
         .num_columns(2)
         .spacing([12.0, 6.0])
         .show(ui, |ui| {
-            ui.label("Projection Mode:");
+            ui.label("Mode Proyeksi:");
             egui::ComboBox::from_id_salt("proj_settings_viewport_projection")
                 .width(240.0)
                 .selected_text(dialog.draft_settings.viewport_projection.label())
@@ -288,7 +289,7 @@ fn show_project_info_tab(ui: &mut egui::Ui, dialog: &mut crate::state::ProjectSe
                 });
             ui.end_row();
 
-            ui.label("Background Color:");
+            ui.label("Warna Latar:");
             egui::ComboBox::from_id_salt("proj_settings_viewport_background")
                 .width(240.0)
                 .selected_text(dialog.draft_settings.viewport_background.label())
@@ -307,8 +308,8 @@ fn show_project_info_tab(ui: &mut egui::Ui, dialog: &mut crate::state::ProjectSe
 
 fn show_units_tab(ui: &mut egui::Ui, dialog: &mut crate::state::ProjectSettingsDialogState) {
     ui.horizontal(|ui| {
-        ui.strong("Quick Preset:");
-        if ui.button("Metric (SI)").clicked() {
+        ui.strong("Preset Cepat:");
+        if ui.button("Metrik (SI)").clicked() {
             dialog.draft_settings.units = UnitSettings::metric_si();
         }
         if ui.button("Imperial (US)").clicked() {
@@ -316,7 +317,7 @@ fn show_units_tab(ui: &mut egui::Ui, dialog: &mut crate::state::ProjectSettingsD
         }
     });
     ui.small(
-        "Geometry import/export (DXF/DGN/hvxbin) stays in canonical meters. Selected units apply to UI display, inputs, and CSV calculation reports.",
+        "Impor/ekspor geometri (DXF/DGN/hvxbin) tetap dalam meter kanonik. Satuan terpilih berlaku untuk tampilan UI, input, dan laporan CSV.",
     );
     ui.add_space(6.0);
 
@@ -325,7 +326,7 @@ fn show_units_tab(ui: &mut egui::Ui, dialog: &mut crate::state::ProjectSettingsD
         .num_columns(2)
         .spacing([12.0, 6.0])
         .show(ui, |ui| {
-            ui.label("Length / Elevation:");
+            ui.label("Panjang / Elevasi:");
             egui::ComboBox::from_id_salt("proj_unit_length")
                 .width(240.0)
                 .selected_text(units.length.label())
@@ -336,7 +337,7 @@ fn show_units_tab(ui: &mut egui::Ui, dialog: &mut crate::state::ProjectSettingsD
                 });
             ui.end_row();
 
-            ui.label("Area:");
+            ui.label("Luas:");
             egui::ComboBox::from_id_salt("proj_unit_area")
                 .width(240.0)
                 .selected_text(units.area.label())
@@ -358,7 +359,7 @@ fn show_units_tab(ui: &mut egui::Ui, dialog: &mut crate::state::ProjectSettingsD
                 });
             ui.end_row();
 
-            ui.label("Coal Mass:");
+            ui.label("Massa Batubara:");
             egui::ComboBox::from_id_salt("proj_unit_mass")
                 .width(240.0)
                 .selected_text(units.mass.label())
@@ -369,7 +370,7 @@ fn show_units_tab(ui: &mut egui::Ui, dialog: &mut crate::state::ProjectSettingsD
                 });
             ui.end_row();
 
-            ui.label("Slope / Grade:");
+            ui.label("Kemiringan / Grade:");
             egui::ComboBox::from_id_salt("proj_unit_slope")
                 .width(240.0)
                 .selected_text(units.slope.label())
@@ -380,7 +381,7 @@ fn show_units_tab(ui: &mut egui::Ui, dialog: &mut crate::state::ProjectSettingsD
                 });
             ui.end_row();
 
-            ui.label("Axis Labels:");
+            ui.label("Label Sumbu:");
             egui::ComboBox::from_id_salt("proj_unit_axes")
                 .width(240.0)
                 .selected_text(units.axis_labels.label())
@@ -391,15 +392,15 @@ fn show_units_tab(ui: &mut egui::Ui, dialog: &mut crate::state::ProjectSettingsD
                 });
             ui.end_row();
 
-            ui.label("Coordinate Decimals:");
+            ui.label("Desimal Koordinat:");
             ui.add(egui::DragValue::new(&mut units.coord_decimals).range(0..=6));
             ui.end_row();
 
-            ui.label("Area / Vol / Mass Decimals:");
+            ui.label("Desimal Luas / Vol / Massa:");
             ui.add(egui::DragValue::new(&mut units.metric_decimals).range(0..=4));
             ui.end_row();
 
-            ui.label("Stripping Ratio Decimals:");
+            ui.label("Desimal Stripping Ratio:");
             ui.add(egui::DragValue::new(&mut units.sr_decimals).range(0..=4));
             ui.end_row();
         });
@@ -407,7 +408,7 @@ fn show_units_tab(ui: &mut egui::Ui, dialog: &mut crate::state::ProjectSettingsD
     ui.add_space(6.0);
     let (ax, ay, az) = units.axis_labels.labels();
     ui.group(|ui| {
-        ui.small(RichText::new("Preview").strong());
+        ui.small(RichText::new("Pratinjau").strong());
         ui.monospace(format!(
             "{ax}: {} | {ay}: {} | {az}: {} | Slope: {}",
             units.format_length(500_123.456),
@@ -416,7 +417,7 @@ fn show_units_tab(ui: &mut egui::Ui, dialog: &mut crate::state::ProjectSettingsD
             units.format_slope_deg(30.0),
         ));
         ui.monospace(format!(
-            "Vol: {} | Area: {} | Mass: {} | SR: {}",
+            "Vol: {} | Luas: {} | Massa: {} | SR: {}",
             units.format_volume(12_500.0),
             units.format_area(10_000.0),
             units.format_mass(3_250.0),
@@ -433,16 +434,14 @@ fn show_mining_defaults_tab(
     let lu = units.length.symbol();
     let md = &mut dialog.draft_settings.mining_defaults;
 
-    ui.small(
-        "Default engineering values for new seam rows, overdig checks, contours, and sections.",
-    );
+    ui.small("Nilai bawaan teknik untuk baris seam baru, cek overdig, kontur, dan penampang.");
     ui.add_space(6.0);
 
     egui::Grid::new("proj_settings_mining_grid")
         .num_columns(2)
         .spacing([12.0, 6.0])
         .show(ui, |ui| {
-            ui.label("Default Coal SG:");
+            ui.label("SG Batubara Default:");
             ui.add(
                 egui::DragValue::new(&mut md.coal_sg)
                     .speed(0.01)
@@ -452,7 +451,7 @@ fn show_mining_defaults_tab(
             );
             ui.end_row();
 
-            ui.label("Default Coal Recovery:");
+            ui.label("Recovery Batubara Default:");
             ui.add(
                 egui::DragValue::new(&mut md.coal_recovery)
                     .speed(0.01)
@@ -461,7 +460,7 @@ fn show_mining_defaults_tab(
             );
             ui.end_row();
 
-            ui.label("Default Cut-off Thickness (CoT):");
+            ui.label("Cut-off Thickness (CoT) Default:");
             let mut cot_disp = units.length_from_m(md.coal_cot_m);
             if ui
                 .add(
@@ -477,7 +476,7 @@ fn show_mining_defaults_tab(
             }
             ui.end_row();
 
-            ui.label("Default Overdig Tolerance (±τ):");
+            ui.label("Toleransi Overdig (±τ) Default:");
             let mut tol_disp = units.length_from_m(md.overdig_tolerance_m);
             if ui
                 .add(
@@ -493,7 +492,7 @@ fn show_mining_defaults_tab(
             }
             ui.end_row();
 
-            ui.label("Default Contour Minor Interval:");
+            ui.label("Interval Kontur Minor Default:");
             let mut minor_disp = units.length_from_m(md.contour_minor_interval_m);
             if ui
                 .add(
@@ -509,7 +508,7 @@ fn show_mining_defaults_tab(
             }
             ui.end_row();
 
-            ui.label("Default Contour Major Interval:");
+            ui.label("Interval Kontur Mayor Default:");
             let mut major_disp = units.length_from_m(md.contour_major_interval_m);
             if ui
                 .add(
@@ -527,7 +526,7 @@ fn show_mining_defaults_tab(
             }
             ui.end_row();
 
-            ui.label("Default Cross-Section VE:");
+            ui.label("VE Cross-Section Default:");
             ui.add(
                 egui::DragValue::new(&mut md.section_ve)
                     .speed(0.25)
@@ -541,21 +540,21 @@ fn show_mining_defaults_tab(
     ui.add_space(6.0);
     ui.checkbox(
         &mut dialog.apply_defaults_to_current,
-        "Also update active Overdig tolerance & Cross-Section VE forms on Apply",
+        "Perbarui juga form toleransi Overdig & VE Cross-Section yang sedang aktif saat Terapkan",
     );
 
     ui.add_space(10.0);
     ui.separator();
-    ui.strong("Memory & Cache");
+    ui.strong("Memori & Cache");
     ui.small(
-        "Hidden .hvxsfc surfaces stay Warm in RAM up to this budget for instant re-toggle; oldest hidden surfaces evict back to Cold.",
+        "Surface .hvxsfc yang disembunyikan tetap Warm di RAM hingga batas ini agar tampil instan; surface terlama akan dieviksi ke Cold.",
     );
     ui.add_space(4.0);
     egui::Grid::new("proj_settings_memory_grid")
         .num_columns(2)
         .spacing([12.0, 6.0])
         .show(ui, |ui| {
-            ui.label("Surface Warm Cache Budget:");
+            ui.label("Batas Warm Cache Surface:");
             ui.add(
                 egui::DragValue::new(&mut dialog.draft_settings.surface_warm_cache_budget_mb)
                     .speed(16.0)
@@ -569,7 +568,7 @@ fn show_mining_defaults_tab(
 fn show_export_tab(ui: &mut egui::Ui, dialog: &mut crate::state::ProjectSettingsDialogState) {
     let export = &mut dialog.draft_settings.export;
     ui.small(
-        "CSV calculation reports use the project unit system & delimiter below. DXF geometry always exports in canonical meters.",
+        "Laporan kalkulasi CSV memakai sistem satuan & pemisah di bawah. Geometri DXF selalu diekspor dalam meter kanonik.",
     );
     ui.add_space(6.0);
 
@@ -577,7 +576,7 @@ fn show_export_tab(ui: &mut egui::Ui, dialog: &mut crate::state::ProjectSettings
         .num_columns(2)
         .spacing([12.0, 6.0])
         .show(ui, |ui| {
-            ui.label("CSV Delimiter:");
+            ui.label("Pemisah Kolom CSV:");
             egui::ComboBox::from_id_salt("proj_export_csv_delim")
                 .width(240.0)
                 .selected_text(export.csv_delimiter.label())
@@ -588,11 +587,11 @@ fn show_export_tab(ui: &mut egui::Ui, dialog: &mut crate::state::ProjectSettings
                 });
             ui.end_row();
 
-            ui.label("CSV Decimal Precision:");
+            ui.label("Presisi Desimal CSV:");
             ui.add(egui::DragValue::new(&mut export.csv_decimals).range(0..=6));
             ui.end_row();
 
-            ui.label("Default DXF Contour Mode:");
+            ui.label("Mode Kontur DXF Default:");
             egui::ComboBox::from_id_salt("proj_export_dxf_contour")
                 .width(240.0)
                 .selected_text(export.dxf_contour_mode.label())
@@ -603,7 +602,7 @@ fn show_export_tab(ui: &mut egui::Ui, dialog: &mut crate::state::ProjectSettings
                 });
             ui.end_row();
 
-            ui.label("Default DXF Section Mode:");
+            ui.label("Mode Penampang DXF Default:");
             egui::ComboBox::from_id_salt("proj_export_dxf_section")
                 .width(240.0)
                 .selected_text(export.dxf_section_mode.label())
@@ -614,14 +613,14 @@ fn show_export_tab(ui: &mut egui::Ui, dialog: &mut crate::state::ProjectSettings
                 });
             ui.end_row();
 
-            ui.label("DXF Coordinate Decimals (min 6):");
+            ui.label("Desimal Koordinat DXF (min 6):");
             ui.add(egui::DragValue::new(&mut export.dxf_decimals).range(6..=9));
             ui.end_row();
         });
 }
 
 fn show_gps_calibration_tab(ui: &mut egui::Ui, gps: &mut GpsCalibrationUiState) {
-    ui.strong("GPS Calibration (Havvr Android Viewer)");
+    ui.strong("Kalibrasi GPS (Havvr Android Viewer)");
     ui.small(
         "Preset kalibrasi disimpan lokal di mesin ini (%LOCALAPPDATA%\\Havex\\gps_presets.json) dan TIDAK pernah ditulis ke project.json / folder .havex/.",
     );

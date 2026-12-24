@@ -713,6 +713,99 @@ fn build_tin_dialog_defaults_new_group_then_dropdown_and_custom_name() {
 }
 
 #[test]
+fn build_tin_dialog_switches_source_group_and_layer_and_preserves_custom_name() {
+    let dxf_a = temp_test_path("build_tin_src_group_a.dxf");
+    let dxf_b = temp_test_path("build_tin_src_group_b.dxf");
+    write_surface_with_embedded_polygons_dxf(&dxf_a, 500_000.0, 9_800_000.0);
+    write_surface_with_embedded_polygons_dxf(&dxf_b, 501_000.0, 9_800_000.0);
+
+    let mut state = AppState::new();
+    state.import_cad_file(&dxf_a).unwrap();
+    state.import_cad_file(&dxf_b).unwrap();
+
+    // Rename layer in group B so we can assert distinct layer names across groups.
+    let group_b_name = dxf_b
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap()
+        .to_string();
+    let layer_a_id = state
+        .boundaries
+        .iter()
+        .find(|b| b.resolved_file_group() != group_b_name && b.name == "TOPO")
+        .unwrap()
+        .id
+        .clone();
+    let layer_b = state
+        .boundaries
+        .iter_mut()
+        .find(|b| b.resolved_file_group() == group_b_name && b.name == "TOPO")
+        .unwrap();
+    layer_b.name = "PIT_DESIGN".to_string();
+    let layer_b_id = layer_b.id.clone();
+
+    // Opening directly for layer B (right-click flow) selects group B & PIT_DESIGN automatically.
+    state.open_build_tin_dialog(&layer_b_id).unwrap();
+    let dlg = state.build_tin_dialog.as_ref().unwrap();
+    match &dlg.source {
+        havex_app::state::BuildSurfaceDialogSource::CadLayer {
+            cad_layer_id,
+            source_layer_name,
+        } => {
+            assert_eq!(cad_layer_id, &layer_b_id);
+            assert_eq!(source_layer_name, "PIT_DESIGN");
+        }
+        other => panic!("expected CadLayer source, got {other:?}"),
+    }
+    assert_eq!(dlg.surface_name, "PIT_DESIGN");
+
+    // Switching source layer to group A updates source + default surface_name when unedited.
+    state.set_build_tin_source_cad_layer(&layer_a_id).unwrap();
+    let dlg = state.build_tin_dialog.as_ref().unwrap();
+    match &dlg.source {
+        havex_app::state::BuildSurfaceDialogSource::CadLayer {
+            cad_layer_id,
+            source_layer_name,
+        } => {
+            assert_eq!(cad_layer_id, &layer_a_id);
+            assert_eq!(source_layer_name, "TOPO");
+        }
+        other => panic!("expected CadLayer source, got {other:?}"),
+    }
+    assert_eq!(dlg.surface_name, "TOPO");
+
+    // Once user types a custom surface name, switching source layer preserves it.
+    state.build_tin_dialog.as_mut().unwrap().surface_name = "CUSTOM_SURF".to_string();
+    state.set_build_tin_source_cad_layer(&layer_b_id).unwrap();
+    let dlg = state.build_tin_dialog.as_ref().unwrap();
+    assert_eq!(dlg.surface_name, "CUSTOM_SURF");
+
+    // Ribbon resolver picks a layer from the selected CAD group when a CAD group is selected,
+    // and picks the exact layer when a CAD layer is selected.
+    state.selected_tree_item = Some(havex_app::state::SelectedTreeItem::CadFile(
+        group_b_name.clone(),
+    ));
+    let resolved_from_group =
+        havex_app::panels::ribbon::resolve_build_tin_cad_layer_id(&state).unwrap();
+    let resolved_bnd = state
+        .boundaries
+        .iter()
+        .find(|b| b.id == resolved_from_group)
+        .unwrap();
+    assert_eq!(resolved_bnd.resolved_file_group(), group_b_name);
+    assert!(resolved_bnd.can_build_surface());
+
+    state.selected_tree_item = Some(havex_app::state::SelectedTreeItem::CadLayer(
+        layer_b_id.clone(),
+    ));
+    let resolved_from_layer = havex_app::panels::ribbon::resolve_build_tin_cad_layer_id(&state);
+    assert_eq!(resolved_from_layer.as_deref(), Some(layer_b_id.as_str()));
+
+    let _ = fs::remove_file(&dxf_a);
+    let _ = fs::remove_file(&dxf_b);
+}
+
+#[test]
 fn drag_and_drop_dgn_opens_import_group_and_dxf_prompts_target_group() {
     let e0 = 500_000.0;
     let n0 = 9_800_000.0;

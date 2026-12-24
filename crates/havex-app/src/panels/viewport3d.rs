@@ -1,4 +1,6 @@
-use crate::state::{AppState, InteractionMode, PickBoxDrag, PickBoxMode};
+use crate::state::{
+    AppState, InteractionMode, PickBoxDrag, PickBoxMode, SnapQueryMode, SnapSourceKind,
+};
 use crate::theme;
 use egui::{Color32, Pos2, Rect, Sense, Stroke, TextureId, Vec2 as EguiVec2};
 use havex_geom::Vec3;
@@ -266,6 +268,14 @@ pub fn show_viewport3d(
     }
 
     // 3. Exact f64 CPU raycast picking on hover & click (never reads f32 GPU depth buffer).
+    let is_analyse_mode = matches!(
+        state.interaction_mode,
+        InteractionMode::Measure3D | InteractionMode::MeasurePolyline
+    );
+    if !is_analyse_mode {
+        state.analyse.hover_preview = None;
+    }
+
     if let Some(pointer_pos) = response.hover_pos() {
         if rect.contains(pointer_pos) {
             let sx = f64::from(pointer_pos.x - rect.min.x);
@@ -276,6 +286,53 @@ pub fn show_viewport3d(
             match state.pick_screen_f64(sx, sy, vw, vh) {
                 Ok(hit) => {
                     state.hover_pick = hit.clone();
+
+                    if is_analyse_mode {
+                        if let Err(err) =
+                            state.update_analyse_hover_preview(sx, sy, vw, vh, hit.as_ref())
+                        {
+                            state.last_error = Some(err.to_string());
+                        }
+                    }
+
+                    // Bare `S` (force Vertex) / `E` (force Segment) hotkeys during Analyse modes.
+                    // Strictly requires no modifiers so `Ctrl+S` Save Project keeps working.
+                    if is_analyse_mode && !ui.ctx().egui_wants_keyboard_input() {
+                        let (bare_s, bare_e) = ui.input_mut(|i| {
+                            if !i.modifiers.is_none() {
+                                return (false, false);
+                            }
+                            let s = i.consume_key(egui::Modifiers::NONE, egui::Key::S);
+                            let e = if s {
+                                false
+                            } else {
+                                i.consume_key(egui::Modifiers::NONE, egui::Key::E)
+                            };
+                            (s, e)
+                        });
+                        if bare_s {
+                            if let Err(err) = state.pick_and_record_analyse_point(
+                                sx,
+                                sy,
+                                vw,
+                                vh,
+                                SnapQueryMode::ForceVertex,
+                            ) {
+                                state.last_error = Some(err.to_string());
+                            }
+                        } else if bare_e {
+                            if let Err(err) = state.pick_and_record_analyse_point(
+                                sx,
+                                sy,
+                                vw,
+                                vh,
+                                SnapQueryMode::ForceSegment,
+                            ) {
+                                state.last_error = Some(err.to_string());
+                            }
+                        }
+                    }
+
                     if response.clicked_by(egui::PointerButton::Primary) {
                         if matches!(
                             state.interaction_mode,
@@ -295,14 +352,22 @@ pub fn show_viewport3d(
                             {
                                 state.last_error = Some(err.to_string());
                             }
+                        } else if is_analyse_mode {
+                            if let Err(err) = state.pick_and_record_analyse_point(
+                                sx,
+                                sy,
+                                vw,
+                                vh,
+                                SnapQueryMode::Auto,
+                            ) {
+                                state.last_error = Some(err.to_string());
+                            }
                         } else if let Some(pick) = hit {
                             match state.interaction_mode.clone() {
                                 InteractionMode::Navigate => {
                                     state.last_click_pick = Some(pick);
                                 }
-                                InteractionMode::Measure3D => {
-                                    state.record_measure_point(pick.point);
-                                }
+                                InteractionMode::Measure3D | InteractionMode::MeasurePolyline => {}
                                 InteractionMode::PickVolumeBoundary { .. }
                                 | InteractionMode::DrawVolumeBoundaryBox { .. }
                                 | InteractionMode::PickSurfaceCropBoundary { .. } => {}
@@ -332,7 +397,7 @@ pub fn show_viewport3d(
         }
     }
 
-    if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+    if !ui.ctx().egui_wants_keyboard_input() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
         match state.interaction_mode {
             InteractionMode::PickVolumeBoundary { .. } => {
                 if let Err(err) = state.commit_pick_volume_boundary() {
@@ -344,20 +409,37 @@ pub fn show_viewport3d(
                     state.last_error = Some(err.to_string());
                 }
             }
+            InteractionMode::MeasurePolyline => {
+                if let Err(err) = state.finish_analyse_polyline() {
+                    state.last_error = Some(err.to_string());
+                }
+            }
             _ => {}
         }
     }
 
-    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+    if !ui.ctx().egui_wants_keyboard_input()
+        && state.interaction_mode == InteractionMode::MeasurePolyline
+        && ui.input(|i| i.key_pressed(egui::Key::Backspace))
+    {
+        state.pop_analyse_polyline_point();
+    }
+
+    if !matches!(state.interaction_mode, InteractionMode::Navigate)
+        && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+    {
         match state.interaction_mode {
             InteractionMode::DrawSectionLine | InteractionMode::DrawSectionPolyline => {
                 state.interaction_mode = InteractionMode::Navigate;
-                state.status_message = "Exited section drawing mode.".to_string();
+                state.status_message = "Keluar dari mode gambar garis section.".to_string();
             }
             InteractionMode::ZoomWindow => {
                 state.zoom_window_start = None;
                 state.interaction_mode = InteractionMode::Navigate;
-                state.status_message = "Cancelled Zoom Window.".to_string();
+                state.status_message = "Zoom Window dibatalkan.".to_string();
+            }
+            InteractionMode::Measure3D | InteractionMode::MeasurePolyline => {
+                state.cancel_analyse_mode();
             }
             InteractionMode::PickVolumeBoundary { .. } => {
                 state.cancel_pick_volume_boundary();
@@ -368,7 +450,7 @@ pub fn show_viewport3d(
             InteractionMode::PickSurfaceCropBoundary { .. } => {
                 state.cancel_pick_surface_crop_boundary();
             }
-            _ => {}
+            InteractionMode::Navigate => {}
         }
     }
 
@@ -490,11 +572,62 @@ fn draw_boundary_pick_overlay(ui: &egui::Ui, state: &AppState, rect: Rect) {
     );
 }
 
+fn draw_snap_marker(
+    painter: &egui::Painter,
+    pos: Pos2,
+    source: SnapSourceKind,
+    radius: f32,
+    fill: Color32,
+    stroke: Stroke,
+) {
+    match source {
+        SnapSourceKind::Surface => {
+            painter.circle_filled(pos, radius, fill);
+            painter.circle_stroke(pos, radius, stroke);
+        }
+        SnapSourceKind::Vertex => {
+            let r = Rect::from_center_size(pos, EguiVec2::splat(radius * 2.0));
+            painter.rect_filled(r, 0.0, fill);
+            painter.rect_stroke(r, 0.0, stroke, egui::StrokeKind::Middle);
+        }
+        SnapSourceKind::Segment => {
+            let h = radius * 1.15;
+            let pts = vec![
+                Pos2::new(pos.x, pos.y - h),
+                Pos2::new(pos.x + h, pos.y + h * 0.85),
+                Pos2::new(pos.x - h, pos.y + h * 0.85),
+            ];
+            painter.add(egui::Shape::convex_polygon(pts, fill, stroke));
+        }
+        SnapSourceKind::PlaneZ0 => {
+            let d = radius * 1.1;
+            let cross_stroke = Stroke::new(stroke.width.max(2.0), fill);
+            painter.line_segment(
+                [
+                    Pos2::new(pos.x - d, pos.y - d),
+                    Pos2::new(pos.x + d, pos.y + d),
+                ],
+                cross_stroke,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(pos.x - d, pos.y + d),
+                    Pos2::new(pos.x + d, pos.y - d),
+                ],
+                cross_stroke,
+            );
+        }
+    }
+}
+
 fn draw_measure_overlay(ui: &egui::Ui, state: &AppState, rect: Rect) {
     let painter = ui.painter_at(rect);
     let vw = f64::from(rect.width());
     let vh = f64::from(rect.height());
+    let accent = Color32::from_rgb(255, 232, 48);
+    let outline = Stroke::new(1.5, Color32::BLACK);
 
+    // 1. Point-to-Point locked markers & line
     let p1_screen = state
         .measure_start
         .and_then(|p| state.project_world_to_screen(p, vw, vh))
@@ -505,13 +638,16 @@ fn draw_measure_overlay(ui: &egui::Ui, state: &AppState, rect: Rect) {
         .and_then(|p| state.project_world_to_screen(p, vw, vh))
         .map(|(x, y)| Pos2::new(rect.min.x + x, rect.min.y + y));
 
-    let accent = Color32::from_rgb(255, 232, 48);
     if let (Some(a), Some(b)) = (p1_screen, p2_screen) {
         painter.line_segment([a, b], Stroke::new(2.0, accent));
     }
     if let Some(a) = p1_screen {
-        painter.circle_filled(a, 5.0, accent);
-        painter.circle_stroke(a, 5.0, Stroke::new(1.5, Color32::BLACK));
+        let src = state
+            .analyse
+            .p1_info
+            .as_ref()
+            .map_or(SnapSourceKind::Surface, |p| p.source);
+        draw_snap_marker(&painter, a, src, 5.5, accent, outline);
         painter.text(
             a + EguiVec2::new(8.0, -8.0),
             egui::Align2::LEFT_BOTTOM,
@@ -521,8 +657,12 @@ fn draw_measure_overlay(ui: &egui::Ui, state: &AppState, rect: Rect) {
         );
     }
     if let Some(b) = p2_screen {
-        painter.circle_filled(b, 5.0, accent);
-        painter.circle_stroke(b, 5.0, Stroke::new(1.5, Color32::BLACK));
+        let src = state
+            .analyse
+            .p2_info
+            .as_ref()
+            .map_or(SnapSourceKind::Surface, |p| p.source);
+        draw_snap_marker(&painter, b, src, 5.5, accent, outline);
         painter.text(
             b + EguiVec2::new(8.0, -8.0),
             egui::Align2::LEFT_BOTTOM,
@@ -549,6 +689,158 @@ fn draw_measure_overlay(ui: &egui::Ui, state: &AppState, rect: Rect) {
         let bg_rect = Rect::from_center_size(anchor, galley.size() + EguiVec2::new(12.0, 6.0));
         painter.rect_filled(bg_rect, 4.0, Color32::from_black_alpha(190));
         painter.galley(bg_rect.min + EguiVec2::new(6.0, 3.0), galley, accent);
+    }
+
+    // 2. Polyline / Area locked markers & segments
+    if !state.analyse.polyline_points.is_empty() {
+        let mut poly_screen: Vec<(usize, Pos2, SnapSourceKind)> =
+            Vec::with_capacity(state.analyse.polyline_points.len());
+        for (idx, pt) in state.analyse.polyline_points.iter().enumerate() {
+            if let Some((x, y)) = state.project_world_to_screen(pt.position, vw, vh) {
+                poly_screen.push((idx, Pos2::new(rect.min.x + x, rect.min.y + y), pt.source));
+            }
+        }
+        for win in poly_screen.windows(2) {
+            if win[1].0 == win[0].0 + 1 {
+                painter.line_segment([win[0].1, win[1].1], Stroke::new(2.0, accent));
+            }
+        }
+        if state.analyse.polyline_closed && state.analyse.polyline_points.len() >= 3 {
+            if let (Some(&(first_idx, first_pos, _)), Some(&(last_idx, last_pos, _))) =
+                (poly_screen.first(), poly_screen.last())
+            {
+                if first_idx == 0 && last_idx + 1 == state.analyse.polyline_points.len() {
+                    painter.line_segment([last_pos, first_pos], Stroke::new(2.0, accent));
+                }
+            }
+        }
+        for (idx, pos, src) in &poly_screen {
+            draw_snap_marker(&painter, *pos, *src, 5.5, accent, outline);
+            painter.text(
+                *pos + EguiVec2::new(8.0, -8.0),
+                egui::Align2::LEFT_BOTTOM,
+                format!("P{}", idx + 1),
+                theme::font_mono(theme::SIZE_MICRO),
+                accent,
+            );
+        }
+        if let Some(ref metrics) = state.analyse.polyline_metrics {
+            if metrics.point_count >= 2 {
+                let units = &state.project_settings.units;
+                let text = if let Some(area) = metrics.plan_area_m2 {
+                    format!(
+                        "Poly ({} pts, closed) | Perim 2D: {} | 3D: {} | Area: {}",
+                        metrics.point_count,
+                        units.format_length(metrics.total_length_2d),
+                        units.format_length(metrics.total_length_3d),
+                        units.format_area(area),
+                    )
+                } else {
+                    format!(
+                        "Poly ({} pts) | 2D: {} | 3D: {} | dZ: {}",
+                        metrics.point_count,
+                        units.format_length(metrics.total_length_2d),
+                        units.format_length(metrics.total_length_3d),
+                        units.format_length_signed(metrics.delta_z_total),
+                    )
+                };
+                let anchor = Pos2::new(rect.center().x, rect.min.y + 42.0);
+                let galley =
+                    painter.layout_no_wrap(text, theme::font_mono(theme::SIZE_DATA), accent);
+                let bg_rect =
+                    Rect::from_center_size(anchor, galley.size() + EguiVec2::new(12.0, 6.0));
+                painter.rect_filled(bg_rect, 4.0, Color32::from_black_alpha(190));
+                painter.galley(bg_rect.min + EguiVec2::new(6.0, 3.0), galley, accent);
+            }
+        }
+    }
+
+    // 3. Hover snap preview markers (primary + S vertex candidate + E segment candidate)
+    if let Some(ref preview) = state.analyse.hover_preview {
+        let cand_v_col = Color32::from_rgba_unmultiplied(92, 224, 255, 200);
+        let cand_e_col = Color32::from_rgba_unmultiplied(255, 168, 72, 200);
+        let primary_col = Color32::from_rgba_unmultiplied(120, 255, 140, 235);
+
+        if let Some(ref v_cand) = preview.vertex_candidate {
+            if let Some((x, y)) = state.project_world_to_screen(v_cand.position, vw, vh) {
+                let pos = Pos2::new(rect.min.x + x, rect.min.y + y);
+                draw_snap_marker(
+                    &painter,
+                    pos,
+                    SnapSourceKind::Vertex,
+                    5.0,
+                    Color32::TRANSPARENT,
+                    Stroke::new(1.6, cand_v_col),
+                );
+                painter.text(
+                    pos + EguiVec2::new(7.0, 7.0),
+                    egui::Align2::LEFT_TOP,
+                    "S",
+                    theme::font_mono(theme::SIZE_MICRO),
+                    cand_v_col,
+                );
+            }
+        }
+        if let Some(ref e_cand) = preview.segment_candidate {
+            if let Some((x, y)) = state.project_world_to_screen(e_cand.position, vw, vh) {
+                let pos = Pos2::new(rect.min.x + x, rect.min.y + y);
+                draw_snap_marker(
+                    &painter,
+                    pos,
+                    SnapSourceKind::Segment,
+                    5.0,
+                    Color32::TRANSPARENT,
+                    Stroke::new(1.6, cand_e_col),
+                );
+                painter.text(
+                    pos + EguiVec2::new(-12.0, 7.0),
+                    egui::Align2::RIGHT_TOP,
+                    "E",
+                    theme::font_mono(theme::SIZE_MICRO),
+                    cand_e_col,
+                );
+            }
+        }
+        if let Some(ref prim) = preview.primary {
+            if let Some((x, y)) = state.project_world_to_screen(prim.position, vw, vh) {
+                let pos = Pos2::new(rect.min.x + x, rect.min.y + y);
+                // Subtle rubber-band from last active anchor point to hover preview.
+                let anchor_world = match state.interaction_mode {
+                    InteractionMode::Measure3D => {
+                        if state.measure_end.is_none() {
+                            state.measure_start
+                        } else {
+                            None
+                        }
+                    }
+                    InteractionMode::MeasurePolyline => {
+                        if !state.analyse.polyline_finished {
+                            state.analyse.polyline_points.last().map(|p| p.position)
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(aw) = anchor_world {
+                    if let Some((ax, ay)) = state.project_world_to_screen(aw, vw, vh) {
+                        let ap = Pos2::new(rect.min.x + ax, rect.min.y + ay);
+                        painter.line_segment(
+                            [ap, pos],
+                            Stroke::new(1.4, Color32::from_rgba_unmultiplied(255, 232, 48, 150)),
+                        );
+                    }
+                }
+                draw_snap_marker(
+                    &painter,
+                    pos,
+                    prim.source,
+                    6.5,
+                    Color32::from_rgba_unmultiplied(120, 255, 140, 70),
+                    Stroke::new(1.8, primary_col),
+                );
+            }
+        }
     }
 }
 
@@ -608,6 +900,7 @@ fn draw_stats_hud(ui: &egui::Ui, state: &AppState, rect: Rect) {
     let mode_label = match &state.interaction_mode {
         InteractionMode::Navigate => "Navigate",
         InteractionMode::Measure3D => "Measure 3D",
+        InteractionMode::MeasurePolyline => "Polyline / Area",
         InteractionMode::PickVolumeBoundary { .. } => "Pick Volume Boundary",
         InteractionMode::DrawVolumeBoundaryBox { .. } => "Draw Boundary Box",
         InteractionMode::PickSurfaceCropBoundary { .. } => "Pick Surface Crop",

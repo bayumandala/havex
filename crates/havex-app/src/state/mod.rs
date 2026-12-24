@@ -1,5 +1,16 @@
+mod analyse;
+mod feedback;
 mod project_io;
 mod storage_ops;
+
+pub use analyse::{
+    format_analyse_rows_tsv, AnalyseHoverPreview, AnalyseMeasurementKind,
+    AnalysePointSurfaceElevations, AnalyseState, AnalyseSurfaceElevationEntry, AnalyseTableRow,
+    PickedAnalysePoint, SnapQueryMode, SnapSourceKind, ANALYSE_SYNC_TRIANGLE_THRESHOLD,
+    DEFAULT_GRADE_THRESHOLD_PERCENT, DEFAULT_SNAP_RADIUS_PX, MAX_GRADE_THRESHOLD_PERCENT,
+    MAX_SNAP_RADIUS_PX, MIN_SNAP_RADIUS_PX,
+};
+pub use feedback::{FeedbackConsoleState, FeedbackEntry, FeedbackLevel, FEEDBACK_MAX_ENTRIES};
 
 use crate::worker::{
     aggregate_cut_fill_rows, aggregate_multi_seam_rows, aggregate_overdig_rows,
@@ -11,7 +22,7 @@ use crate::worker::{
     OwnedSeamSectionInput, OwnedSeamSrInput, OwnedSurfaceSectionInput, WorkerManager,
 };
 use havex_domain::{
-    AssetOrigin, BoundarySelection, CrsInfo, CustomOverlaySpec, ExternalLinkMeta,
+    AssetOrigin, BoundarySelection, CameraBookmark, CrsInfo, CustomOverlaySpec, ExternalLinkMeta,
     ExternalLinkStatus, GeoRefCalibration, GpsPresetStore, LayerAuditRecipe, LayerKind, LayerMeta,
     MultiSeamConfig, MultiSeamSrBlockReport, MultiSeamSrRecipe, MultiSeamSrReport, OverdigConfig,
     OverdigRecipe, OverdigReport, OverdigRowReport, OverlayDashStyle, PlanReviewSummaryReport,
@@ -24,7 +35,7 @@ use havex_geom::{
     extract_contours, fit_translation_from_benchmarks, pick_boundary_nearest_2d, pick_vertical,
     raycast_nearest_multi, slice_multi_seam_section, slice_surface_with_bvh, Aabb3,
     BatchSectionConfig, BatchSectionItem, BenchmarkPoint, BoundaryFeature, BoundaryPolygon,
-    ContourOptions, FlatBvh, GeomError, LocalFrame, MultiSeamGeomResult, MultiSeamSectionResult,
+    ContourOptions, FlatBvh, GeomError, MultiSeamGeomResult, MultiSeamSectionResult,
     OverdigGeomResult, PlanReviewGeomResult, PlanReviewMode, SeamInput, SeamSectionSpec,
     SectionPolyline, SurfaceSectionProfile, TextAnnotation, TinMesh, TinVolumeOverlapSummary,
     TinVolumeResult, Vec2, Vec3,
@@ -34,27 +45,27 @@ use havex_io::{
     delete_layer_from_hvxgrp, delete_surface_from_hvxsfc, detect_project_folder, empty_trash,
     ensure_export_dir, extract_boundary_features_with_mode, index_dgn_file, inspect_dgn_file,
     inspect_dxf_layers, inspect_hvxgrp_file, inspect_hvxsfc_file, lineweight_mm_to_px,
-    list_project_workspace_entries, list_trash, load_gps_presets, partition_raw_import_for_hvxgrp,
-    purge_trash_entry, read_dgn_file, read_dgn_layer_from_index, read_hvxgrp_layer_by_name,
-    read_hvxsfc_surface_by_name, rename_surface_in_hvxsfc, resolve_asset_path,
-    resolve_project_dir_from_path, restore_from_trash, sanitize_raw_data, save_gps_presets,
-    save_project, trash_container_file, trash_layer, upsert_layers_into_hvxgrp,
-    upsert_surfaces_into_hvxsfc, AdoptTargetFolder, BoundaryHoleMode, ContourDxfMode, DgnFileIndex,
-    DgnFileSummary, DgnLayerIndex, DgnLayerSummary, DgnReadOptions, DgnRecordSlice,
-    DiagnosticReport, DxfLayerSummary, DxfReadOptions, ExportCategory, FileFingerprint,
-    HvxGeometry, HvxGrpIndex, HvxGrpLayerEntry, HvxGrpLayerInput, HvxSfcIndex, HvxSfcSurfaceEntry,
-    HvxSfcSurfaceInput, IoError, LayerConflictPolicy, LineTypePattern, ProjectBundle,
-    ProjectFsEntry, ProjectOpenKind, RawImportData, RestoreOutcome, SafeWriteOptions,
-    SectionDxfMode, SectionDxfOptions, Severity as DiagSeverity, SurfaceConflictPolicy,
-    TrashItemKind, TrashListResult, DEFAULT_MAX_BACKUPS, HAVEX_INTERNAL_DIR, HAVEX_LAUNCHER_EXT,
-    PROJECT_BACKUPS_DIR, PROJECT_GROUP_DIR, PROJECT_SURFACE_DIR,
+    list_project_workspace_entries, list_trash, load_gps_presets, load_view_bookmarks_hvxview,
+    partition_raw_import_for_hvxgrp, purge_trash_entry, read_dgn_file, read_dgn_layer_from_index,
+    read_hvxgrp_layer_by_name, read_hvxsfc_surface_by_name, rename_surface_in_hvxsfc,
+    resolve_asset_path, resolve_project_dir_from_path, restore_from_trash, sanitize_raw_data,
+    save_gps_presets, save_project, save_view_bookmarks_hvxview, trash_container_file, trash_layer,
+    upsert_layers_into_hvxgrp, upsert_surfaces_into_hvxsfc, AdoptTargetFolder, BoundaryHoleMode,
+    ContourDxfMode, DgnFileIndex, DgnFileSummary, DgnLayerIndex, DgnLayerSummary, DgnReadOptions,
+    DgnRecordSlice, DiagnosticReport, DxfLayerSummary, DxfReadOptions, ExportCategory,
+    FileFingerprint, HvxGeometry, HvxGrpIndex, HvxGrpLayerEntry, HvxGrpLayerInput, HvxSfcIndex,
+    HvxSfcSurfaceEntry, HvxSfcSurfaceInput, IoError, LayerConflictPolicy, LineTypePattern,
+    ProjectBundle, ProjectFsEntry, ProjectOpenKind, RawImportData, RestoreOutcome,
+    SafeWriteOptions, SectionDxfMode, SectionDxfOptions, Severity as DiagSeverity,
+    SurfaceConflictPolicy, TrashItemKind, TrashListResult, DEFAULT_MAX_BACKUPS, HAVEX_INTERNAL_DIR,
+    HAVEX_LAUNCHER_EXT, PROJECT_BACKUPS_DIR, PROJECT_GROUP_DIR, PROJECT_SURFACE_DIR,
 };
 use havex_render::{
     build_boundary_lines, build_breakline_lines, build_contour_lines, build_spatial_chunks,
     build_wireframe_lines, compute_project_origin, Camera64, ChunkBuildOptions, ColorMode,
     FrameRenderStats, LineGeometry, LineKind, LineLayerManager, LineStyle, MeshLayerManager,
     PointGeometry, PointLayerManager, ProjectionMode, RenderError, ShadingMode, SpatialChunk,
-    DEFAULT_LINE_WIDTH_PX, MIN_CAMERA_DISTANCE,
+    ViewOrientation, DEFAULT_LINE_WIDTH_PX, MIN_CAMERA_DISTANCE,
 };
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -145,6 +156,7 @@ pub enum InteractionMode {
     #[default]
     Navigate,
     Measure3D,
+    MeasurePolyline,
     PickVolumeBoundary {
         tab: VolumeCalcTab,
         selected: Vec<(String, u32)>,
@@ -956,32 +968,46 @@ pub struct Measure3DResult {
 }
 
 impl Measure3DResult {
-    /// Compute exact 3D distance, 2D distance, `delta_z`, and slope using `LocalFrame` `f64`.
+    /// Compute exact 3D distance, 2D distance, `delta_z`, and slope via `havex_geom::measure_point_to_point`.
     pub fn compute(p1: Vec3, p2: Vec3) -> Self {
-        let frame = LocalFrame::new(p1);
-        let d = frame.to_local(p2);
-        let distance_2d = d.x.hypot(d.y);
-        let delta_z = d.z;
-        let distance_3d = distance_2d.hypot(delta_z);
-        let slope_deg = if distance_3d <= 1e-15 {
-            0.0
-        } else {
-            delta_z.abs().atan2(distance_2d).to_degrees()
-        };
-        let slope_percent = if distance_2d > 1e-12 {
-            Some((delta_z / distance_2d) * 100.0)
-        } else {
-            None
-        };
+        match havex_geom::measure_point_to_point(p1, p2) {
+            Ok(m) => Self {
+                p1: m.p1,
+                p2: m.p2,
+                distance_3d: m.distance_3d,
+                distance_2d: m.distance_2d,
+                delta_z: m.delta_z,
+                slope_deg: m.slope_angle_deg.map_or(0.0, f64::abs),
+                slope_percent: m.grade_percent,
+            },
+            Err(_) => Self {
+                p1,
+                p2,
+                distance_3d: 0.0,
+                distance_2d: 0.0,
+                delta_z: 0.0,
+                slope_deg: 0.0,
+                slope_percent: None,
+            },
+        }
+    }
+}
 
-        Self {
-            p1,
-            p2,
-            distance_3d,
-            distance_2d,
-            delta_z,
-            slope_deg,
-            slope_percent,
+/// Active top Ribbon tab (extensible for future domain tabs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RibbonTab {
+    #[default]
+    Home,
+    Analyse,
+}
+
+impl RibbonTab {
+    pub const ALL: [Self; 2] = [Self::Home, Self::Analyse];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Home => "Home",
+            Self::Analyse => "Analyse",
         }
     }
 }
@@ -2224,6 +2250,8 @@ pub struct AppState {
     pub measure_start: Option<Vec3>,
     pub measure_end: Option<Vec3>,
     pub measure_result: Option<Measure3DResult>,
+    pub analyse: AnalyseState,
+    pub feedback: FeedbackConsoleState,
     pub section: SectionUiState,
     pub batch_section: BatchSectionUiState,
     pub volume: VolumePanelState,
@@ -2268,6 +2296,12 @@ pub struct AppState {
     pub surface_warm_cache_budget_bytes: usize,
     surface_cache_tick: u64,
     pub tree_collapse_generation: u64,
+    /// Active top Ribbon tab.
+    pub active_ribbon_tab: RibbonTab,
+    /// Whether the Ribbon command strip is collapsed to maximize viewport area.
+    pub ribbon_collapsed: bool,
+    /// Draft name input inside the `Bookmarks` dropdown for saving the current camera view.
+    pub bookmark_name_draft: String,
     next_layer_seq: u64,
     next_color_idx: usize,
 }
@@ -2334,6 +2368,10 @@ impl AppState {
             measure_start: None,
             measure_end: None,
             measure_result: None,
+            analyse: AnalyseState::default(),
+            feedback: FeedbackConsoleState::new(
+                "Ready — Import DXF, DGN, CSV, .dat, or Open project folder.".to_string(),
+            ),
             section: SectionUiState::default(),
             batch_section: BatchSectionUiState::default(),
             volume: VolumePanelState::default(),
@@ -2375,6 +2413,9 @@ impl AppState {
             surface_warm_cache_budget_bytes: DEFAULT_SURFACE_WARM_CACHE_BUDGET_BYTES,
             surface_cache_tick: 0,
             tree_collapse_generation: 0,
+            active_ribbon_tab: RibbonTab::Home,
+            ribbon_collapsed: false,
+            bookmark_name_draft: String::new(),
             next_layer_seq: 1,
             next_color_idx: 0,
         }
@@ -3811,6 +3852,70 @@ impl AppState {
             preview_wireframe: true,
             error: None,
         });
+        Ok(())
+    }
+
+    /// Switch the source CAD layer in an already-open `BuildTinDialogState`, hydrating the new
+    /// layer, syncing default surface name/color/crop mode, and resetting the live 3D preview.
+    pub fn set_build_tin_source_cad_layer(&mut self, cad_layer_id: &str) -> Result<(), AppError> {
+        let (old_id, old_name) = match self.build_tin_dialog.as_ref().map(|d| &d.source) {
+            Some(BuildSurfaceDialogSource::CadLayer {
+                cad_layer_id,
+                source_layer_name,
+            }) => (cad_layer_id.clone(), source_layer_name.clone()),
+            _ => return Ok(()),
+        };
+        if old_id == cad_layer_id {
+            return Ok(());
+        }
+
+        let old_color = self
+            .boundaries
+            .iter()
+            .find(|b| b.id == old_id)
+            .map(|b| b.color);
+
+        self.hydrate_cad_layer(cad_layer_id)?;
+        let (new_name, new_color, has_polygons) = self
+            .boundaries
+            .iter()
+            .find(|b| b.id == cad_layer_id)
+            .map(|b| (b.name.clone(), b.color, !b.features.is_empty()))
+            .ok_or_else(|| AppError::LayerNotFound(cad_layer_id.to_string()))?;
+
+        let fallback_crop_bnd = if has_polygons {
+            Some(cad_layer_id.to_string())
+        } else {
+            self.boundaries
+                .iter()
+                .find(|b| !b.features.is_empty())
+                .map(|b| b.id.clone())
+        };
+
+        if let Some(dialog) = self.build_tin_dialog.as_mut() {
+            dialog.source = BuildSurfaceDialogSource::CadLayer {
+                cad_layer_id: cad_layer_id.to_string(),
+                source_layer_name: new_name.clone(),
+            };
+            if dialog.surface_name.trim().is_empty() || dialog.surface_name == old_name {
+                dialog.surface_name = new_name;
+            }
+            if old_color.is_some_and(|c| dialog.solid_color == c) {
+                dialog.solid_color = new_color;
+            }
+            if has_polygons {
+                if dialog.crop_mode == BuildSurfaceCropMode::OwnPolygon {
+                    dialog.crop_boundary_layer_id = Some(cad_layer_id.to_string());
+                }
+            } else if dialog.crop_mode == BuildSurfaceCropMode::OwnPolygon {
+                dialog.crop_mode = BuildSurfaceCropMode::BoundaryLayer;
+                dialog.crop_boundary_layer_id = fallback_crop_bnd;
+                dialog.crop_feature_id = None;
+            }
+            dialog.error = None;
+        }
+
+        self.clear_build_tin_preview();
         Ok(())
     }
 
@@ -7037,8 +7142,147 @@ impl AppState {
 
     /// Orient camera to perpendicular top-down plan view (`T` hotkey) with North up and East right.
     pub fn set_top_view_north_up(&mut self) {
-        self.camera.set_top_view_north_up();
-        self.status_message = "Top view (North up, East right).".to_string();
+        self.set_camera_orientation(ViewOrientation::Top);
+    }
+
+    /// Orient camera to one of the 10 standard orthogonal / cardinal isometric presets.
+    pub fn set_camera_orientation(&mut self, orientation: ViewOrientation) {
+        self.camera.set_orientation(orientation);
+        self.status_message = match orientation {
+            ViewOrientation::Top => "Top view (North up, East right).".to_string(),
+            _ => format!("View orientation: {}", orientation.label()),
+        };
+    }
+
+    /// Capture current `Camera64` pose as a `CameraBookmark` in full `f64` UTM world coordinates.
+    pub fn capture_camera_bookmark(&self, name: &str) -> Option<CameraBookmark> {
+        let target = self.camera.target_world();
+        CameraBookmark {
+            name: name.to_string(),
+            target_world: [target.x, target.y, target.z],
+            distance: self.camera.distance,
+            yaw_rad: self.camera.yaw_rad,
+            pitch_rad: self.camera.pitch_rad,
+            projection: self.project_settings.viewport_projection,
+        }
+        .sanitized()
+    }
+
+    /// Save (or overwrite by case-insensitive name) the current camera pose as a project bookmark.
+    pub fn save_camera_bookmark(&mut self, name: &str) -> bool {
+        let Some(bm) = self.capture_camera_bookmark(name) else {
+            self.last_error = Some("Bookmark name cannot be empty.".to_string());
+            return false;
+        };
+        let display_name = bm.name.clone();
+        if let Some(existing) = self
+            .project_settings
+            .camera_bookmarks
+            .iter_mut()
+            .find(|b| b.name.eq_ignore_ascii_case(&display_name))
+        {
+            *existing = bm;
+            self.status_message = format!("Updated view bookmark '{display_name}'.");
+        } else {
+            self.project_settings.camera_bookmarks.push(bm);
+            self.status_message = format!("Saved view bookmark '{display_name}'.");
+        }
+        self.last_error = None;
+        self.mark_project_dirty();
+        true
+    }
+
+    /// Apply a saved camera bookmark by index, restoring exact UTM target, orbit angles, distance,
+    /// and projection mode.
+    pub fn apply_camera_bookmark(&mut self, index: usize) -> Result<(), AppError> {
+        let Some(bm) = self
+            .project_settings
+            .camera_bookmarks
+            .get(index)
+            .and_then(CameraBookmark::sanitized)
+        else {
+            return Err(AppError::InvalidParameter(
+                "camera bookmark not found or invalid".to_string(),
+            ));
+        };
+        self.camera.set_target_world(bm.target_world)?;
+        self.camera.distance = bm.distance;
+        self.camera.yaw_rad = bm.yaw_rad;
+        self.camera.pitch_rad = bm.pitch_rad;
+        self.set_viewport_projection(bm.projection);
+        self.status_message = format!("Applied view bookmark '{}'.", bm.name);
+        self.last_error = None;
+        Ok(())
+    }
+
+    /// Overwrite an existing bookmark's pose with the current camera view while keeping its name.
+    pub fn update_camera_bookmark(&mut self, index: usize) -> bool {
+        let Some(name) = self
+            .project_settings
+            .camera_bookmarks
+            .get(index)
+            .map(|b| b.name.clone())
+        else {
+            return false;
+        };
+        let Some(updated) = self.capture_camera_bookmark(&name) else {
+            return false;
+        };
+        if let Some(slot) = self.project_settings.camera_bookmarks.get_mut(index) {
+            *slot = updated;
+            self.status_message = format!("Updated view bookmark '{name}'.");
+            self.last_error = None;
+            self.mark_project_dirty();
+            return true;
+        }
+        false
+    }
+
+    /// Delete a saved camera bookmark by index.
+    pub fn delete_camera_bookmark(&mut self, index: usize) -> bool {
+        if index >= self.project_settings.camera_bookmarks.len() {
+            return false;
+        }
+        let removed = self.project_settings.camera_bookmarks.remove(index);
+        self.status_message = format!("Deleted view bookmark '{}'.", removed.name);
+        self.last_error = None;
+        self.mark_project_dirty();
+        true
+    }
+
+    /// Export all saved project camera bookmarks to a portable `.hvxview` file.
+    pub fn export_camera_bookmarks_hvxview(&mut self, path: &Path) -> Result<usize, AppError> {
+        let count = save_view_bookmarks_hvxview(path, &self.project_settings.camera_bookmarks)?;
+        self.status_message = format!("Exported {count} view bookmark(s) to '{}'.", path.display());
+        self.last_error = None;
+        Ok(count)
+    }
+
+    /// Import camera bookmarks from a `.hvxview` file, merging by case-insensitive name.
+    pub fn import_camera_bookmarks_hvxview(&mut self, path: &Path) -> Result<usize, AppError> {
+        let imported = load_view_bookmarks_hvxview(path)?;
+        let count = imported.len();
+        for bm in imported {
+            if let Some(existing) = self
+                .project_settings
+                .camera_bookmarks
+                .iter_mut()
+                .find(|b| b.name.eq_ignore_ascii_case(&bm.name))
+            {
+                *existing = bm;
+            } else {
+                self.project_settings.camera_bookmarks.push(bm);
+            }
+        }
+        if count > 0 {
+            self.mark_project_dirty();
+        }
+        self.status_message = format!(
+            "Imported {count} view bookmark(s) from '{}'.",
+            path.display()
+        );
+        self.last_error = None;
+        Ok(count)
     }
 
     /// Set the project's 3D viewport projection mode (`Perspective` or `Orthographic`),
@@ -7190,6 +7434,83 @@ impl AppState {
         Ok(())
     }
 
+    /// Fit camera tightly to the union AABB of currently selected Layer Tree item(s)
+    /// (surface, surface group, CAD layer, or CAD group).
+    pub fn fit_camera_to_selected(&mut self, aspect: f64) -> Result<bool, AppError> {
+        let selection = self.active_tree_selection();
+        if selection.is_empty() {
+            self.status_message = "Select a surface or CAD layer in Layer Tree to fit.".to_string();
+            return Ok(false);
+        }
+
+        let mut union: Option<Aabb3> = None;
+        let expand_union = |union: &mut Option<Aabb3>, a: Aabb3| {
+            *union = Some(match *union {
+                None => a,
+                Some(mut cur) => {
+                    cur.expand_aabb(a);
+                    cur
+                }
+            });
+        };
+
+        for item in &selection {
+            match item {
+                SelectedTreeItem::Surface(id) => {
+                    if let Some(bb) = self
+                        .surfaces
+                        .iter()
+                        .find(|s| s.id == *id)
+                        .and_then(SurfaceLayerState::bounds_aabb)
+                    {
+                        expand_union(&mut union, bb);
+                    }
+                }
+                SelectedTreeItem::SurfaceGroup(group) => {
+                    for surf in self
+                        .surfaces
+                        .iter()
+                        .filter(|s| s.resolved_group_name() == group.as_str())
+                    {
+                        if let Some(bb) = surf.bounds_aabb() {
+                            expand_union(&mut union, bb);
+                        }
+                    }
+                }
+                SelectedTreeItem::CadLayer(id) => {
+                    if let Some(bb) = self
+                        .boundaries
+                        .iter()
+                        .find(|b| b.id == *id)
+                        .and_then(BoundaryLayerState::aabb_3d)
+                    {
+                        expand_union(&mut union, bb);
+                    }
+                }
+                SelectedTreeItem::CadFile(group) => {
+                    for bnd in self
+                        .boundaries
+                        .iter()
+                        .filter(|b| b.resolved_file_group() == group.as_str())
+                    {
+                        if let Some(bb) = bnd.aabb_3d() {
+                            expand_union(&mut union, bb);
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(bounds) = union {
+            self.camera.fit_to_bounds(bounds, aspect)?;
+            self.status_message = format!("Fitted view to {} selected item(s).", selection.len());
+            Ok(true)
+        } else {
+            self.status_message = "Selected item(s) have no geometry bounds to fit.".to_string();
+            Ok(false)
+        }
+    }
+
     /// Exact `f64` CPU raycast picking from viewport pixel `(screen_x, screen_y)` against all
     /// visible TIN surfaces (`DEC-001`, `DEC-011`). Never reads GPU depth buffers.
     pub fn pick_screen_f64(
@@ -7233,32 +7554,19 @@ impl AppState {
 
     /// Record a 3D measurement click on a picked UTM `f64` surface point.
     pub fn record_measure_point(&mut self, point: Vec3) {
-        if self.measure_start.is_none() || self.measure_end.is_some() {
-            self.measure_start = Some(point);
-            self.measure_end = None;
-            self.measure_result = None;
-            self.line_manager.remove_layer_overlays(MEASURE_OVERLAY_ID);
-            self.status_message = format!(
-                "Measure 3D P1 set: ({:.3}, {:.3}, {:.3}) — click second point",
-                point.x, point.y, point.z
-            );
-        } else if let Some(p1) = self.measure_start {
-            let res = Measure3DResult::compute(p1, point);
-            self.measure_end = Some(point);
-            self.measure_result = Some(res);
-            self.rebuild_measure_overlay(p1, point);
-            self.status_message = format!(
-                "Measure 3D: 3D={:.3} m | 2D={:.3} m | dZ={:+.3} m | Slope={:.2} deg",
-                res.distance_3d, res.distance_2d, res.delta_z, res.slope_deg
-            );
-        }
+        self.record_measure_point_with_source(PickedAnalysePoint {
+            position: point,
+            source: SnapSourceKind::Surface,
+            layer_name: None,
+        });
     }
 
-    /// Clear active 3D measurement points and overlay.
+    /// Clear active 3D measurement (Point-to-Point and Polyline) points and overlay.
     pub fn clear_measurement(&mut self) {
         self.measure_start = None;
         self.measure_end = None;
         self.measure_result = None;
+        self.analyse.clear_measurements();
         self.line_manager.remove_layer_overlays(MEASURE_OVERLAY_ID);
     }
 
@@ -11062,11 +11370,36 @@ impl AppState {
                         }
                     }
                 }
+                JobResult::AnalyseSurfaceMetrics {
+                    generation,
+                    surface_id,
+                    surface_name,
+                    profile,
+                    profile_metrics,
+                    surface_area_metrics,
+                    elapsed_ms: _,
+                } => {
+                    self.apply_analyse_surface_metrics_result(
+                        generation,
+                        surface_id,
+                        surface_name,
+                        profile,
+                        profile_metrics,
+                        surface_area_metrics,
+                    );
+                }
             },
             JobOutcome::Cancelled { job_id, stage } => {
                 if self.live_save_in_flight.is_some_and(|(id, _)| id == job_id) {
                     self.live_save_in_flight = None;
                     self.live_save_dirty = true;
+                }
+                if self.analyse.analyse_job_id == Some(job_id) {
+                    self.analyse.analyse_job_id = None;
+                    self.analyse.is_computing_surface_metrics = false;
+                    if self.analyse.pending_result_log_generation.take().is_some() {
+                        self.emit_analyse_result_to_feedback();
+                    }
                 }
                 self.status_message = format!("Background job cancelled at stage '{stage}'.");
             }
@@ -11074,6 +11407,13 @@ impl AppState {
                 if self.live_save_in_flight.is_some_and(|(id, _)| id == job_id) {
                     self.live_save_in_flight = None;
                     self.live_save_dirty = true;
+                }
+                if self.analyse.analyse_job_id == Some(job_id) {
+                    self.analyse.analyse_job_id = None;
+                    self.analyse.is_computing_surface_metrics = false;
+                    if self.analyse.pending_result_log_generation.take().is_some() {
+                        self.emit_analyse_result_to_feedback();
+                    }
                 }
                 self.last_error = Some(error);
             }
@@ -12335,4 +12675,61 @@ fn validate_group_name(name: &str) -> Result<String, AppError> {
         )));
     }
     Ok(trimmed.to_string())
+}
+
+#[cfg(test)]
+mod ribbon_view_tests {
+    use super::*;
+
+    #[test]
+    fn camera_bookmarks_crud_and_hvxview_roundtrip() -> Result<(), AppError> {
+        let mut state = AppState::new();
+        state
+            .camera
+            .set_project_origin([542_000.0, 9_876_000.0, 100.0])?;
+        state
+            .camera
+            .set_target_world([542_345.5, 9_876_789.25, 112.0])?;
+        state.camera.distance = 420.0;
+        state.set_camera_orientation(ViewOrientation::Ne);
+        state.set_viewport_projection(ViewportProjection::Orthographic);
+
+        assert!(state.save_camera_bookmark("Pit NE Ortho"));
+        assert_eq!(state.project_settings.camera_bookmarks.len(), 1);
+
+        // Move camera elsewhere, then restore bookmark.
+        state.set_camera_orientation(ViewOrientation::Top);
+        state.camera.distance = 900.0;
+        state.set_viewport_projection(ViewportProjection::Perspective);
+        state.apply_camera_bookmark(0)?;
+
+        let restored = state.camera.target_world();
+        assert!((restored.x - 542_345.5).abs() < 1e-9);
+        assert!((restored.y - 9_876_789.25).abs() < 1e-9);
+        assert!((restored.z - 112.0).abs() < 1e-9);
+        assert!((state.camera.distance - 420.0).abs() < 1e-9);
+        assert_eq!(
+            state.project_settings.viewport_projection,
+            ViewportProjection::Orthographic
+        );
+
+        // Export & re-import .hvxview into a fresh AppState.
+        let path =
+            std::env::temp_dir().join(format!("havex_app_bookmark_{}.hvxview", std::process::id()));
+        assert_eq!(state.export_camera_bookmarks_hvxview(&path)?, 1);
+
+        let mut other = AppState::new();
+        assert_eq!(other.import_camera_bookmarks_hvxview(&path)?, 1);
+        assert_eq!(other.project_settings.camera_bookmarks.len(), 1);
+        assert_eq!(
+            other.project_settings.camera_bookmarks[0].name,
+            "Pit NE Ortho"
+        );
+
+        assert!(other.delete_camera_bookmark(0));
+        assert!(other.project_settings.camera_bookmarks.is_empty());
+
+        let _ = std::fs::remove_file(&path);
+        Ok(())
+    }
 }

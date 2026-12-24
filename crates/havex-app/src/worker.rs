@@ -14,12 +14,13 @@ use havex_geom::{
     boundary_polygons_overlap_2d, build_cdt, clip_tin_to_boundaries, compute_multi_seam_sr,
     compute_overdig_underdig, compute_plan_review, compute_tin_volume, compute_tin_volume_overlaps,
     extract_contours, filter_max_edge_length_scoped, generate_batch_section_lines,
-    slice_multi_seam_section, slice_surface_with_bvh, BatchSectionConfig, BatchSectionItem,
-    BoundaryFeature, BoundaryPolygon, ContourOptions, EdgeLengthMode, EdgeTrimScope, FlatBvh,
-    MultiSeamGeomResult, MultiSeamSectionResult, OverdigGeomResult, PlanReviewGeomResult,
-    PlanReviewMode, PlanReviewOptions, SeamGeomResult, SeamInput, SeamSectionProfile,
-    SeamSectionSpec, SectionPolyline, SurfaceSectionProfile, TextAnnotation, TinMesh,
-    TinVolumeOverlapSummary, TinVolumeResult, SR_MIN_COAL_TON,
+    measure_surface_area_in_polygon, measure_surface_profile, slice_multi_seam_section,
+    slice_surface_with_bvh, BatchSectionConfig, BatchSectionItem, BoundaryFeature, BoundaryPolygon,
+    ContourOptions, EdgeLengthMode, EdgeTrimScope, FlatBvh, MultiSeamGeomResult,
+    MultiSeamSectionResult, OverdigGeomResult, PlanReviewGeomResult, PlanReviewMode,
+    PlanReviewOptions, SeamGeomResult, SeamInput, SeamSectionProfile, SeamSectionSpec,
+    SectionPolyline, SurfaceAreaInPolygonMetrics, SurfaceProfileMetrics, SurfaceSectionProfile,
+    TextAnnotation, TinMesh, TinVolumeOverlapSummary, TinVolumeResult, SR_MIN_COAL_TON,
 };
 use havex_io::{
     adopt_dgn_as_hvxgrp, adopt_external_asset, apply_gps_zip_suffix, compute_file_fingerprint,
@@ -704,6 +705,17 @@ pub enum JobRequest {
         trash_id: String,
         safe_opts: SafeWriteOptions,
     },
+    /// Compute Analyse reference-surface profile and optional closed-polygon TIN surface area off UI thread.
+    ComputeAnalyseSurfaceMetrics {
+        generation: u64,
+        surface_id: String,
+        surface_name: String,
+        tin: Arc<TinMesh>,
+        bvh: Arc<FlatBvh>,
+        line: SectionPolyline,
+        polygon: Option<BoundaryPolygon>,
+        grade_threshold_percent: f64,
+    },
 }
 
 impl JobRequest {
@@ -923,6 +935,15 @@ pub enum JobResult {
     },
     TrashRestored {
         outcome: RestoreOutcome,
+        elapsed_ms: f64,
+    },
+    AnalyseSurfaceMetrics {
+        generation: u64,
+        surface_id: String,
+        surface_name: String,
+        profile: SurfaceSectionProfile,
+        profile_metrics: SurfaceProfileMetrics,
+        surface_area_metrics: Option<SurfaceAreaInPolygonMetrics>,
         elapsed_ms: f64,
     },
 }
@@ -3073,6 +3094,95 @@ fn execute_job(
                 job_id,
                 result: Box::new(JobResult::TrashRestored {
                     outcome,
+                    elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+                }),
+            }
+        }
+        JobRequest::ComputeAnalyseSurfaceMetrics {
+            generation,
+            surface_id,
+            surface_name,
+            tin,
+            bvh,
+            line,
+            polygon,
+            grade_threshold_percent,
+        } => {
+            if is_cancelled(cancel) {
+                return JobOutcome::Cancelled {
+                    job_id,
+                    stage: "Analyse surface profile".to_string(),
+                };
+            }
+            send_progress(
+                progress_tx,
+                job_id,
+                0.25,
+                "Analyse Profile",
+                format!("Slicing surface '{surface_name}'..."),
+            );
+            let profile = slice_surface_with_bvh(&surface_name, &tin, &bvh, &line);
+            if is_cancelled(cancel) {
+                return JobOutcome::Cancelled {
+                    job_id,
+                    stage: "Analyse profile metrics".to_string(),
+                };
+            }
+            let profile_metrics = match measure_surface_profile(
+                &profile,
+                line.total_length(),
+                grade_threshold_percent,
+            ) {
+                Ok(m) => m,
+                Err(e) => {
+                    return JobOutcome::Failed {
+                        job_id,
+                        error: e.to_string(),
+                    };
+                }
+            };
+            if is_cancelled(cancel) {
+                return JobOutcome::Cancelled {
+                    job_id,
+                    stage: "Analyse surface area".to_string(),
+                };
+            }
+            let surface_area_metrics = if let Some(ref poly) = polygon {
+                send_progress(
+                    progress_tx,
+                    job_id,
+                    0.65,
+                    "Analyse Surface Area",
+                    format!("Clipping '{surface_name}' to polygon..."),
+                );
+                match measure_surface_area_in_polygon(&tin, &bvh, poly) {
+                    Ok(a) => Some(a),
+                    Err(e) => {
+                        return JobOutcome::Failed {
+                            job_id,
+                            error: e.to_string(),
+                        };
+                    }
+                }
+            } else {
+                None
+            };
+            send_progress(
+                progress_tx,
+                job_id,
+                1.0,
+                "Complete",
+                format!("Analyse profile computed on '{surface_name}'."),
+            );
+            JobOutcome::Completed {
+                job_id,
+                result: Box::new(JobResult::AnalyseSurfaceMetrics {
+                    generation,
+                    surface_id,
+                    surface_name,
+                    profile,
+                    profile_metrics,
+                    surface_area_metrics,
                     elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
                 }),
             }

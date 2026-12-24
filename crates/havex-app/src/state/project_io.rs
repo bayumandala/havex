@@ -432,6 +432,7 @@ impl AppState {
         self.tree_collapse_generation = self.tree_collapse_generation.wrapping_add(1);
         self.next_color_idx = 0;
         self.next_layer_seq = 1;
+        self.analyse.invalidate_all();
 
         self.project_name = bundle.project.name.clone();
         self.project_dir = Some(project_dir.clone());
