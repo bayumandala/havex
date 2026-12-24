@@ -475,3 +475,62 @@ Menyiapkan kebersihan struktur kode dan identitas entity stabil yang dibutuhkan 
 
 #### Kriteria Lolos
 - Quality Gate penuh; seluruh test lama lulus tanpa perubahan perilaku untuk F4.1; test round-trip v1→v2 & stabilitas `entity_id` saat delete entity tengah untuk F4.2.
+
+
+---
+
+## Analyse Tools & Feedback Console (A1–A4)
+
+Menambah tab Ribbon **Analyse** (Point-to-Point, Polyline/Area, snap `f64` Surface/Vertex/Segment + fallback Plane Z=0, profil mengikuti surface) dan tab dock **Feedback** (console log per sesi). Spesifikasi detail berada di `docs/specs/analyse-tools.md` (sumber kebenaran untuk perilaku UI, rumus, aturan snap, dan daftar test).
+
+### A1 — Engine Analisa & Snap `f64` (`havex-geom`)
+
+#### Tujuan & Scope
+- `measure.rs`: metrik Point-to-Point (ΔE/ΔN/ΔZ, jarak 2D/3D, bearing Grid North desimal + DMS, back bearing, grade `%`, rasio `1:n`, sudut, naik/turun), metrik polyline (panjang 2D/3D, per segmen, keliling, luas plan *shoelace*, centroid), luas permukaan TIN di dalam poligon (reuse `clip.rs`), metrik profil surface di atas `SurfaceSectionProfile` (panjang 3D, coverage, grade min/maks + chainage, rentang melewati ambang).
+- `snap.rs`: `SnapIndex` grid XY untuk vertex & segmen, query kandidat terdekat ke ray dalam radius layar, Z interpolasi segmen, perpotongan ray–bidang Z=0.
+- Seluruh kalkulasi di `LocalFrame` (tahan UTM besar).
+
+#### Batasan Eksplisit (DILARANG di A1)
+- DILARANG menyentuh `havex-app`, `havex-render`, atau `havex-io`.
+- DILARANG mengubah perilaku `section.rs`, `raycast.rs`, `clip.rs` yang sudah ada (hanya dipakai ulang / ditambah fungsi baru).
+
+#### Kriteria Lolos
+- Quality Gate penuh + test analitik/edge case/UTM sesuai `docs/specs/analyse-tools.md` §7 (bagian geometri & snap).
+
+---
+
+### A2 — Feedback Console, Ribbon Analyse & Pengambilan Titik (`havex-app`)
+
+#### Tujuan & Scope
+- `PanelTab::Feedback` di node dock yang sama dengan `CrossSection`: log per sesi (timestamp, level `INFO`/`RESULT`/`WARN`/`ERROR`, filter, `Clear`, `Copy All`, auto-scroll, ring buffer 5.000, penanda error baru). Hook sekali per frame untuk perubahan `last_error`/`status_message`.
+- `RibbonTab::Analyse`; tombol Measure 3D dipindah dari Home.
+- Toggle snap Surface (ON) / Vertex (OFF) / Segment (OFF) + radius `px` (12); klik kiri dengan prioritas Vertex > Segmen > Surface > Plane Z=0; hotkey bare `S`/`E` sebagai pengganti klik kiri (paksa vertex/segmen); `Enter` selesai polyline, `Backspace` hapus titik terakhir, `Esc` batal.
+- Marker preview hover & marker titik terkunci per jenis sumber.
+
+#### Batasan Eksplisit (DILARANG di A2)
+- DILARANG mengubah ±110 titik penulisan `last_error` (cukup hook terpusat).
+- DILARANG meng-*hydrate* layer Cold demi snap.
+
+#### Kriteria Lolos
+- Quality Gate penuh + test app sesuai §7 (tab Analyse, prioritas toggle, `S`/`E`, fallback Z=0, dedup log, ring buffer).
+
+---
+
+### A3 — Panel Analyse & Hasil ke Feedback (`havex-app`)
+
+#### Tujuan & Scope
+- `PanelTab::Analyse`: tabel hasil P2P & polyline (salin), tabel per segmen, profil mini `egui::Painter` dengan highlight ambang grade, elevasi multi-surface, tombol **Open in Cross Section**.
+- Blok `RESULT` teks siap salin ke Feedback setiap pengukuran selesai.
+
+#### Kriteria Lolos
+- Quality Gate penuh + test hasil P2P/polyline tersaji benar dan Open in Cross Section mengisi `SectionUiState.active_line`.
+
+---
+
+### A4 — Ekspor Hasil Analisa (`havex-app`, `havex-io` bila perlu)
+
+#### Tujuan & Scope
+- Ekspor hasil aktif ke CSV (`reports/`) dan DXF (`exports/`, garis + label) via `state.resolve_export_directory`; `Save Log…` Feedback ke `.txt` (`reports/`).
+
+#### Kriteria Lolos
+- Quality Gate penuh + test ekspor CSV/DXF sintetik (round-trip baca ulang DXF).
