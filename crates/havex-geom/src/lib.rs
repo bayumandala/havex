@@ -10,6 +10,7 @@ pub mod error;
 pub mod geo_utm;
 pub mod grid_check;
 pub mod math;
+pub mod measure;
 pub mod multi_seam;
 pub mod overdig;
 pub mod plan_review;
@@ -17,6 +18,7 @@ pub mod predicates;
 pub mod primitives;
 pub mod raycast;
 pub mod section;
+pub mod snap;
 pub mod tin;
 pub mod volume;
 
@@ -40,6 +42,12 @@ pub use geo_utm::{
 };
 pub use grid_check::{evaluate_grid_diff, GridDiffResult};
 pub use math::{triangle_area_2d_local, triangle_area_3d_local, LocalFrame, Vec2, Vec3};
+pub use measure::{
+    grid_north_bearing_deg, measure_point_to_point, measure_polyline,
+    measure_surface_area_in_polygon, measure_surface_profile, BearingDms, PointToPointMetrics,
+    PolylineMetrics, ProfileGradeExceedance, ProfileGradeExtremum, SegmentMetrics, SlopeDirection,
+    SurfaceAreaInPolygonMetrics, SurfaceProfileMetrics,
+};
 pub use multi_seam::{
     compute_multi_seam_sr, MultiSeamGeomResult, SeamGeomResult, SeamInput, SeamWarning,
     SeamWarningSeverity, SEAM_ANOMALY_EPS, SR_MIN_COAL_TON,
@@ -71,6 +79,9 @@ pub use section::{
     BatchSectionConfig, BatchSectionItem, BatchSectionLine, MultiSeamSectionResult,
     SeamSectionInterval, SeamSectionProfile, SeamSectionSample, SeamSectionSpec, SectionPolyline,
     SectionProfileSegment, SectionSample, SurfaceSectionInput, SurfaceSectionProfile,
+};
+pub use snap::{
+    intersect_ray_horizontal_plane, intersect_ray_plane_z0, SnapHit, SnapIndex, SnapKind,
 };
 pub use tin::{canonical_edge, TinMesh};
 pub use volume::{
