@@ -35,6 +35,8 @@ pub const PROJECT_IMPORTS_DIR: &str = "imports";
 pub const PROJECT_EXPORTS_DIR: &str = "exports";
 /// On-demand default output folder for calculation reports (`.csv`, `.xlsx`).
 pub const PROJECT_REPORTS_DIR: &str = "reports";
+/// On-demand folder for saved form specifications (`.hvxspec`), organized as `specs/<subcategory>/<form>/`.
+pub const PROJECT_SPECS_DIR: &str = "specs";
 /// Rolling backup directory inside `.havex/` for protected `.dgn` writes.
 pub const PROJECT_BACKUPS_DIR: &str = "backups";
 /// Project trash directory inside `.havex/` for recoverable deletions.

@@ -1,0 +1,638 @@
+//! Form specification (`.hvxspec`) data models and pure elevation-bench generator.
+
+use havex_geom::ElevationSlice;
+use serde::ser::SerializeStruct;
+use serde::{Deserialize, Serialize, Serializer};
+use std::fmt;
+
+/// Current `.hvxspec` JSON schema version.
+pub const FORM_SPEC_SCHEMA_VERSION: u32 = 1;
+
+/// Ribbon subcategory identifier for calculation forms (`specs/calculate/`).
+pub const SPEC_SUBCATEGORY_CALCULATE: &str = "calculate";
+/// Form identifier for Cut/Fill volume calculation (`specs/calculate/volume_cut_fill/`).
+pub const SPEC_FORM_VOLUME_CUT_FILL: &str = "volume_cut_fill";
+/// Form identifier for Multi-Seam Stripping Ratio calculation (`specs/calculate/multi_seam_sr/`).
+pub const SPEC_FORM_MULTI_SEAM_SR: &str = "multi_seam_sr";
+/// Form identifier for Overdig/Underdig calculation (`specs/calculate/overdig/`).
+pub const SPEC_FORM_OVERDIG: &str = "overdig";
+
+/// Upper bound on generated bench slices to guard against pathological inputs.
+const MAX_POPULATE_BENCHES: usize = 10_000;
+/// Tolerance for floating-point elevation comparisons and zero detection.
+const ELEVATION_EPS: f64 = 1e-9;
+
+/// Structured errors for form specification validation and bench generation.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FormSpecError {
+    NonFiniteElevation { field: &'static str, value: f64 },
+    InvalidBenchHeight(f64),
+    EmptyElevationRange { start: f64, end: f64 },
+    TooManyBenches { count: usize, max: usize },
+}
+
+impl fmt::Display for FormSpecError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NonFiniteElevation { field, value } => {
+                write!(f, "non-finite elevation value for '{field}': {value}")
+            }
+            Self::InvalidBenchHeight(h) => {
+                write!(f, "bench_height must be finite and > 0.0, got {h}")
+            }
+            Self::EmptyElevationRange { start, end } => {
+                write!(
+                    f,
+                    "start_elevation ({start}) and end_elevation ({end}) must differ"
+                )
+            }
+            Self::TooManyBenches { count, max } => {
+                write!(
+                    f,
+                    "populate preset would generate {count} benches (maximum allowed: {max})"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for FormSpecError {}
+
+/// Boundary selection mode serialized in `.hvxspec` files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpecBoundaryMode {
+    #[default]
+    None,
+    AllInLayer,
+    SelectedFeatures,
+}
+
+/// Row ordering direction for generated elevation benches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BenchDirection {
+    /// Highest bench first (`max_z` descending).
+    #[default]
+    Down,
+    /// Lowest bench first (`min_z` ascending).
+    Up,
+}
+
+/// Elevation bound used to format each bench label.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BenchNameReference {
+    /// Label derived from `max_z` (top of bench).
+    #[default]
+    Top,
+    /// Label derived from `min_z` (bottom of bench).
+    Bottom,
+}
+
+/// MineScape-style bench generator parameters stored in `.hvxspec`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PopulateBenchPreset {
+    pub start_elevation: f64,
+    pub end_elevation: f64,
+    pub bench_height: f64,
+    pub direction: BenchDirection,
+    pub name_reference: BenchNameReference,
+    pub positive_prefix: String,
+    pub negative_prefix: String,
+    pub zero_padding: u8,
+}
+
+impl Default for PopulateBenchPreset {
+    fn default() -> Self {
+        Self {
+            start_elevation: 120.0,
+            end_elevation: -10.0,
+            bench_height: 5.0,
+            direction: BenchDirection::Down,
+            name_reference: BenchNameReference::Top,
+            positive_prefix: "P".to_string(),
+            negative_prefix: "M".to_string(),
+            zero_padding: 3,
+        }
+    }
+}
+
+/// Form specification payload for Cut/Fill volume calculation.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct CutFillSpec {
+    pub top_surface_name: Option<String>,
+    pub bottom_surface_name: Option<String>,
+    #[serde(default)]
+    pub boundary_mode: SpecBoundaryMode,
+    pub boundary_layer_name: Option<String>,
+    #[serde(default)]
+    pub boundary_labels: Vec<String>,
+    #[serde(default)]
+    pub elevation_breakdown_enabled: bool,
+    #[serde(default)]
+    pub elevation_slices: Vec<ElevationSlice>,
+    #[serde(default)]
+    pub populate_preset: Option<PopulateBenchPreset>,
+}
+
+/// Single seam entry inside [`MultiSeamSrSpec`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SeamSpecEntry {
+    pub name: String,
+    pub roof_surface_name: Option<String>,
+    pub floor_surface_name: Option<String>,
+    pub sg: f64,
+    pub recovery: f64,
+    pub cot_m: f64,
+}
+
+/// Form specification payload for Multi-Seam Stripping Ratio calculation.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct MultiSeamSrSpec {
+    pub topo_surface_name: Option<String>,
+    pub pit_base_surface_name: Option<String>,
+    #[serde(default)]
+    pub seams: Vec<SeamSpecEntry>,
+    #[serde(default)]
+    pub boundary_mode: SpecBoundaryMode,
+    pub boundary_layer_name: Option<String>,
+    #[serde(default)]
+    pub boundary_labels: Vec<String>,
+    #[serde(default)]
+    pub elevation_breakdown_enabled: bool,
+    #[serde(default)]
+    pub elevation_slices: Vec<ElevationSlice>,
+    #[serde(default)]
+    pub populate_preset: Option<PopulateBenchPreset>,
+}
+
+/// Form specification payload for Overdig/Underdig calculation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OverdigSpec {
+    pub actual_surface_name: Option<String>,
+    pub design_surface_name: Option<String>,
+    pub tolerance_m: f64,
+    #[serde(default)]
+    pub boundary_mode: SpecBoundaryMode,
+    pub boundary_layer_name: Option<String>,
+    #[serde(default)]
+    pub boundary_labels: Vec<String>,
+}
+
+impl Default for OverdigSpec {
+    fn default() -> Self {
+        Self {
+            actual_surface_name: None,
+            design_surface_name: None,
+            tolerance_m: 0.1,
+            boundary_mode: SpecBoundaryMode::None,
+            boundary_layer_name: None,
+            boundary_labels: Vec::new(),
+        }
+    }
+}
+
+/// Typed payload carried by a [`FormSpecEnvelope`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum FormSpecPayload {
+    CutFill(CutFillSpec),
+    MultiSeamSr(MultiSeamSrSpec),
+    Overdig(OverdigSpec),
+}
+
+impl FormSpecPayload {
+    /// Stable ribbon subcategory identifier for this payload.
+    pub fn subcategory(&self) -> &'static str {
+        match self {
+            Self::CutFill(_) | Self::MultiSeamSr(_) | Self::Overdig(_) => {
+                SPEC_SUBCATEGORY_CALCULATE
+            }
+        }
+    }
+
+    /// Stable form identifier for this payload.
+    pub fn form_id(&self) -> &'static str {
+        match self {
+            Self::CutFill(_) => SPEC_FORM_VOLUME_CUT_FILL,
+            Self::MultiSeamSr(_) => SPEC_FORM_MULTI_SEAM_SR,
+            Self::Overdig(_) => SPEC_FORM_OVERDIG,
+        }
+    }
+
+    /// Return the elevation slices if this form supports elevation breakdown.
+    pub fn elevation_slices(&self) -> Option<&[ElevationSlice]> {
+        match self {
+            Self::CutFill(s) => Some(&s.elevation_slices),
+            Self::MultiSeamSr(s) => Some(&s.elevation_slices),
+            Self::Overdig(_) => None,
+        }
+    }
+}
+
+/// Versioned `.hvxspec` file envelope persisted as pretty-printed JSON.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FormSpecEnvelope {
+    pub schema_version: u32,
+    pub subcategory: String,
+    pub form: String,
+    pub name: String,
+    pub saved_at_utc: String,
+    pub payload: FormSpecPayload,
+}
+
+impl FormSpecEnvelope {
+    /// Construct a new v1 [`FormSpecEnvelope`] with `subcategory` and `form` derived from `payload`.
+    pub fn new(
+        name: impl Into<String>,
+        saved_at_utc: impl Into<String>,
+        payload: FormSpecPayload,
+    ) -> Self {
+        let subcategory = payload.subcategory().to_string();
+        let form = payload.form_id().to_string();
+        Self {
+            schema_version: FORM_SPEC_SCHEMA_VERSION,
+            subcategory,
+            form,
+            name: name.into(),
+            saved_at_utc: saved_at_utc.into(),
+            payload,
+        }
+    }
+}
+
+impl Serialize for FormSpecEnvelope {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut state = serializer.serialize_struct("FormSpecEnvelope", 6)?;
+        state.serialize_field("schema_version", &self.schema_version)?;
+        state.serialize_field("subcategory", &self.subcategory)?;
+        state.serialize_field("form", &self.form)?;
+        state.serialize_field("name", &self.name)?;
+        state.serialize_field("saved_at_utc", &self.saved_at_utc)?;
+        match &self.payload {
+            FormSpecPayload::CutFill(p) => state.serialize_field("payload", p)?,
+            FormSpecPayload::MultiSeamSr(p) => state.serialize_field("payload", p)?,
+            FormSpecPayload::Overdig(p) => state.serialize_field("payload", p)?,
+        }
+        state.end()
+    }
+}
+
+/// Format a bench label from reference elevation `z`, prefixes, and integer zero-padding.
+///
+/// Locked rule for `0`: when `|z| < 1e-9`, `positive_prefix` is always used with value `0`.
+pub fn format_bench_label(
+    z: f64,
+    positive_prefix: &str,
+    negative_prefix: &str,
+    zero_padding: u8,
+) -> String {
+    let (prefix, mag) = if z.abs() < ELEVATION_EPS {
+        (positive_prefix, 0.0)
+    } else if z > 0.0 {
+        (positive_prefix, z)
+    } else {
+        (negative_prefix, z.abs())
+    };
+
+    let formatted = format!("{mag:.6}");
+    let (int_part, frac_part) = match formatted.split_once('.') {
+        Some((i, f)) => (i, f.trim_end_matches('0')),
+        None => (formatted.as_str(), ""),
+    };
+
+    let pad = zero_padding as usize;
+    let padded_int = if pad > int_part.len() {
+        format!("{int_part:0>pad$}")
+    } else {
+        int_part.to_string()
+    };
+
+    if frac_part.is_empty() {
+        format!("{prefix}{padded_int}")
+    } else {
+        format!("{prefix}{padded_int}.{frac_part}")
+    }
+}
+
+/// Generate contiguous [`ElevationSlice`] intervals from a [`PopulateBenchPreset`].
+pub fn populate_elevation_slices(
+    preset: &PopulateBenchPreset,
+) -> Result<Vec<ElevationSlice>, FormSpecError> {
+    if !preset.start_elevation.is_finite() {
+        return Err(FormSpecError::NonFiniteElevation {
+            field: "start_elevation",
+            value: preset.start_elevation,
+        });
+    }
+    if !preset.end_elevation.is_finite() {
+        return Err(FormSpecError::NonFiniteElevation {
+            field: "end_elevation",
+            value: preset.end_elevation,
+        });
+    }
+    if !preset.bench_height.is_finite() || preset.bench_height <= 0.0 {
+        return Err(FormSpecError::InvalidBenchHeight(preset.bench_height));
+    }
+    if (preset.start_elevation - preset.end_elevation).abs() <= ELEVATION_EPS {
+        return Err(FormSpecError::EmptyElevationRange {
+            start: preset.start_elevation,
+            end: preset.end_elevation,
+        });
+    }
+
+    let low = preset.start_elevation.min(preset.end_elevation);
+    let high = preset.start_elevation.max(preset.end_elevation);
+    let estimated = ((high - low) / preset.bench_height).ceil();
+    if !estimated.is_finite() || estimated > MAX_POPULATE_BENCHES as f64 {
+        let count = if estimated.is_finite() && estimated > 0.0 {
+            estimated as usize
+        } else {
+            usize::MAX
+        };
+        return Err(FormSpecError::TooManyBenches {
+            count,
+            max: MAX_POPULATE_BENCHES,
+        });
+    }
+
+    let mut slices = Vec::with_capacity(estimated as usize);
+    let mut k: usize = 0;
+    loop {
+        let raw_min = low + (k as f64) * preset.bench_height;
+        if raw_min >= high - ELEVATION_EPS {
+            break;
+        }
+        let raw_next = low + ((k + 1) as f64) * preset.bench_height;
+        let raw_max = if raw_next >= high - ELEVATION_EPS {
+            high
+        } else {
+            raw_next
+        };
+
+        let min_z = normalize_zero(raw_min);
+        let max_z = normalize_zero(raw_max);
+        let ref_z = match preset.name_reference {
+            BenchNameReference::Top => max_z,
+            BenchNameReference::Bottom => min_z,
+        };
+        let label = format_bench_label(
+            ref_z,
+            &preset.positive_prefix,
+            &preset.negative_prefix,
+            preset.zero_padding,
+        );
+        slices.push(ElevationSlice {
+            label,
+            min_z,
+            max_z,
+        });
+        k += 1;
+    }
+
+    if preset.direction == BenchDirection::Down {
+        slices.reverse();
+    }
+
+    Ok(slices)
+}
+
+#[inline]
+fn normalize_zero(v: f64) -> f64 {
+    if v.abs() < 1e-12 {
+        0.0
+    } else {
+        v
+    }
+}
+
+/// Non-blocking continuity warning for an elevation slice table.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ElevationSliceWarning {
+    Overlap {
+        first_label: String,
+        second_label: String,
+        overlap_m: f64,
+    },
+    Gap {
+        lower_label: String,
+        upper_label: String,
+        gap_m: f64,
+    },
+}
+
+impl fmt::Display for ElevationSliceWarning {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Overlap {
+                first_label,
+                second_label,
+                overlap_m,
+            } => write!(
+                f,
+                "Elevation overlap ({overlap_m:.3} m) between '{first_label}' and '{second_label}'"
+            ),
+            Self::Gap {
+                lower_label,
+                upper_label,
+                gap_m,
+            } => write!(
+                f,
+                "Elevation gap ({gap_m:.3} m) between '{lower_label}' and '{upper_label}'"
+            ),
+        }
+    }
+}
+
+/// Detect non-blocking overlaps and gaps among valid elevation slices.
+///
+/// Invalid slices (`!is_finite()` or `min_z >= max_z`) are ignored here so callers can report
+/// hard validation errors separately via `havex_geom::validate_elevation_slices`.
+pub fn check_elevation_slices_warnings(slices: &[ElevationSlice]) -> Vec<ElevationSliceWarning> {
+    let mut valid: Vec<&ElevationSlice> = slices
+        .iter()
+        .filter(|s| s.min_z.is_finite() && s.max_z.is_finite() && s.min_z < s.max_z)
+        .collect();
+    if valid.len() < 2 {
+        return Vec::new();
+    }
+
+    valid.sort_by(|a, b| {
+        a.min_z
+            .total_cmp(&b.min_z)
+            .then_with(|| a.max_z.total_cmp(&b.max_z))
+    });
+
+    let mut warnings = Vec::new();
+    let mut prev_label = valid[0].label.as_str();
+    let mut prev_max_z = valid[0].max_z;
+
+    for curr in &valid[1..] {
+        if curr.min_z < prev_max_z - ELEVATION_EPS {
+            let overlap_m = (prev_max_z - curr.min_z).min(curr.max_z - curr.min_z);
+            warnings.push(ElevationSliceWarning::Overlap {
+                first_label: prev_label.to_string(),
+                second_label: curr.label.clone(),
+                overlap_m,
+            });
+        } else if curr.min_z > prev_max_z + ELEVATION_EPS {
+            warnings.push(ElevationSliceWarning::Gap {
+                lower_label: prev_label.to_string(),
+                upper_label: curr.label.clone(),
+                gap_m: curr.min_z - prev_max_z,
+            });
+        }
+        if curr.max_z >= prev_max_z {
+            prev_max_z = curr.max_z;
+            prev_label = curr.label.as_str();
+        }
+    }
+
+    warnings
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn populate_down_top_handles_zero_and_negatives() -> Result<(), FormSpecError> {
+        let preset = PopulateBenchPreset {
+            start_elevation: 10.0,
+            end_elevation: -10.0,
+            bench_height: 5.0,
+            direction: BenchDirection::Down,
+            name_reference: BenchNameReference::Top,
+            positive_prefix: "P".to_string(),
+            negative_prefix: "M".to_string(),
+            zero_padding: 3,
+        };
+        let slices = populate_elevation_slices(&preset)?;
+        let labels: Vec<&str> = slices.iter().map(|s| s.label.as_str()).collect();
+        assert_eq!(labels, vec!["P010", "P005", "P000", "M005"]);
+        assert_eq!(slices[0].min_z, 5.0);
+        assert_eq!(slices[0].max_z, 10.0);
+        assert_eq!(slices[2].min_z, -5.0);
+        assert_eq!(slices[2].max_z, 0.0);
+        assert_eq!(slices[3].min_z, -10.0);
+        assert_eq!(slices[3].max_z, -5.0);
+        assert!(check_elevation_slices_warnings(&slices).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn populate_up_bottom_and_zero_without_prefix_or_padding() -> Result<(), FormSpecError> {
+        let preset = PopulateBenchPreset {
+            start_elevation: -5.0,
+            end_elevation: 10.0,
+            bench_height: 5.0,
+            direction: BenchDirection::Up,
+            name_reference: BenchNameReference::Bottom,
+            positive_prefix: String::new(),
+            negative_prefix: "-".to_string(),
+            zero_padding: 0,
+        };
+        let slices = populate_elevation_slices(&preset)?;
+        let labels: Vec<&str> = slices.iter().map(|s| s.label.as_str()).collect();
+        assert_eq!(labels, vec!["-5", "0", "5"]);
+        assert_eq!(slices[0].min_z, -5.0);
+        assert_eq!(slices[1].min_z, 0.0);
+        assert_eq!(slices[2].min_z, 5.0);
+        Ok(())
+    }
+
+    #[test]
+    fn populate_decimal_bench_height_trims_trailing_zeros() -> Result<(), FormSpecError> {
+        let preset = PopulateBenchPreset {
+            start_elevation: 0.0,
+            end_elevation: 7.5,
+            bench_height: 2.5,
+            direction: BenchDirection::Up,
+            name_reference: BenchNameReference::Top,
+            positive_prefix: "P".to_string(),
+            negative_prefix: "M".to_string(),
+            zero_padding: 3,
+        };
+        let slices = populate_elevation_slices(&preset)?;
+        let labels: Vec<&str> = slices.iter().map(|s| s.label.as_str()).collect();
+        assert_eq!(labels, vec!["P002.5", "P005", "P007.5"]);
+        Ok(())
+    }
+
+    #[test]
+    fn populate_rejects_invalid_inputs() {
+        let bad_height = PopulateBenchPreset {
+            bench_height: 0.0,
+            ..PopulateBenchPreset::default()
+        };
+        assert!(matches!(
+            populate_elevation_slices(&bad_height),
+            Err(FormSpecError::InvalidBenchHeight(_))
+        ));
+
+        let neg_height = PopulateBenchPreset {
+            bench_height: -5.0,
+            ..PopulateBenchPreset::default()
+        };
+        assert!(matches!(
+            populate_elevation_slices(&neg_height),
+            Err(FormSpecError::InvalidBenchHeight(_))
+        ));
+
+        let empty_range = PopulateBenchPreset {
+            start_elevation: 50.0,
+            end_elevation: 50.0,
+            ..PopulateBenchPreset::default()
+        };
+        assert!(matches!(
+            populate_elevation_slices(&empty_range),
+            Err(FormSpecError::EmptyElevationRange { .. })
+        ));
+
+        let nan_start = PopulateBenchPreset {
+            start_elevation: f64::NAN,
+            ..PopulateBenchPreset::default()
+        };
+        assert!(matches!(
+            populate_elevation_slices(&nan_start),
+            Err(FormSpecError::NonFiniteElevation {
+                field: "start_elevation",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn warnings_detect_overlap_and_gap() {
+        let slices = vec![
+            ElevationSlice {
+                label: "B1".to_string(),
+                min_z: 0.0,
+                max_z: 10.0,
+            },
+            ElevationSlice {
+                label: "B2".to_string(),
+                min_z: 8.0,
+                max_z: 15.0,
+            },
+            ElevationSlice {
+                label: "B3".to_string(),
+                min_z: 20.0,
+                max_z: 25.0,
+            },
+        ];
+        let warnings = check_elevation_slices_warnings(&slices);
+        assert_eq!(warnings.len(), 2);
+        assert!(matches!(
+            warnings[0],
+            ElevationSliceWarning::Overlap { overlap_m, .. } if (overlap_m - 2.0).abs() < 1e-9
+        ));
+        assert!(matches!(
+            warnings[1],
+            ElevationSliceWarning::Gap { gap_m, .. } if (gap_m - 5.0).abs() < 1e-9
+        ));
+    }
+}

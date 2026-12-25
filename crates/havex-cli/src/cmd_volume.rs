@@ -948,6 +948,9 @@ pub fn run_sr(args: &SrArgs) -> Result<(), String> {
         };
         let total = MultiSeamSrBlockReport {
             label: "TOTAL".to_string(),
+            bench_label: None,
+            min_z: None,
+            max_z: None,
             total_excavation_bcm: sum_excav,
             total_coal_bcm: sum_coal_bcm,
             total_coal_ton: sum_coal_ton,

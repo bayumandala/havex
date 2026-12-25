@@ -1,7 +1,7 @@
 use crate::recipe::{ContourRecipe, MultiSeamSrRecipe, OverdigRecipe, VolumeRecipe};
 use havex_geom::{
-    ContourResult, GridDiffResult, MultiSeamGeomResult, OverdigGeomResult, SeamGeomResult,
-    SeamWarning, SeamWarningSeverity, TinVolumeResult,
+    ContourResult, ElevationSlice, GridDiffResult, MultiSeamGeomResult, OverdigGeomResult,
+    SeamGeomResult, SeamWarning, SeamWarningSeverity, TinVolumeResult,
 };
 use serde::{Deserialize, Serialize};
 
@@ -9,6 +9,12 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VolumeRowReport {
     pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bench_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_z: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_z: Option<f64>,
     pub cut_volume_bcm: f64,
     pub fill_volume_bcm: f64,
     pub net_volume_bcm: f64,
@@ -25,6 +31,9 @@ impl VolumeRowReport {
     pub fn from_result(label: impl Into<String>, r: TinVolumeResult) -> Self {
         Self {
             label: label.into(),
+            bench_label: None,
+            min_z: None,
+            max_z: None,
             cut_volume_bcm: r.cut_volume_bcm,
             fill_volume_bcm: r.fill_volume_bcm,
             net_volume_bcm: r.net_volume_bcm,
@@ -35,6 +44,19 @@ impl VolumeRowReport {
             boundary_area_m2: r.boundary_area_m2,
             uncovered_area_m2: r.uncovered_area_m2,
         }
+    }
+
+    /// Convert a per-elevation `TinVolumeResult` into a labeled report row with bench metadata.
+    pub fn from_elevation_result(
+        label: impl Into<String>,
+        slice: &ElevationSlice,
+        r: TinVolumeResult,
+    ) -> Self {
+        let mut row = Self::from_result(label, r);
+        row.bench_label = Some(slice.label.clone());
+        row.min_z = Some(slice.min_z);
+        row.max_z = Some(slice.max_z);
+        row
     }
 }
 
@@ -182,6 +204,12 @@ impl From<SeamGeomResult> for SeamReport {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MultiSeamSrBlockReport {
     pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bench_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_z: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_z: Option<f64>,
     pub total_excavation_bcm: f64,
     pub total_coal_bcm: f64,
     pub total_coal_ton: f64,
@@ -200,6 +228,9 @@ impl MultiSeamSrBlockReport {
     pub fn from_result(label: impl Into<String>, r: MultiSeamGeomResult) -> Self {
         Self {
             label: label.into(),
+            bench_label: None,
+            min_z: None,
+            max_z: None,
             total_excavation_bcm: r.total_excavation_bcm,
             total_coal_bcm: r.total_coal_bcm,
             total_coal_ton: r.total_coal_ton,
@@ -216,6 +247,19 @@ impl MultiSeamSrBlockReport {
                 .map(EngineeringWarning::from)
                 .collect(),
         }
+    }
+
+    /// Convert a per-elevation `MultiSeamGeomResult` into a labeled report block with bench metadata.
+    pub fn from_elevation_result(
+        label: impl Into<String>,
+        slice: &ElevationSlice,
+        r: MultiSeamGeomResult,
+    ) -> Self {
+        let mut block = Self::from_result(label, r);
+        block.bench_label = Some(slice.label.clone());
+        block.min_z = Some(slice.min_z);
+        block.max_z = Some(slice.max_z);
+        block
     }
 }
 

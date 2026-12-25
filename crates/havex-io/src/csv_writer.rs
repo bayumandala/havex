@@ -9,8 +9,11 @@ use std::io::{BufWriter, Write};
 use std::path::Path;
 
 const VOLUME_CSV_HEADER: &str = "label,cut_volume_bcm,fill_volume_bcm,net_volume_bcm,cut_area_m2,fill_area_m2,coplanar_area_m2,covered_area_m2,boundary_area_m2,uncovered_area_m2";
+const VOLUME_ELEV_CSV_HEADER: &str = "label,bench_label,min_z,max_z,cut_volume_bcm,fill_volume_bcm,net_volume_bcm,cut_area_m2,fill_area_m2,coplanar_area_m2,covered_area_m2,boundary_area_m2,uncovered_area_m2";
 const SR_SUMMARY_CSV_HEADER: &str = "label,total_excavation_bcm,total_coal_bcm,total_coal_ton,waste_bcm,stripping_ratio,global_covered_area_m2,cut_footprint_area_m2,boundary_area_m2,global_uncovered_area_m2";
+const SR_SUMMARY_ELEV_CSV_HEADER: &str = "label,bench_label,min_z,max_z,total_excavation_bcm,total_coal_bcm,total_coal_ton,waste_bcm,stripping_ratio,global_covered_area_m2,cut_footprint_area_m2,boundary_area_m2,global_uncovered_area_m2";
 const SR_SEAM_CSV_HEADER: &str = "label,seam_name,sg,recovery,cot_m,coal_volume_bcm,coal_tonnage_mt,below_cot_bcm,seam_covered_area_m2,seam_uncovered_area_m2,inverted_area_m2,overlap_clamped_area_m2";
+const SR_SEAM_ELEV_CSV_HEADER: &str = "label,bench_label,min_z,max_z,seam_name,sg,recovery,cot_m,coal_volume_bcm,coal_tonnage_mt,below_cot_bcm,seam_covered_area_m2,seam_uncovered_area_m2,inverted_area_m2,overlap_clamped_area_m2";
 const OVERDIG_CSV_HEADER: &str = "label,tolerance_m,overdig_area_m2,overdig_volume_bcm,overdig_excess_beyond_tol_bcm,on_grade_area_m2,on_grade_net_volume_bcm,underdig_area_m2,underdig_volume_bcm,underdig_excess_beyond_tol_bcm,covered_area_m2,boundary_area_m2,uncovered_area_m2,min_dz_m,max_dz_m,mean_dz_m";
 const SECTION_CSV_HEADER: &str =
     "section_id,station_m,layer,segment_index,chainage_m,easting,northing,z,seam_thickness_m";
@@ -30,43 +33,78 @@ pub fn write_volume_report_csv_writer<W: Write>(
     report: &VolumeReport,
 ) -> Result<(), IoError> {
     let mut out = BufWriter::new(writer);
-    writeln!(out, "{VOLUME_CSV_HEADER}")?;
+    let has_elevation =
+        report.rows.iter().any(|r| r.bench_label.is_some()) || report.total.bench_label.is_some();
+    if has_elevation {
+        writeln!(out, "{VOLUME_ELEV_CSV_HEADER}")?;
+    } else {
+        writeln!(out, "{VOLUME_CSV_HEADER}")?;
+    }
 
     if report.rows.is_empty() {
-        write_volume_row(&mut out, &report.total)?;
+        write_volume_row(&mut out, &report.total, has_elevation)?;
     } else if report.rows.len() == 1 {
-        write_volume_row(&mut out, &report.rows[0])?;
+        write_volume_row(&mut out, &report.rows[0], has_elevation)?;
     } else {
         for row in &report.rows {
-            write_volume_row(&mut out, row)?;
+            write_volume_row(&mut out, row, has_elevation)?;
         }
-        write_volume_row(&mut out, &report.total)?;
+        write_volume_row(&mut out, &report.total, has_elevation)?;
     }
 
     out.flush()?;
     Ok(())
 }
 
-fn write_volume_row<W: Write>(out: &mut W, row: &VolumeRowReport) -> Result<(), IoError> {
+fn write_volume_row<W: Write>(
+    out: &mut W,
+    row: &VolumeRowReport,
+    has_elevation: bool,
+) -> Result<(), IoError> {
     let escaped_label = escape_csv_field(&row.label);
     let boundary_area = match row.boundary_area_m2 {
         Some(v) => format!("{v:.6}"),
         None => String::new(),
     };
-    writeln!(
-        out,
-        "{},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{},{:.6}",
-        escaped_label,
-        row.cut_volume_bcm,
-        row.fill_volume_bcm,
-        row.net_volume_bcm,
-        row.cut_area_m2,
-        row.fill_area_m2,
-        row.coplanar_area_m2,
-        row.covered_area_m2,
-        boundary_area,
-        row.uncovered_area_m2
-    )?;
+    if has_elevation {
+        let bench = row
+            .bench_label
+            .as_deref()
+            .map(escape_csv_field)
+            .unwrap_or_default();
+        writeln!(
+            out,
+            "{},{},{},{},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{},{:.6}",
+            escaped_label,
+            bench,
+            format_opt_f64(row.min_z),
+            format_opt_f64(row.max_z),
+            row.cut_volume_bcm,
+            row.fill_volume_bcm,
+            row.net_volume_bcm,
+            row.cut_area_m2,
+            row.fill_area_m2,
+            row.coplanar_area_m2,
+            row.covered_area_m2,
+            boundary_area,
+            row.uncovered_area_m2
+        )?;
+    } else {
+        writeln!(
+            out,
+            "{},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{},{:.6}",
+            escaped_label,
+            row.cut_volume_bcm,
+            row.fill_volume_bcm,
+            row.net_volume_bcm,
+            row.cut_area_m2,
+            row.fill_area_m2,
+            row.coplanar_area_m2,
+            row.covered_area_m2,
+            boundary_area,
+            row.uncovered_area_m2
+        )?;
+    }
     Ok(())
 }
 
@@ -92,8 +130,14 @@ pub fn write_multi_seam_sr_csv_writer<W: Write>(
     report: &MultiSeamSrReport,
 ) -> Result<(), IoError> {
     let mut out = BufWriter::new(writer);
+    let has_elevation =
+        report.rows.iter().any(|r| r.bench_label.is_some()) || report.total.bench_label.is_some();
 
-    writeln!(out, "{SR_SUMMARY_CSV_HEADER}")?;
+    if has_elevation {
+        writeln!(out, "{SR_SUMMARY_ELEV_CSV_HEADER}")?;
+    } else {
+        writeln!(out, "{SR_SUMMARY_CSV_HEADER}")?;
+    }
     let active_blocks: Vec<&MultiSeamSrBlockReport> = if report.rows.is_empty() {
         vec![&report.total]
     } else if report.rows.len() == 1 {
@@ -105,14 +149,18 @@ pub fn write_multi_seam_sr_csv_writer<W: Write>(
     };
 
     for block in &active_blocks {
-        write_sr_summary_row(&mut out, block)?;
+        write_sr_summary_row(&mut out, block, has_elevation)?;
     }
 
     writeln!(out)?;
-    writeln!(out, "{SR_SEAM_CSV_HEADER}")?;
+    if has_elevation {
+        writeln!(out, "{SR_SEAM_ELEV_CSV_HEADER}")?;
+    } else {
+        writeln!(out, "{SR_SEAM_CSV_HEADER}")?;
+    }
     for block in &active_blocks {
         for seam in &block.seams {
-            write_sr_seam_row(&mut out, &block.label, seam)?;
+            write_sr_seam_row(&mut out, block, seam, has_elevation)?;
         }
     }
 
@@ -123,45 +171,99 @@ pub fn write_multi_seam_sr_csv_writer<W: Write>(
 fn write_sr_summary_row<W: Write>(
     out: &mut W,
     block: &MultiSeamSrBlockReport,
+    has_elevation: bool,
 ) -> Result<(), IoError> {
-    writeln!(
-        out,
-        "{},{:.6},{:.6},{:.6},{:.6},{},{:.6},{:.6},{},{:.6}",
-        escape_csv_field(&block.label),
-        block.total_excavation_bcm,
-        block.total_coal_bcm,
-        block.total_coal_ton,
-        block.waste_bcm,
-        format_sr(block.stripping_ratio),
-        block.global_covered_area_m2,
-        block.cut_footprint_area_m2,
-        format_opt_f64(block.boundary_area_m2),
-        block.global_uncovered_area_m2
-    )?;
+    if has_elevation {
+        let bench = block
+            .bench_label
+            .as_deref()
+            .map(escape_csv_field)
+            .unwrap_or_default();
+        writeln!(
+            out,
+            "{},{},{},{},{:.6},{:.6},{:.6},{:.6},{},{:.6},{:.6},{},{:.6}",
+            escape_csv_field(&block.label),
+            bench,
+            format_opt_f64(block.min_z),
+            format_opt_f64(block.max_z),
+            block.total_excavation_bcm,
+            block.total_coal_bcm,
+            block.total_coal_ton,
+            block.waste_bcm,
+            format_sr(block.stripping_ratio),
+            block.global_covered_area_m2,
+            block.cut_footprint_area_m2,
+            format_opt_f64(block.boundary_area_m2),
+            block.global_uncovered_area_m2
+        )?;
+    } else {
+        writeln!(
+            out,
+            "{},{:.6},{:.6},{:.6},{:.6},{},{:.6},{:.6},{},{:.6}",
+            escape_csv_field(&block.label),
+            block.total_excavation_bcm,
+            block.total_coal_bcm,
+            block.total_coal_ton,
+            block.waste_bcm,
+            format_sr(block.stripping_ratio),
+            block.global_covered_area_m2,
+            block.cut_footprint_area_m2,
+            format_opt_f64(block.boundary_area_m2),
+            block.global_uncovered_area_m2
+        )?;
+    }
     Ok(())
 }
 
 fn write_sr_seam_row<W: Write>(
     out: &mut W,
-    block_label: &str,
+    block: &MultiSeamSrBlockReport,
     seam: &SeamReport,
+    has_elevation: bool,
 ) -> Result<(), IoError> {
-    writeln!(
-        out,
-        "{},{},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6}",
-        escape_csv_field(block_label),
-        escape_csv_field(&seam.seam_name),
-        seam.sg,
-        seam.recovery,
-        seam.cot_m,
-        seam.coal_volume_bcm,
-        seam.coal_tonnage_mt,
-        seam.below_cot_bcm,
-        seam.seam_covered_area_m2,
-        seam.seam_uncovered_area_m2,
-        seam.inverted_area_m2,
-        seam.overlap_clamped_area_m2
-    )?;
+    if has_elevation {
+        let bench = block
+            .bench_label
+            .as_deref()
+            .map(escape_csv_field)
+            .unwrap_or_default();
+        writeln!(
+            out,
+            "{},{},{},{},{},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6}",
+            escape_csv_field(&block.label),
+            bench,
+            format_opt_f64(block.min_z),
+            format_opt_f64(block.max_z),
+            escape_csv_field(&seam.seam_name),
+            seam.sg,
+            seam.recovery,
+            seam.cot_m,
+            seam.coal_volume_bcm,
+            seam.coal_tonnage_mt,
+            seam.below_cot_bcm,
+            seam.seam_covered_area_m2,
+            seam.seam_uncovered_area_m2,
+            seam.inverted_area_m2,
+            seam.overlap_clamped_area_m2
+        )?;
+    } else {
+        writeln!(
+            out,
+            "{},{},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6}",
+            escape_csv_field(&block.label),
+            escape_csv_field(&seam.seam_name),
+            seam.sg,
+            seam.recovery,
+            seam.cot_m,
+            seam.coal_volume_bcm,
+            seam.coal_tonnage_mt,
+            seam.below_cot_bcm,
+            seam.seam_covered_area_m2,
+            seam.seam_uncovered_area_m2,
+            seam.inverted_area_m2,
+            seam.overlap_clamped_area_m2
+        )?;
+    }
     Ok(())
 }
 
@@ -263,28 +365,59 @@ pub fn write_volume_report_csv_writer_with_options<W: Write>(
     let p = export.sanitized().csv_decimals as usize;
     let vu = units.volume.csv_suffix();
     let au = units.area.csv_suffix();
+    let has_elevation =
+        report.rows.iter().any(|r| r.bench_label.is_some()) || report.total.bench_label.is_some();
 
-    writeln!(
-        out,
-        "label{d}cut_volume_{vu}{d}fill_volume_{vu}{d}net_volume_{vu}{d}cut_area_{au}{d}fill_area_{au}{d}coplanar_area_{au}{d}covered_area_{au}{d}boundary_area_{au}{d}uncovered_area_{au}"
-    )?;
+    if has_elevation {
+        writeln!(
+            out,
+            "label{d}bench_label{d}min_z{d}max_z{d}cut_volume_{vu}{d}fill_volume_{vu}{d}net_volume_{vu}{d}cut_area_{au}{d}fill_area_{au}{d}coplanar_area_{au}{d}covered_area_{au}{d}boundary_area_{au}{d}uncovered_area_{au}"
+        )?;
+    } else {
+        writeln!(
+            out,
+            "label{d}cut_volume_{vu}{d}fill_volume_{vu}{d}net_volume_{vu}{d}cut_area_{au}{d}fill_area_{au}{d}coplanar_area_{au}{d}covered_area_{au}{d}boundary_area_{au}{d}uncovered_area_{au}"
+        )?;
+    }
 
     let write_row = |out: &mut BufWriter<W>, row: &VolumeRowReport| -> Result<(), IoError> {
         let label = escape_csv_field_with_delim(&row.label, d);
         let boundary_area =
             format_opt_f64_prec(row.boundary_area_m2.map(|v| units.area_from_m2(v)), p);
-        writeln!(
-            out,
-            "{label}{d}{:.p$}{d}{:.p$}{d}{:.p$}{d}{:.p$}{d}{:.p$}{d}{:.p$}{d}{:.p$}{d}{boundary_area}{d}{:.p$}",
-            units.volume_from_bcm(row.cut_volume_bcm),
-            units.volume_from_bcm(row.fill_volume_bcm),
-            units.volume_from_bcm(row.net_volume_bcm),
-            units.area_from_m2(row.cut_area_m2),
-            units.area_from_m2(row.fill_area_m2),
-            units.area_from_m2(row.coplanar_area_m2),
-            units.area_from_m2(row.covered_area_m2),
-            units.area_from_m2(row.uncovered_area_m2),
-        )?;
+        if has_elevation {
+            let bench = row
+                .bench_label
+                .as_deref()
+                .map(|s| escape_csv_field_with_delim(s, d))
+                .unwrap_or_default();
+            let min_z = format_opt_f64_prec(row.min_z.map(|v| units.length_from_m(v)), p);
+            let max_z = format_opt_f64_prec(row.max_z.map(|v| units.length_from_m(v)), p);
+            writeln!(
+                out,
+                "{label}{d}{bench}{d}{min_z}{d}{max_z}{d}{:.p$}{d}{:.p$}{d}{:.p$}{d}{:.p$}{d}{:.p$}{d}{:.p$}{d}{:.p$}{d}{boundary_area}{d}{:.p$}",
+                units.volume_from_bcm(row.cut_volume_bcm),
+                units.volume_from_bcm(row.fill_volume_bcm),
+                units.volume_from_bcm(row.net_volume_bcm),
+                units.area_from_m2(row.cut_area_m2),
+                units.area_from_m2(row.fill_area_m2),
+                units.area_from_m2(row.coplanar_area_m2),
+                units.area_from_m2(row.covered_area_m2),
+                units.area_from_m2(row.uncovered_area_m2),
+            )?;
+        } else {
+            writeln!(
+                out,
+                "{label}{d}{:.p$}{d}{:.p$}{d}{:.p$}{d}{:.p$}{d}{:.p$}{d}{:.p$}{d}{:.p$}{d}{boundary_area}{d}{:.p$}",
+                units.volume_from_bcm(row.cut_volume_bcm),
+                units.volume_from_bcm(row.fill_volume_bcm),
+                units.volume_from_bcm(row.net_volume_bcm),
+                units.area_from_m2(row.cut_area_m2),
+                units.area_from_m2(row.fill_area_m2),
+                units.area_from_m2(row.coplanar_area_m2),
+                units.area_from_m2(row.covered_area_m2),
+                units.area_from_m2(row.uncovered_area_m2),
+            )?;
+        }
         Ok(())
     };
 
@@ -328,11 +461,20 @@ pub fn write_multi_seam_sr_csv_writer_with_options<W: Write>(
     let mu = units.mass.csv_suffix();
     let au = units.area.csv_suffix();
     let lu = units.length.symbol();
+    let has_elevation =
+        report.rows.iter().any(|r| r.bench_label.is_some()) || report.total.bench_label.is_some();
 
-    writeln!(
-        out,
-        "label{d}total_excavation_{vu}{d}total_coal_{vu}{d}total_coal_{mu}{d}waste_{vu}{d}stripping_ratio_{vu}_per_{mu}{d}global_covered_area_{au}{d}cut_footprint_area_{au}{d}boundary_area_{au}{d}global_uncovered_area_{au}"
-    )?;
+    if has_elevation {
+        writeln!(
+            out,
+            "label{d}bench_label{d}min_z{d}max_z{d}total_excavation_{vu}{d}total_coal_{vu}{d}total_coal_{mu}{d}waste_{vu}{d}stripping_ratio_{vu}_per_{mu}{d}global_covered_area_{au}{d}cut_footprint_area_{au}{d}boundary_area_{au}{d}global_uncovered_area_{au}"
+        )?;
+    } else {
+        writeln!(
+            out,
+            "label{d}total_excavation_{vu}{d}total_coal_{vu}{d}total_coal_{mu}{d}waste_{vu}{d}stripping_ratio_{vu}_per_{mu}{d}global_covered_area_{au}{d}cut_footprint_area_{au}{d}boundary_area_{au}{d}global_uncovered_area_{au}"
+        )?;
+    }
 
     let active_blocks: Vec<&MultiSeamSrBlockReport> = if report.rows.is_empty() {
         vec![&report.total]
@@ -349,44 +491,112 @@ pub fn write_multi_seam_sr_csv_writer_with_options<W: Write>(
             Some(v) if v.is_finite() => format!("{:.p$}", units.sr_from_bcm_per_mt(v)),
             _ => "N/A".to_string(),
         };
-        writeln!(
-            out,
-            "{}{d}{:.p$}{d}{:.p$}{d}{:.p$}{d}{:.p$}{d}{sr_str}{d}{:.p$}{d}{:.p$}{d}{}{d}{:.p$}",
-            escape_csv_field_with_delim(&block.label, d),
-            units.volume_from_bcm(block.total_excavation_bcm),
-            units.volume_from_bcm(block.total_coal_bcm),
-            units.mass_from_mt(block.total_coal_ton),
-            units.volume_from_bcm(block.waste_bcm),
-            units.area_from_m2(block.global_covered_area_m2),
-            units.area_from_m2(block.cut_footprint_area_m2),
-            format_opt_f64_prec(block.boundary_area_m2.map(|v| units.area_from_m2(v)), p),
-            units.area_from_m2(block.global_uncovered_area_m2),
-        )?;
+        if has_elevation {
+            let bench = block
+                .bench_label
+                .as_deref()
+                .map(|s| escape_csv_field_with_delim(s, d))
+                .unwrap_or_default();
+            let min_z = format_opt_f64_prec(block.min_z.map(|v| units.length_from_m(v)), p);
+            let max_z = format_opt_f64_prec(block.max_z.map(|v| units.length_from_m(v)), p);
+            writeln!(
+                out,
+                "{}{d}{bench}{d}{min_z}{d}{max_z}{d}{:.p$}{d}{:.p$}{d}{:.p$}{d}{:.p$}{d}{sr_str}{d}{:.p$}{d}{:.p$}{d}{}{d}{:.p$}",
+                escape_csv_field_with_delim(&block.label, d),
+                units.volume_from_bcm(block.total_excavation_bcm),
+                units.volume_from_bcm(block.total_coal_bcm),
+                units.mass_from_mt(block.total_coal_ton),
+                units.volume_from_bcm(block.waste_bcm),
+                units.area_from_m2(block.global_covered_area_m2),
+                units.area_from_m2(block.cut_footprint_area_m2),
+                format_opt_f64_prec(block.boundary_area_m2.map(|v| units.area_from_m2(v)), p),
+                units.area_from_m2(block.global_uncovered_area_m2),
+            )?;
+        } else {
+            writeln!(
+                out,
+                "{}{d}{:.p$}{d}{:.p$}{d}{:.p$}{d}{:.p$}{d}{sr_str}{d}{:.p$}{d}{:.p$}{d}{}{d}{:.p$}",
+                escape_csv_field_with_delim(&block.label, d),
+                units.volume_from_bcm(block.total_excavation_bcm),
+                units.volume_from_bcm(block.total_coal_bcm),
+                units.mass_from_mt(block.total_coal_ton),
+                units.volume_from_bcm(block.waste_bcm),
+                units.area_from_m2(block.global_covered_area_m2),
+                units.area_from_m2(block.cut_footprint_area_m2),
+                format_opt_f64_prec(block.boundary_area_m2.map(|v| units.area_from_m2(v)), p),
+                units.area_from_m2(block.global_uncovered_area_m2),
+            )?;
+        }
     }
 
     writeln!(out)?;
-    writeln!(
-        out,
-        "label{d}seam_name{d}sg{d}recovery{d}cot_{lu}{d}coal_volume_{vu}{d}coal_tonnage_{mu}{d}below_cot_{vu}{d}seam_covered_area_{au}{d}seam_uncovered_area_{au}{d}inverted_area_{au}{d}overlap_clamped_area_{au}"
-    )?;
+    if has_elevation {
+        writeln!(
+            out,
+            "label{d}bench_label{d}min_z{d}max_z{d}seam_name{d}sg{d}recovery{d}cot_{lu}{d}coal_volume_{vu}{d}coal_tonnage_{mu}{d}below_cot_{vu}{d}seam_covered_area_{au}{d}seam_uncovered_area_{au}{d}inverted_area_{au}{d}overlap_clamped_area_{au}"
+        )?;
+    } else {
+        writeln!(
+            out,
+            "label{d}seam_name{d}sg{d}recovery{d}cot_{lu}{d}coal_volume_{vu}{d}coal_tonnage_{mu}{d}below_cot_{vu}{d}seam_covered_area_{au}{d}seam_uncovered_area_{au}{d}inverted_area_{au}{d}overlap_clamped_area_{au}"
+        )?;
+    }
     for block in &active_blocks {
+        let bench = if has_elevation {
+            block
+                .bench_label
+                .as_deref()
+                .map(|s| escape_csv_field_with_delim(s, d))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let min_z = if has_elevation {
+            format_opt_f64_prec(block.min_z.map(|v| units.length_from_m(v)), p)
+        } else {
+            String::new()
+        };
+        let max_z = if has_elevation {
+            format_opt_f64_prec(block.max_z.map(|v| units.length_from_m(v)), p)
+        } else {
+            String::new()
+        };
         for seam in &block.seams {
-            writeln!(
-                out,
-                "{}{d}{}{d}{:.p$}{d}{:.p$}{d}{:.p$}{d}{:.p$}{d}{:.p$}{d}{:.p$}{d}{:.p$}{d}{:.p$}{d}{:.p$}{d}{:.p$}",
-                escape_csv_field_with_delim(&block.label, d),
-                escape_csv_field_with_delim(&seam.seam_name, d),
-                seam.sg,
-                seam.recovery,
-                units.length_from_m(seam.cot_m),
-                units.volume_from_bcm(seam.coal_volume_bcm),
-                units.mass_from_mt(seam.coal_tonnage_mt),
-                units.volume_from_bcm(seam.below_cot_bcm),
-                units.area_from_m2(seam.seam_covered_area_m2),
-                units.area_from_m2(seam.seam_uncovered_area_m2),
-                units.area_from_m2(seam.inverted_area_m2),
-                units.area_from_m2(seam.overlap_clamped_area_m2),
-            )?;
+            if has_elevation {
+                writeln!(
+                    out,
+                    "{}{d}{bench}{d}{min_z}{d}{max_z}{d}{}{d}{:.p$}{d}{:.p$}{d}{:.p$}{d}{:.p$}{d}{:.p$}{d}{:.p$}{d}{:.p$}{d}{:.p$}{d}{:.p$}{d}{:.p$}",
+                    escape_csv_field_with_delim(&block.label, d),
+                    escape_csv_field_with_delim(&seam.seam_name, d),
+                    seam.sg,
+                    seam.recovery,
+                    units.length_from_m(seam.cot_m),
+                    units.volume_from_bcm(seam.coal_volume_bcm),
+                    units.mass_from_mt(seam.coal_tonnage_mt),
+                    units.volume_from_bcm(seam.below_cot_bcm),
+                    units.area_from_m2(seam.seam_covered_area_m2),
+                    units.area_from_m2(seam.seam_uncovered_area_m2),
+                    units.area_from_m2(seam.inverted_area_m2),
+                    units.area_from_m2(seam.overlap_clamped_area_m2),
+                )?;
+            } else {
+                writeln!(
+                    out,
+                    "{}{d}{}{d}{:.p$}{d}{:.p$}{d}{:.p$}{d}{:.p$}{d}{:.p$}{d}{:.p$}{d}{:.p$}{d}{:.p$}{d}{:.p$}{d}{:.p$}",
+                    escape_csv_field_with_delim(&block.label, d),
+                    escape_csv_field_with_delim(&seam.seam_name, d),
+                    seam.sg,
+                    seam.recovery,
+                    units.length_from_m(seam.cot_m),
+                    units.volume_from_bcm(seam.coal_volume_bcm),
+                    units.mass_from_mt(seam.coal_tonnage_mt),
+                    units.volume_from_bcm(seam.below_cot_bcm),
+                    units.area_from_m2(seam.seam_covered_area_m2),
+                    units.area_from_m2(seam.seam_uncovered_area_m2),
+                    units.area_from_m2(seam.inverted_area_m2),
+                    units.area_from_m2(seam.overlap_clamped_area_m2),
+                )?;
+            }
         }
     }
 
@@ -778,6 +988,9 @@ mod tests {
     fn write_single_row_volume_csv() {
         let row = VolumeRowReport {
             label: "GLOBAL".to_string(),
+            bench_label: None,
+            min_z: None,
+            max_z: None,
             cut_volume_bcm: 1000.0,
             fill_volume_bcm: 250.5,
             net_volume_bcm: 749.5,
@@ -812,6 +1025,9 @@ mod tests {
     fn write_per_boundary_volume_csv_with_total_and_escaping() {
         let r1 = VolumeRowReport {
             label: "BLK, \"A\"".to_string(),
+            bench_label: None,
+            min_z: None,
+            max_z: None,
             cut_volume_bcm: 400.0,
             fill_volume_bcm: 0.0,
             net_volume_bcm: 400.0,
@@ -824,6 +1040,9 @@ mod tests {
         };
         let r2 = VolumeRowReport {
             label: "BLK_B".to_string(),
+            bench_label: None,
+            min_z: None,
+            max_z: None,
             cut_volume_bcm: 600.0,
             fill_volume_bcm: 100.0,
             net_volume_bcm: 500.0,
@@ -836,6 +1055,9 @@ mod tests {
         };
         let total = VolumeRowReport {
             label: "TOTAL".to_string(),
+            bench_label: None,
+            min_z: None,
+            max_z: None,
             cut_volume_bcm: 1000.0,
             fill_volume_bcm: 100.0,
             net_volume_bcm: 900.0,
@@ -870,6 +1092,9 @@ mod tests {
 
         let zero_coal_block = MultiSeamSrBlockReport {
             label: "GLOBAL".to_string(),
+            bench_label: None,
+            min_z: None,
+            max_z: None,
             total_excavation_bcm: 5000.0,
             total_coal_bcm: 0.0,
             total_coal_ton: 0.0,
@@ -1037,6 +1262,9 @@ mod tests {
 
         let row = VolumeRowReport {
             label: "BLOCK;1".to_string(),
+            bench_label: None,
+            min_z: None,
+            max_z: None,
             cut_volume_bcm: CUBIC_METERS_PER_CUBIC_YARD * 10.0,
             fill_volume_bcm: 0.0,
             net_volume_bcm: CUBIC_METERS_PER_CUBIC_YARD * 10.0,

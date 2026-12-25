@@ -1,6 +1,7 @@
 //! Domain models, project metadata, module-boundary traits, reports, and audit recipes for Havex.
 
 pub mod benchmark;
+pub mod form_spec;
 pub mod gps_calibration;
 pub mod layer;
 pub mod multi_seam;
@@ -15,6 +16,13 @@ pub use benchmark::{
     BenchmarkCaseReport, BenchmarkCaseSpec, BenchmarkSuiteManifest, BenchmarkSuiteReport,
     BoundaryInputSpec, CaseStatus, ExpectedBenchmarkMetrics, ExpectedOptionalMetric,
     MetricComparison, NaSentinel, SurfaceInputSpec, REL_TOL_ZERO_EPS,
+};
+pub use form_spec::{
+    check_elevation_slices_warnings, format_bench_label, populate_elevation_slices, BenchDirection,
+    BenchNameReference, CutFillSpec, ElevationSliceWarning, FormSpecEnvelope, FormSpecError,
+    FormSpecPayload, MultiSeamSrSpec, OverdigSpec, PopulateBenchPreset, SeamSpecEntry,
+    SpecBoundaryMode, FORM_SPEC_SCHEMA_VERSION, SPEC_FORM_MULTI_SEAM_SR, SPEC_FORM_OVERDIG,
+    SPEC_FORM_VOLUME_CUT_FILL, SPEC_SUBCATEGORY_CALCULATE,
 };
 pub use gps_calibration::{
     GeoRefCalibration, GpsPresetEntry, GpsPresetStore, GPS_PRESET_STORE_SCHEMA_VERSION,

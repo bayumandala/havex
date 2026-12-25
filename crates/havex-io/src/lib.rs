@@ -20,6 +20,7 @@ pub mod plan_review_writer;
 pub mod project_io;
 pub mod safe_write;
 pub mod sanitize;
+pub mod spec_io;
 pub mod trash;
 pub mod view_bookmark;
 
@@ -127,13 +128,18 @@ pub use project_io::{
     ProjectOpenKind, HAVEX_INTERNAL_DIR, HAVEX_LAUNCHER_EXT, MINESCAPE_PROJECT_FILE,
     PROJECT_BACKUPS_DIR, PROJECT_DIAGNOSTICS_DIR, PROJECT_EXPORTS_DIR, PROJECT_GROUP_DIR,
     PROJECT_IMPORTS_DIR, PROJECT_LAYERS_DIR, PROJECT_MANIFEST_FILE, PROJECT_REPORTS_DIR,
-    PROJECT_SURFACE_DIR, PROJECT_TRASH_DIR,
+    PROJECT_SPECS_DIR, PROJECT_SURFACE_DIR, PROJECT_TRASH_DIR,
 };
 pub use safe_write::{
     compute_file_fingerprint, safe_write_bytes_with_backup, FileFingerprint, SafeWriteOptions,
     DEFAULT_MAX_BACKUPS,
 };
 pub use sanitize::{sanitize_raw_data, SanitizedData};
+pub use spec_io::{
+    list_form_specs, list_spec_forms, list_spec_subcategories, load_form_spec_from_path,
+    load_form_spec_from_project, save_form_spec_to_path, save_form_spec_to_project,
+    FORM_SPEC_EXTENSION,
+};
 pub use trash::{
     empty_trash, list_trash, purge_trash_entry, restore_from_trash, trash_container_file,
     trash_layer, CorruptTrashEntry, RestoreOutcome, TrashEntry, TrashEntryMeta, TrashItemKind,
