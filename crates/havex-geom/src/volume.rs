@@ -5,7 +5,8 @@ use crate::clip::{
     validate_boundary_polygon,
 };
 use crate::convex_clip::{
-    clip_convex_by_convex_local, integrate_linear_prism_volume, polygon_area_2d_local,
+    area_plane_in_z_slice, clip_convex_by_convex_local, field_min_max,
+    integrate_linear_prism_volume, integrate_prism_in_z_slice, polygon_area_2d_local,
     split_convex_by_linear_threshold, PlaneZ, StackPoly2D, SLIVER_AREA_EPS,
 };
 use crate::error::GeomError;
@@ -34,6 +35,39 @@ pub struct TinVolumeResult {
     pub covered_area_m2: f64,
     pub boundary_area_m2: Option<f64>,
     pub uncovered_area_m2: f64,
+}
+
+/// Horizontal elevation interval `[min_z, max_z]` (RL in meters) for per-bench volume breakdown.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ElevationSlice {
+    pub label: String,
+    pub min_z: f64,
+    pub max_z: f64,
+}
+
+/// Per-elevation-slice TIN-to-TIN cut/fill volume and area breakdown.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ElevationVolumeResult {
+    pub slice: ElevationSlice,
+    pub result: TinVolumeResult,
+}
+
+/// Validate a list of [`ElevationSlice`] intervals.
+///
+/// Rejects any slice with non-finite bounds or `min_z >= max_z` with
+/// [`GeomError::InvalidElevationRange`]. Empty slice lists, overlaps, and gaps
+/// between slices are permitted.
+pub fn validate_elevation_slices(slices: &[ElevationSlice]) -> Result<(), GeomError> {
+    for slice in slices {
+        if !slice.min_z.is_finite() || !slice.max_z.is_finite() || slice.min_z >= slice.max_z {
+            return Err(GeomError::InvalidElevationRange {
+                label: slice.label.clone(),
+                min_z: slice.min_z,
+                max_z: slice.max_z,
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Neumaier compensated accumulator for deterministic high-precision sequential summation.
@@ -354,6 +388,336 @@ pub fn compute_tin_volume(
         boundary_area_m2,
         uncovered_area_m2,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn accumulate_overlap_poly_by_elevation(
+    poly: &StackPoly2D,
+    plane_top: PlaneZ,
+    plane_bot: PlaneZ,
+    dz_field: PlaneZ,
+    origin_z: f64,
+    slices: &[ElevationSlice],
+    accs: &mut [TriAccum],
+) {
+    let pts = poly.as_slice();
+    if pts.len() < 3 {
+        return;
+    }
+
+    let is_coplanar = pts
+        .iter()
+        .all(|&p| dz_field.eval(p).abs() <= COPLANAR_DZ_EPS);
+    if is_coplanar {
+        let (top_min, top_max) = field_min_max(poly, plane_top);
+        for (si, slice) in slices.iter().enumerate() {
+            let z_min_local = slice.min_z - origin_z;
+            let z_max_local = slice.max_z - origin_z;
+            if top_max < z_min_local || top_min > z_max_local {
+                continue;
+            }
+            accs[si].coplanar_area +=
+                area_plane_in_z_slice(poly, plane_top, z_min_local, z_max_local);
+        }
+        return;
+    }
+
+    let (above, below) = split_convex_by_linear_threshold(poly, dz_field, 0.0);
+
+    if !above.is_empty() {
+        let (_, hi_max) = field_min_max(&above, plane_top);
+        let (lo_min, _) = field_min_max(&above, plane_bot);
+        for (si, slice) in slices.iter().enumerate() {
+            let z_min_local = slice.min_z - origin_z;
+            let z_max_local = slice.max_z - origin_z;
+            if hi_max <= z_min_local + COPLANAR_DZ_EPS || lo_min >= z_max_local - COPLANAR_DZ_EPS {
+                continue;
+            }
+            let (vol, area) = integrate_prism_in_z_slice(
+                &above,
+                plane_bot,
+                plane_top,
+                z_min_local,
+                z_max_local,
+                COPLANAR_DZ_EPS,
+            );
+            accs[si].cut_vol += vol;
+            accs[si].cut_area += area;
+        }
+    }
+
+    if !below.is_empty() {
+        let (_, hi_max) = field_min_max(&below, plane_bot);
+        let (lo_min, _) = field_min_max(&below, plane_top);
+        for (si, slice) in slices.iter().enumerate() {
+            let z_min_local = slice.min_z - origin_z;
+            let z_max_local = slice.max_z - origin_z;
+            if hi_max <= z_min_local + COPLANAR_DZ_EPS || lo_min >= z_max_local - COPLANAR_DZ_EPS {
+                continue;
+            }
+            let (vol, area) = integrate_prism_in_z_slice(
+                &below,
+                plane_top,
+                plane_bot,
+                z_min_local,
+                z_max_local,
+                COPLANAR_DZ_EPS,
+            );
+            accs[si].fill_vol += vol;
+            accs[si].fill_area += area;
+        }
+    }
+}
+
+/// Compute exact analytical cut/fill volume between `top` and `bottom` TIN surfaces
+/// broken down by horizontal elevation slices `[min_z, max_z]`, optionally clipped to
+/// one or more `BoundaryPolygon`s.
+///
+/// Uses `f64` local origin shifts (`LocalFrame`), zero-allocation stack-based linear
+/// clipping (`StackPoly2D` + `split_convex_by_linear_threshold`), iterative `FlatBvh`
+/// traversal, and deterministic fixed-chunk `rayon` parallel evaluation followed by
+/// sequential Neumaier compensated summation (`DEC-014`).
+///
+/// For any contiguous partition covering both surfaces' Z ranges, the sum of slice cut
+/// and fill volumes equals [`compute_tin_volume`] within `f64` precision (`< 1e-9` relative).
+pub fn compute_tin_volume_by_elevation(
+    top: &TinMesh,
+    bottom: &TinMesh,
+    boundaries: Option<&[BoundaryPolygon]>,
+    slices: &[ElevationSlice],
+) -> Result<Vec<ElevationVolumeResult>, GeomError> {
+    if top.triangles.is_empty() || bottom.triangles.is_empty() {
+        return Err(GeomError::EmptyInput);
+    }
+
+    validate_elevation_slices(slices)?;
+
+    let boundary_mask = match boundaries {
+        Some(polys) => Some(build_boundary_mask(polys)?),
+        None => None,
+    };
+
+    if slices.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let bottom_aabb_xy = bottom.aabb.xy();
+    let top_aabb_xy = top.aabb.xy();
+
+    let overlap_exists = top_aabb_xy.intersects(bottom_aabb_xy)
+        && boundary_mask
+            .as_ref()
+            .is_none_or(|m| m.aabb.intersects(top_aabb_xy) && m.aabb.intersects(bottom_aabb_xy));
+
+    if !overlap_exists {
+        let (boundary_area_m2, uncovered_area_m2) = match &boundary_mask {
+            Some(mask) => (Some(mask.total_area_m2), mask.total_area_m2),
+            None => (None, top.area_2d()),
+        };
+        let zero = TinVolumeResult {
+            cut_volume_bcm: 0.0,
+            fill_volume_bcm: 0.0,
+            net_volume_bcm: 0.0,
+            cut_area_m2: 0.0,
+            fill_area_m2: 0.0,
+            coplanar_area_m2: 0.0,
+            covered_area_m2: 0.0,
+            boundary_area_m2,
+            uncovered_area_m2,
+        };
+        return Ok(slices
+            .iter()
+            .map(|slice| ElevationVolumeResult {
+                slice: slice.clone(),
+                result: zero,
+            })
+            .collect());
+    }
+
+    let bottom_bvh = FlatBvh::build(bottom);
+    let slice_count = slices.len();
+    let top_len = top.triangles.len();
+    let num_chunks = top_len.div_ceil(OVERLAP_CHUNK_SIZE);
+
+    // Deterministic fixed-chunk parallel evaluation collected in chunk index order.
+    let per_chunk: Vec<Vec<TriAccum>> = (0..num_chunks)
+        .into_par_iter()
+        .map_init(
+            || (Vec::<u32>::with_capacity(32), Vec::<u32>::with_capacity(16)),
+            |(bot_cands, bnd_cands), chunk_idx| {
+                let mut accs = vec![TriAccum::default(); slice_count];
+                let start = chunk_idx * OVERLAP_CHUNK_SIZE;
+                let end = (start + OVERLAP_CHUNK_SIZE).min(top_len);
+
+                for ti in start..end {
+                    let &[i0, i1, i2] = &top.triangles[ti];
+                    let (Some(a0), Some(a1), Some(a2)) = (
+                        top.vertex_vec3(i0),
+                        top.vertex_vec3(i1),
+                        top.vertex_vec3(i2),
+                    ) else {
+                        continue;
+                    };
+
+                    let tri_top_bb = triangle_aabb2(a0.xy(), a1.xy(), a2.xy());
+                    if !tri_top_bb.intersects(bottom_aabb_xy) {
+                        continue;
+                    }
+                    if let Some(mask) = &boundary_mask {
+                        if !tri_top_bb.intersects(mask.aabb) {
+                            continue;
+                        }
+                    }
+
+                    bot_cands.clear();
+                    bottom_bvh.query_aabb_2d(tri_top_bb, bot_cands);
+                    if bot_cands.is_empty() {
+                        continue;
+                    }
+
+                    let frame = LocalFrame::new(a0);
+                    let tl0 = Vec3::ZERO;
+                    let tl1 = frame.to_local(a1);
+                    let tl2 = frame.to_local(a2);
+                    let Some(plane_top) = PlaneZ::from_triangle_local(tl0, tl1, tl2) else {
+                        continue;
+                    };
+                    let top_poly = StackPoly2D::from_triangle(tl0.xy(), tl1.xy(), tl2.xy());
+
+                    for &bi in bot_cands.iter() {
+                        let Some(&[j0, j1, j2]) = bottom.triangles.get(bi as usize) else {
+                            continue;
+                        };
+                        let (Some(b0), Some(b1), Some(b2)) = (
+                            bottom.vertex_vec3(j0),
+                            bottom.vertex_vec3(j1),
+                            bottom.vertex_vec3(j2),
+                        ) else {
+                            continue;
+                        };
+
+                        let tri_bot_bb = triangle_aabb2(b0.xy(), b1.xy(), b2.xy());
+                        let Some(pair_bb) = aabb2_intersection(tri_top_bb, tri_bot_bb) else {
+                            continue;
+                        };
+                        if let Some(mask) = &boundary_mask {
+                            if !pair_bb.intersects(mask.aabb) {
+                                continue;
+                            }
+                        }
+
+                        let bl0 = frame.to_local(b0);
+                        let bl1 = frame.to_local(b1);
+                        let bl2 = frame.to_local(b2);
+                        let Some(plane_bot) = PlaneZ::from_triangle_local(bl0, bl1, bl2) else {
+                            continue;
+                        };
+
+                        let bot_poly = StackPoly2D::from_triangle(bl0.xy(), bl1.xy(), bl2.xy());
+                        let overlap = clip_convex_by_convex_local(&top_poly, &bot_poly);
+                        if overlap.is_empty() {
+                            continue;
+                        }
+
+                        let dz_field = plane_top.sub(&plane_bot);
+
+                        if let Some(mask) = &boundary_mask {
+                            bnd_cands.clear();
+                            mask.bvh.query_aabb_2d(pair_bb, bnd_cands);
+                            for &bk in bnd_cands.iter() {
+                                let Some(&[w0, w1, w2]) = mask.triangles.get(bk as usize) else {
+                                    continue;
+                                };
+                                let bnd_poly = StackPoly2D::from_triangle(
+                                    frame.to_local_2d(w0),
+                                    frame.to_local_2d(w1),
+                                    frame.to_local_2d(w2),
+                                );
+                                let clipped = clip_convex_by_convex_local(&overlap, &bnd_poly);
+                                if !clipped.is_empty() {
+                                    accumulate_overlap_poly_by_elevation(
+                                        &clipped,
+                                        plane_top,
+                                        plane_bot,
+                                        dz_field,
+                                        frame.origin.z,
+                                        slices,
+                                        &mut accs,
+                                    );
+                                }
+                            }
+                        } else {
+                            accumulate_overlap_poly_by_elevation(
+                                &overlap,
+                                plane_top,
+                                plane_bot,
+                                dz_field,
+                                frame.origin.z,
+                                slices,
+                                &mut accs,
+                            );
+                        }
+                    }
+                }
+
+                accs
+            },
+        )
+        .collect();
+
+    // Deterministic sequential Neumaier compensated summation across chunks.
+    let mut totals = vec![TriAccumNeumaier::default(); slice_count];
+    for chunk_accs in per_chunk {
+        for (dst, src) in totals.iter_mut().zip(chunk_accs) {
+            dst.add_scaled(src, 1.0);
+        }
+    }
+
+    let ref_top_area = if boundary_mask.is_none() {
+        top.area_2d()
+    } else {
+        0.0
+    };
+
+    let results = slices
+        .iter()
+        .zip(totals)
+        .map(|(slice, sum)| {
+            let cut_volume_bcm = sum.cut_vol.total();
+            let fill_volume_bcm = sum.fill_vol.total();
+            let net_volume_bcm = cut_volume_bcm - fill_volume_bcm;
+            let cut_area_m2 = sum.cut_area.total();
+            let fill_area_m2 = sum.fill_area.total();
+            let coplanar_area_m2 = sum.coplanar_area.total();
+            let covered_area_m2 = cut_area_m2 + fill_area_m2 + coplanar_area_m2;
+
+            let (boundary_area_m2, uncovered_area_m2) = match &boundary_mask {
+                Some(mask) => (
+                    Some(mask.total_area_m2),
+                    (mask.total_area_m2 - covered_area_m2).max(0.0),
+                ),
+                None => (None, (ref_top_area - covered_area_m2).max(0.0)),
+            };
+
+            ElevationVolumeResult {
+                slice: slice.clone(),
+                result: TinVolumeResult {
+                    cut_volume_bcm,
+                    fill_volume_bcm,
+                    net_volume_bcm,
+                    cut_area_m2,
+                    fill_area_m2,
+                    coplanar_area_m2,
+                    covered_area_m2,
+                    boundary_area_m2,
+                    uncovered_area_m2,
+                },
+            }
+        })
+        .collect();
+
+    Ok(results)
 }
 
 /// Exact analytical volume and area of the 2D intersection (`Poly A ∩ Poly B`)

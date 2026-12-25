@@ -50,8 +50,9 @@ pub use measure::{
     SurfaceProfileMetrics, VertexAngleMetrics,
 };
 pub use multi_seam::{
-    compute_multi_seam_sr, MultiSeamGeomResult, SeamGeomResult, SeamInput, SeamWarning,
-    SeamWarningSeverity, SEAM_ANOMALY_EPS, SR_MIN_COAL_TON,
+    compute_multi_seam_sr, compute_multi_seam_sr_by_elevation, ElevationMultiSeamResult,
+    MultiSeamGeomResult, SeamGeomResult, SeamInput, SeamWarning, SeamWarningSeverity,
+    SEAM_ANOMALY_EPS, SR_MIN_COAL_TON,
 };
 pub use overdig::{compute_overdig_underdig, OverdigGeomResult};
 pub use plan_review::{
@@ -86,7 +87,8 @@ pub use snap::{
 };
 pub use tin::{canonical_edge, TinMesh};
 pub use volume::{
-    compute_tin_volume, compute_tin_volume_overlap_pair, compute_tin_volume_overlaps,
+    compute_tin_volume, compute_tin_volume_by_elevation, compute_tin_volume_overlap_pair,
+    compute_tin_volume_overlaps, validate_elevation_slices, ElevationSlice, ElevationVolumeResult,
     TinVolumeOverlapPair, TinVolumeOverlapSummary, TinVolumeOverlapTotal, TinVolumeResult,
     COPLANAR_DZ_EPS,
 };

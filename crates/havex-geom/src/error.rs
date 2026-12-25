@@ -56,4 +56,13 @@ pub enum GeomError {
 
     #[error("invalid ray direction: ({0}, {1}, {2}) (must be finite and non-zero)")]
     InvalidRayDirection(f64, f64, f64),
+
+    #[error(
+        "invalid elevation slice range '{label}': min_z ({min_z}) >= max_z ({max_z}) or non-finite"
+    )]
+    InvalidElevationRange {
+        label: String,
+        min_z: f64,
+        max_z: f64,
+    },
 }

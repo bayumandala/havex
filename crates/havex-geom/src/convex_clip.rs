@@ -312,6 +312,255 @@ pub fn integrate_linear_prism_volume(poly: &StackPoly2D, dz_field: PlaneZ) -> f6
     vol
 }
 
+/// Evaluate the minimum and maximum values of a linear `field` over the vertices of `poly`.
+#[inline]
+pub(crate) fn field_min_max(poly: &StackPoly2D, field: PlaneZ) -> (f64, f64) {
+    let mut min_v = f64::INFINITY;
+    let mut max_v = f64::NEG_INFINITY;
+    for &p in poly.as_slice() {
+        let v = field.eval(p);
+        if v < min_v {
+            min_v = v;
+        }
+        if v > max_v {
+            max_v = v;
+        }
+    }
+    (min_v, max_v)
+}
+
+#[inline]
+fn integrate_prism_in_z_slice_small(
+    poly: &StackPoly2D,
+    z_lo: PlaneZ,
+    z_hi: PlaneZ,
+    z_min_local: f64,
+    z_max_local: f64,
+    z_eps: f64,
+) -> (f64, f64) {
+    let (hi_min, hi_max) = field_min_max(poly, z_hi);
+    if hi_max <= z_min_local + z_eps {
+        return (0.0, 0.0);
+    }
+    let (lo_min, _) = field_min_max(poly, z_lo);
+    if lo_min >= z_max_local - z_eps {
+        return (0.0, 0.0);
+    }
+
+    // Fast path: entire prism lies inside [z_min_local, z_max_local].
+    if hi_max <= z_max_local && lo_min >= z_min_local {
+        let dz = z_hi.sub(&z_lo);
+        let (_, max_dz) = field_min_max(poly, dz);
+        if max_dz <= z_eps {
+            return (0.0, 0.0);
+        }
+        let vol = integrate_linear_prism_volume(poly, dz).max(0.0);
+        let area = if vol > 0.0 {
+            polygon_area_2d_local(poly)
+        } else {
+            0.0
+        };
+        return (vol, area);
+    }
+
+    // Restrict to z_hi >= z_min_local.
+    let active1 = if hi_min >= z_min_local {
+        *poly
+    } else {
+        let (above, _) = split_convex_by_linear_threshold(poly, z_hi, z_min_local);
+        above
+    };
+    if active1.is_empty() {
+        return (0.0, 0.0);
+    }
+
+    // Restrict to z_lo <= z_max_local.
+    let (lo1_min, lo1_max) = field_min_max(&active1, z_lo);
+    if lo1_min >= z_max_local - z_eps {
+        return (0.0, 0.0);
+    }
+    let active = if lo1_max <= z_max_local {
+        active1
+    } else {
+        let (_, below) = split_convex_by_linear_threshold(&active1, z_lo, z_max_local);
+        below
+    };
+    if active.is_empty() {
+        return (0.0, 0.0);
+    }
+
+    let plane_zmin = PlaneZ {
+        a: 0.0,
+        b: 0.0,
+        c: z_min_local,
+    };
+    let plane_zmax = PlaneZ {
+        a: 0.0,
+        b: 0.0,
+        c: z_max_local,
+    };
+
+    // Split active into up to 2 pieces for upper = min(z_hi, z_max_local).
+    let mut upper_pieces = [(StackPoly2D::new(), z_hi); 2];
+    let mut upper_n = 0usize;
+    let (ah_min, ah_max) = field_min_max(&active, z_hi);
+    if ah_max <= z_max_local {
+        upper_pieces[0] = (active, z_hi);
+        upper_n = 1;
+    } else if ah_min >= z_max_local {
+        upper_pieces[0] = (active, plane_zmax);
+        upper_n = 1;
+    } else {
+        let (above, below) = split_convex_by_linear_threshold(&active, z_hi, z_max_local);
+        if !above.is_empty() {
+            upper_pieces[upper_n] = (above, plane_zmax);
+            upper_n += 1;
+        }
+        if !below.is_empty() {
+            upper_pieces[upper_n] = (below, z_hi);
+            upper_n += 1;
+        }
+    }
+
+    // Split each upper piece into up to 2 pieces for lower = max(z_lo, z_min_local) and integrate.
+    let mut total_vol = 0.0;
+    let mut total_area = 0.0;
+
+    for &(u_poly, u_plane) in &upper_pieces[..upper_n] {
+        let (ul_min, ul_max) = field_min_max(&u_poly, z_lo);
+        if ul_min >= z_min_local {
+            let h_field = u_plane.sub(&z_lo);
+            let (_, max_h) = field_min_max(&u_poly, h_field);
+            if max_h > z_eps {
+                let v = integrate_linear_prism_volume(&u_poly, h_field).max(0.0);
+                if v > 0.0 {
+                    total_vol += v;
+                    total_area += polygon_area_2d_local(&u_poly);
+                }
+            }
+        } else if ul_max <= z_min_local {
+            let h_field = u_plane.sub(&plane_zmin);
+            let (_, max_h) = field_min_max(&u_poly, h_field);
+            if max_h > z_eps {
+                let v = integrate_linear_prism_volume(&u_poly, h_field).max(0.0);
+                if v > 0.0 {
+                    total_vol += v;
+                    total_area += polygon_area_2d_local(&u_poly);
+                }
+            }
+        } else {
+            let (above, below) = split_convex_by_linear_threshold(&u_poly, z_lo, z_min_local);
+            if !above.is_empty() {
+                let h_field = u_plane.sub(&z_lo);
+                let (_, max_h) = field_min_max(&above, h_field);
+                if max_h > z_eps {
+                    let v = integrate_linear_prism_volume(&above, h_field).max(0.0);
+                    if v > 0.0 {
+                        total_vol += v;
+                        total_area += polygon_area_2d_local(&above);
+                    }
+                }
+            }
+            if !below.is_empty() {
+                let h_field = u_plane.sub(&plane_zmin);
+                let (_, max_h) = field_min_max(&below, h_field);
+                if max_h > z_eps {
+                    let v = integrate_linear_prism_volume(&below, h_field).max(0.0);
+                    if v > 0.0 {
+                        total_vol += v;
+                        total_area += polygon_area_2d_local(&below);
+                    }
+                }
+            }
+        }
+    }
+
+    (total_vol, total_area)
+}
+
+/// Exact zero-allocation analytical volume and contributing planimetric area of a vertical prism
+/// `[z_lo(x, y), z_hi(x, y)]` (with `z_hi >= z_lo` on `poly`) clipped to horizontal elevation
+/// slice `[z_min_local, z_max_local]` in `LocalFrame` Z coordinates.
+///
+/// Returns `(volume_bcm, contributing_area_m2)`.
+#[inline]
+pub(crate) fn integrate_prism_in_z_slice(
+    poly: &StackPoly2D,
+    z_lo: PlaneZ,
+    z_hi: PlaneZ,
+    z_min_local: f64,
+    z_max_local: f64,
+    z_eps: f64,
+) -> (f64, f64) {
+    let pts = poly.as_slice();
+    if pts.len() < 3 {
+        return (0.0, 0.0);
+    }
+    // Reserve 4 vertices of headroom for up to 4 horizontal-plane linear splits.
+    if pts.len() <= STACK_POLY_CAP - 4 {
+        return integrate_prism_in_z_slice_small(poly, z_lo, z_hi, z_min_local, z_max_local, z_eps);
+    }
+
+    let p0 = pts[0];
+    let mut vol = 0.0;
+    let mut area = 0.0;
+    for k in 1..(pts.len() - 1) {
+        let tri = StackPoly2D::from_triangle(p0, pts[k], pts[k + 1]);
+        if polygon_area_2d_local(&tri) >= SLIVER_AREA_EPS {
+            let (v, a) =
+                integrate_prism_in_z_slice_small(&tri, z_lo, z_hi, z_min_local, z_max_local, z_eps);
+            vol += v;
+            area += a;
+        }
+    }
+    (vol, area)
+}
+
+/// Exact zero-allocation planimetric area of `poly` where `z_min_local <= plane(x, y) <= z_max_local`.
+#[inline]
+pub(crate) fn area_plane_in_z_slice(
+    poly: &StackPoly2D,
+    plane: PlaneZ,
+    z_min_local: f64,
+    z_max_local: f64,
+) -> f64 {
+    let pts = poly.as_slice();
+    if pts.len() < 3 {
+        return 0.0;
+    }
+    if pts.len() > STACK_POLY_CAP - 2 {
+        let p0 = pts[0];
+        let mut area = 0.0;
+        for k in 1..(pts.len() - 1) {
+            let tri = StackPoly2D::from_triangle(p0, pts[k], pts[k + 1]);
+            if polygon_area_2d_local(&tri) >= SLIVER_AREA_EPS {
+                area += area_plane_in_z_slice(&tri, plane, z_min_local, z_max_local);
+            }
+        }
+        return area;
+    }
+
+    let (min_z, max_z) = field_min_max(poly, plane);
+    if max_z < z_min_local || min_z > z_max_local {
+        return 0.0;
+    }
+    let clipped_lo = if min_z >= z_min_local {
+        *poly
+    } else {
+        split_convex_by_linear_threshold(poly, plane, z_min_local).0
+    };
+    if clipped_lo.is_empty() {
+        return 0.0;
+    }
+    let (_, max_z2) = field_min_max(&clipped_lo, plane);
+    let clipped = if max_z2 <= z_max_local {
+        clipped_lo
+    } else {
+        split_convex_by_linear_threshold(&clipped_lo, plane, z_max_local).1
+    };
+    polygon_area_2d_local(&clipped)
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
