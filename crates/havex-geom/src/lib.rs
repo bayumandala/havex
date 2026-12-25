@@ -43,10 +43,11 @@ pub use geo_utm::{
 pub use grid_check::{evaluate_grid_diff, GridDiffResult};
 pub use math::{triangle_area_2d_local, triangle_area_3d_local, LocalFrame, Vec2, Vec3};
 pub use measure::{
-    grid_north_bearing_deg, measure_point_to_point, measure_polyline,
-    measure_surface_area_in_polygon, measure_surface_profile, BearingDms, PointToPointMetrics,
-    PolylineMetrics, ProfileGradeExceedance, ProfileGradeExtremum, SegmentMetrics, SlopeDirection,
-    SurfaceAreaInPolygonMetrics, SurfaceProfileMetrics,
+    compute_element_statistics, grid_north_bearing_deg, measure_point_to_point, measure_polyline,
+    measure_surface_area_in_polygon, measure_surface_profile, BearingDms, DuplicateVertexEntry,
+    ElementStatistics, PointToPointMetrics, PolylineMetrics, ProfileGradeExceedance,
+    ProfileGradeExtremum, SegmentMetrics, SlopeDirection, StatRange, SurfaceAreaInPolygonMetrics,
+    SurfaceProfileMetrics, VertexAngleMetrics,
 };
 pub use multi_seam::{
     compute_multi_seam_sr, MultiSeamGeomResult, SeamGeomResult, SeamInput, SeamWarning,

@@ -372,3 +372,100 @@ fn snap_ray_plane_z0_utm_precision_and_parallel_none() {
     let ray_away = Ray3D::new(utm(0.0, 0.0, 50.0), Vec3::new(0.0, 0.0, 1.0)).unwrap();
     assert_eq!(intersect_ray_plane_z0(ray_away).unwrap(), None);
 }
+
+#[test]
+fn polyline_interior_angles_open_closed_and_3d_utm() {
+    // 2 points -> no interior angles
+    let two = measure_polyline(&[utm(0.0, 0.0, 10.0), utm(10.0, 0.0, 10.0)], false).unwrap();
+    assert!(two.vertex_angles.is_empty());
+
+    // Open 90-degree L-shape at large UTM
+    let l_pts = [
+        utm(0.0, 0.0, 10.0),
+        utm(10.0, 0.0, 10.0),
+        utm(10.0, 10.0, 10.0),
+    ];
+    let open = measure_polyline(&l_pts, false).unwrap();
+    assert_eq!(open.vertex_angles.len(), 1);
+    assert_eq!(open.vertex_angles[0].vertex_index, 1);
+    assert!((open.vertex_angles[0].angle_2d_deg.unwrap() - 90.0).abs() < 1e-9);
+    assert!((open.vertex_angles[0].angle_3d_deg.unwrap() - 90.0).abs() < 1e-9);
+
+    // Closed square -> 4 interior angles all 90 deg
+    let sq = [
+        utm(0.0, 0.0, 10.0),
+        utm(20.0, 0.0, 10.0),
+        utm(20.0, 20.0, 10.0),
+        utm(0.0, 20.0, 10.0),
+    ];
+    let closed = measure_polyline(&sq, true).unwrap();
+    assert_eq!(closed.vertex_angles.len(), 4);
+    for va in &closed.vertex_angles {
+        assert!((va.angle_2d_deg.unwrap() - 90.0).abs() < 1e-9);
+        assert!((va.angle_3d_deg.unwrap() - 90.0).abs() < 1e-9);
+    }
+
+    // 3D sloped corner: incoming (10,0,0)->(0,0,0) = (-10,0,0); outgoing (0,0,0)->(0,10,10) = (0,10,10)
+    // Dot = 0 -> both 2D and 3D are 90 deg; now test (0,0,0)->(10,0,10)->(10,10,0):
+    // u = (-10, 0, -10), w = (0, 10, -10) -> dot3 = 100, |u|=sqrt(200), |w|=sqrt(200) -> cos = 0.5 -> 60 deg
+    let sloped = [
+        utm(0.0, 0.0, 0.0),
+        utm(10.0, 0.0, 10.0),
+        utm(10.0, 10.0, 0.0),
+    ];
+    let m3d = measure_polyline(&sloped, false).unwrap();
+    assert_eq!(m3d.vertex_angles.len(), 1);
+    assert!((m3d.vertex_angles[0].angle_2d_deg.unwrap() - 90.0).abs() < 1e-9);
+    assert!((m3d.vertex_angles[0].angle_3d_deg.unwrap() - 60.0).abs() < 1e-9);
+}
+
+#[test]
+fn element_statistics_sloped_polygon_areas_and_duplicates_utm() {
+    use havex_geom::compute_element_statistics;
+
+    // 10m x 10m rectangle tilted 45 deg (z = 100 + dx), plus one consecutive duplicate at vertex #2.
+    let verts = [
+        utm(0.0, 0.0, 100.0),
+        utm(10.0, 0.0, 110.0),
+        utm(10.0, 0.0002, 110.0), // consecutive duplicate within 1 mm, still on the 45-deg plane
+        utm(10.0, 10.0, 110.0),
+        utm(0.0, 10.0, 100.0),
+    ];
+
+    // View straight down -> Area View == Area Plan == 100.0
+    let stats_top =
+        compute_element_statistics(&verts, true, Some(Vec3::new(0.0, 0.0, -1.0)), 0.001).unwrap();
+    assert_eq!(stats_top.vertex_count, 5);
+    assert!(stats_top.closed);
+    assert!((stats_top.area_plan_m2.unwrap() - 100.0).abs() < 1e-6);
+    assert!((stats_top.area_view_m2.unwrap() - 100.0).abs() < 1e-6);
+    assert!((stats_top.area_in_plane_m2.unwrap() - 100.0 * 2.0_f64.sqrt()).abs() < 1e-6);
+
+    let c = stats_top.weighted_centre.unwrap();
+    assert!((c.x - (UTM_E + 5.0)).abs() < 1e-6);
+    assert!((c.y - (UTM_N + 5.0)).abs() < 1e-6);
+    assert!((c.z - 105.0).abs() < 1e-6);
+
+    assert_eq!(stats_top.duplicates.len(), 1);
+    assert_eq!(stats_top.duplicates[0].vertex_index, 3);
+    assert_eq!(stats_top.duplicates[0].matches_vertex, 2);
+    assert!(stats_top.duplicates[0].consecutive);
+
+    // View along plane normal (-1, 0, 1) -> Area View == Area in Plane == 100*sqrt(2)
+    let stats_normal =
+        compute_element_statistics(&verts, true, Some(Vec3::new(-1.0, 0.0, 1.0)), 0.001).unwrap();
+    assert!((stats_normal.area_view_m2.unwrap() - 100.0 * 2.0_f64.sqrt()).abs() < 1e-6);
+
+    // Closed ring with explicit closing duplicate [A, B, C, A] must not double-count A in X/Y/Z average
+    let ring = [
+        utm(0.0, 0.0, 10.0),
+        utm(30.0, 0.0, 40.0),
+        utm(0.0, 30.0, 70.0),
+        utm(0.0, 0.0, 10.0),
+    ];
+    let ring_stats = compute_element_statistics(&ring, true, None, 0.001).unwrap();
+    assert!((ring_stats.x.unwrap().average - (UTM_E + 10.0)).abs() < 1e-9);
+    assert!((ring_stats.y.unwrap().average - (UTM_N + 10.0)).abs() < 1e-9);
+    assert!((ring_stats.z.unwrap().average - 40.0).abs() < 1e-9);
+    assert!(ring_stats.duplicates.is_empty());
+}
