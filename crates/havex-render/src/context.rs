@@ -144,6 +144,8 @@ pub struct RenderPipelines {
     pub line_uniform_buffer: wgpu::Buffer,
     pub line_bind_group_layout: wgpu::BindGroupLayout,
     pub line_bind_group: wgpu::BindGroup,
+    pub vertex_uniform_buffer: wgpu::Buffer,
+    pub vertex_bind_group: wgpu::BindGroup,
     pub mesh_pipeline: wgpu::RenderPipeline,
     pub line_pipeline: wgpu::RenderPipeline,
     pub point_pipeline: wgpu::RenderPipeline,
@@ -230,6 +232,23 @@ impl RenderPipelines {
             entries: &[wgpu::BindGroupEntry {
                 binding: 0,
                 resource: line_uniform_buffer.as_entire_binding(),
+            }],
+        });
+
+        let mut vertex_uniform = LineUniform::default();
+        vertex_uniform.params[1] = 1.0;
+        let vertex_uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("havex-vertex-ub"),
+            contents: bytemuck::bytes_of(&vertex_uniform),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+
+        let vertex_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("havex-vertex-bg"),
+            layout: &line_bind_group_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: vertex_uniform_buffer.as_entire_binding(),
             }],
         });
 
@@ -395,6 +414,8 @@ impl RenderPipelines {
             line_uniform_buffer,
             line_bind_group_layout,
             line_bind_group,
+            vertex_uniform_buffer,
+            vertex_bind_group,
             mesh_pipeline,
             line_pipeline,
             point_pipeline,
@@ -460,6 +481,42 @@ impl RenderPipelines {
         line_manager: &LineLayerManager,
         point_manager: Option<&PointLayerManager>,
     ) -> Result<FrameRenderStats, RenderError> {
+        self.render_scene_with_points_and_vertices(
+            queue,
+            encoder,
+            color_view,
+            depth_view,
+            camera,
+            viewport_width,
+            viewport_height,
+            clear_color,
+            mesh_manager,
+            line_manager,
+            point_manager,
+            None,
+            false,
+        )
+    }
+
+    /// Render filled TIN meshes, line overlays, instanced point clouds, and optional highlighted
+    /// vertex overlays into `(color_view, depth_view)` using reverse-Z.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_scene_with_points_and_vertices(
+        &self,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        color_view: &wgpu::TextureView,
+        depth_view: &wgpu::TextureView,
+        camera: &Camera64,
+        viewport_width: u32,
+        viewport_height: u32,
+        clear_color: wgpu::Color,
+        mesh_manager: &MeshLayerManager,
+        line_manager: &LineLayerManager,
+        point_manager: Option<&PointLayerManager>,
+        vertex_manager: Option<&PointLayerManager>,
+        emphasize_vertices: bool,
+    ) -> Result<FrameRenderStats, RenderError> {
         if viewport_width == 0 || viewport_height == 0 {
             return Err(RenderError::InvalidViewport {
                 width: viewport_width,
@@ -475,6 +532,15 @@ impl RenderPipelines {
             0,
             bytemuck::bytes_of(&line_uniform),
         );
+        if emphasize_vertices && vertex_manager.is_some() {
+            let mut vertex_uniform = line_uniform;
+            vertex_uniform.params[1] = 1.0;
+            queue.write_buffer(
+                &self.vertex_uniform_buffer,
+                0,
+                bytemuck::bytes_of(&vertex_uniform),
+            );
+        }
         let frustum = camera.frustum_f64(aspect)?;
 
         let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -510,14 +576,27 @@ impl RenderPipelines {
         render_pass.set_bind_group(1, &self.line_bind_group, &[]);
         let line_stats = line_manager.draw_visible(&mut render_pass, &frustum);
 
-        let point_stats = if let Some(pm) = point_manager {
+        let mut point_stats = PointDrawStats::default();
+        if point_manager.is_some() || (emphasize_vertices && vertex_manager.is_some()) {
             render_pass.set_pipeline(&self.point_pipeline);
             render_pass.set_bind_group(0, &self.camera_bind_group, &[]);
             render_pass.set_bind_group(1, &self.line_bind_group, &[]);
-            pm.draw_visible(&mut render_pass, &frustum, camera)
-        } else {
-            PointDrawStats::default()
-        };
+            if let Some(pm) = point_manager {
+                let s = pm.draw_visible(&mut render_pass, &frustum, camera);
+                point_stats.visible_layers += s.visible_layers;
+                point_stats.culled_layers += s.culled_layers;
+                point_stats.drawn_points += s.drawn_points;
+            }
+            if emphasize_vertices {
+                if let Some(vm) = vertex_manager {
+                    render_pass.set_bind_group(1, &self.vertex_bind_group, &[]);
+                    let s = vm.draw_visible(&mut render_pass, &frustum, camera);
+                    point_stats.visible_layers += s.visible_layers;
+                    point_stats.culled_layers += s.culled_layers;
+                    point_stats.drawn_points += s.drawn_points;
+                }
+            }
+        }
 
         Ok(FrameRenderStats {
             mesh: mesh_stats,

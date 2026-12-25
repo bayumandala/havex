@@ -116,6 +116,7 @@ impl LineSegment {
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 pub struct LineUniform {
     /// `params[0]`: reverse-Z depth bias (positive value nudges lines slightly closer to near=1.0).
+    /// `params[1]`: vertex highlight mode (`> 0.5` draws crisp CAD vertex nodes in `point.wgsl`).
     pub params: [f32; 4],
     /// `[viewport_width, viewport_height, 1.0 / width, 1.0 / height]`
     pub viewport: [f32; 4],

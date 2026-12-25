@@ -274,6 +274,13 @@ impl PointLayerManager {
         Ok(())
     }
 
+    /// Set visibility of every managed point layer at once.
+    pub fn set_all_visibility(&mut self, visible: bool) {
+        for entry in self.layers.values_mut() {
+            entry.visible = visible;
+        }
+    }
+
     /// Remove a point layer, freeing both CPU staging and GPU VRAM immediately.
     pub fn remove_layer(&mut self, layer_id: &str) -> bool {
         self.layer_orders.remove(layer_id);
