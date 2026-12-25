@@ -534,3 +534,79 @@ Menambah tab Ribbon **Analyse** (Point-to-Point, Polyline/Area, snap `f64` Surfa
 
 #### Kriteria Lolos
 - Quality Gate penuh + test ekspor CSV/DXF sintetik (round-trip baca ulang DXF).
+
+
+---
+
+## Edit Elemen CAD `.hvxgrp` (E1–E5)
+
+Menambah tab Ribbon **Edit** untuk edit titik, string/polyline, dan teks pada **satu layer `.hvxgrp` aktif** per edit session, bergaya grup *Elements* MineScape, dengan undo/redo in-memory yang bertahan selama jendela aplikasi terbuka (`DEC-018`, `DEC-019`, `DEC-020`). Spesifikasi detail berada di `docs/specs/edit-elements.md` (sumber kebenaran untuk perilaku tool, model ChangeSet, aturan stack, dan daftar test).
+
+### E1 — Engine Edit `f64` & Command Stack Headless (`havex-geom`, `havex-app` headless)
+
+#### Tujuan & Scope
+- `havex-geom/src/edit.rs` (baru): translate, rotate XY, scale (base point), linear & circular array, break at point / between points, subdivide (panjang maks / N bagian), connect, continue (append vertex) — semua di `LocalFrame`.
+- `havex-app/src/state/edit.rs` (baru, headless): `EntitySnapshot`, `EntityChange`, `EditChangeSet`, `EditCommandStack` (apply/undo/redo, `saved_index`, batas 200 langkah / 256 MB), alokasi `entity_id` baru dari `next_entity_id`, dan pengecekan invariant array paralel `RawImportData`.
+
+#### Batasan Eksplisit (DILARANG di E1)
+- DILARANG menyentuh UI (`panels/`, `app.rs`), `havex-render`, atau format `.hvxgrp`.
+- DILARANG mengimplementasikan Extend, Drape, Project, Offset, Parallel (E4/E5).
+
+#### Kriteria Lolos
+- Quality Gate penuh + test analitik/edge case/UTM dan test command stack sesuai `docs/specs/edit-elements.md` §7.
+
+---
+
+### E2 — Edit Session, Ribbon Edit (Session), Undo/Redo, Save/Discard, Delete, Edit Points, Properties (`havex-app`)
+
+#### Tujuan & Scope
+- `RibbonTab::Edit` grup **Session** (`Start Edit`, `Stop Edit`, `Save Edits`, `Discard Edits`, `Undo`, `Redo`) dan grup **Snap** (reuse state snap Analyse).
+- Session lock layer dirty (blokir delete/rename/move/transfer), konfirmasi saat Stop Edit / tutup proyek / tutup aplikasi.
+- `Ctrl+Z`/`Ctrl+Y`/`Ctrl+Shift+Z` hanya di dalam session; stack per layer bertahan selama jendela terbuka.
+- Save via `upsert_layers_into_hvxgrp` + `safe_write_opts_for`; Save Project ikut menyimpan layer dirty; penanganan `ExternalModificationConflict`.
+- Tool **Edit › Edit Points** (drag/sisip/hapus vertex + snap), **Edit › Delete**, **Edit › Properties**.
+- Refresh overlay GPU + `SnapIndex` + overlay seleksi hanya untuk layer yang berubah.
+
+#### Batasan Eksplisit (DILARANG di E2)
+- DILARANG mengimplementasikan tool transform/copy/break (E3) atau Extend/Drape/Project/Offset (E4/E5).
+
+#### Kriteria Lolos
+- Quality Gate penuh + test app sesuai spec §7 (session lock, Ctrl+Z di luar session, Save round-trip, konflik eksternal, undo setelah Save & Stop/Start ulang, `saved_index`, Discard).
+
+---
+
+### E3 — Tool Transform & Struktur String (`havex-app`)
+
+#### Tujuan & Scope
+- UI tool **Move**, **Copy › Duplicate**, **Copy › Circular**, **Rotate**, **Scale**, **Continue** (termasuk buat string/titik baru), **Connect**, **Break** (At Point / Between Points), **Subdivide** di atas engine E1, masing-masing satu `EditChangeSet`.
+
+#### Batasan Eksplisit (DILARANG di E3)
+- DILARANG mengubah engine E1 kecuali perbaikan bug dengan test; DILARANG mengimplementasikan E4/E5.
+
+#### Kriteria Lolos
+- Quality Gate penuh + test app per tool (hasil geometri benar, satu langkah undo per operasi, entity baru masuk layer aktif).
+
+---
+
+### E4 — Extend, Drape & Project (`havex-geom`, `havex-app`)
+
+#### Tujuan & Scope
+- Engine `extend_polyline_to`, `drape_polyline` (sisip vertex di edge TIN, reuse `slice_surface_with_bvh`), `project_to_surface`, `project_to_rl`.
+- UI **Extend**, **Drape**, **Project › To RL**, **Project › To Surface** (pemilihan surface acuan; surface Cold tidak di-*hydrate* diam-diam).
+
+#### Kriteria Lolos
+- Quality Gate penuh + test analitik (extend ke garis batas, drape bidang miring Z eksak, vertex di luar surface + `WARN`) + test app.
+
+---
+
+### E5 — Offset & Copy › Parallel (`havex-geom`, `havex-app`)
+
+#### Tujuan & Scope
+- Engine `offset_polyline` (horizontal d kiri/kanan atau luar/dalam, opsi Δz konstan, miter dengan batas, pembuangan loop self-intersection).
+- UI **Offset** (d + Δz) dan **Copy › Parallel** (d, Δz = 0).
+
+#### Batasan Eksplisit (DILARANG di E5)
+- DILARANG mengimplementasikan berm/bench/ramp (v0.2 `havex-pit`).
+
+#### Kriteria Lolos
+- Quality Gate penuh + test analitik offset persegi, L, string tertutup, UTM (jarak tegak lurus = d, tanpa loop, Δz tepat) + test app.
