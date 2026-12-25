@@ -6,6 +6,7 @@ pub mod cdt;
 pub mod clip;
 pub mod contour;
 pub mod convex_clip;
+pub mod edit;
 pub mod error;
 pub mod geo_utm;
 pub mod grid_check;
@@ -34,6 +35,14 @@ pub use convex_clip::{
     clean_convex_poly_local, clip_convex_by_convex_local, integrate_linear_prism_volume,
     polygon_area_2d_local, split_convex_by_linear_threshold, PlaneZ, StackPoly2D, SLIVER_AREA_EPS,
     STACK_POLY_CAP,
+};
+pub use edit::{
+    break_polyline_at, break_polyline_between, circular_array, connect_polylines,
+    continue_polyline, drape_polyline, extend_polyline_to, linear_array, offset_polyline,
+    project_to_rl, project_to_surface, rotate_xy_point, rotate_xy_points, scale_point,
+    scale_points, subdivide_polyline, translate_point, translate_points, ConnectEndpoints,
+    OffsetOptions, OffsetSide, PolylineEnd, SubdivideMode, SurfaceElevationResult,
+    DEFAULT_MITER_LIMIT, EDIT_COINCIDENT_EPS,
 };
 pub use error::GeomError;
 pub use geo_utm::{
