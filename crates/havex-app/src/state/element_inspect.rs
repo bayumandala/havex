@@ -1318,7 +1318,7 @@ impl AppState {
         }
     }
 
-    fn find_nearest_cad_element_hover(
+    pub(super) fn find_nearest_cad_element_hover(
         &self,
         sx: f64,
         sy: f64,

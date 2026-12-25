@@ -12,15 +12,17 @@ use havex_domain::{
 };
 use havex_geom::{
     boundary_polygons_overlap_2d, build_cdt, clip_tin_to_boundaries, compute_multi_seam_sr,
-    compute_overdig_underdig, compute_plan_review, compute_tin_volume, compute_tin_volume_overlaps,
-    extract_contours, filter_max_edge_length_scoped, generate_batch_section_lines,
-    measure_surface_area_in_polygon, measure_surface_profile, slice_multi_seam_section,
-    slice_surface_with_bvh, BatchSectionConfig, BatchSectionItem, BoundaryFeature, BoundaryPolygon,
-    ContourOptions, EdgeLengthMode, EdgeTrimScope, FlatBvh, MultiSeamGeomResult,
-    MultiSeamSectionResult, OverdigGeomResult, PlanReviewGeomResult, PlanReviewMode,
-    PlanReviewOptions, SeamGeomResult, SeamInput, SeamSectionProfile, SeamSectionSpec,
-    SectionPolyline, SurfaceAreaInPolygonMetrics, SurfaceProfileMetrics, SurfaceSectionProfile,
-    TextAnnotation, TinMesh, TinVolumeOverlapSummary, TinVolumeResult, SR_MIN_COAL_TON,
+    compute_multi_seam_sr_by_elevation, compute_overdig_underdig, compute_plan_review,
+    compute_tin_volume, compute_tin_volume_by_elevation, compute_tin_volume_overlaps,
+    drape_polyline, extract_contours, filter_max_edge_length_scoped, generate_batch_section_lines,
+    measure_surface_area_in_polygon, measure_surface_profile, project_to_surface,
+    slice_multi_seam_section, slice_surface_with_bvh, BatchSectionConfig, BatchSectionItem,
+    BoundaryFeature, BoundaryPolygon, ContourOptions, EdgeLengthMode, EdgeTrimScope,
+    ElevationSlice, FlatBvh, MultiSeamGeomResult, MultiSeamSectionResult, OverdigGeomResult,
+    PlanReviewGeomResult, PlanReviewMode, PlanReviewOptions, SeamGeomResult, SeamInput,
+    SeamSectionProfile, SeamSectionSpec, SectionPolyline, SurfaceAreaInPolygonMetrics,
+    SurfaceProfileMetrics, SurfaceSectionProfile, TextAnnotation, TinMesh, TinVolumeOverlapSummary,
+    TinVolumeResult, Vec3, SR_MIN_COAL_TON,
 };
 use havex_io::{
     adopt_dgn_as_hvxgrp, adopt_external_asset, apply_gps_zip_suffix, compute_file_fingerprint,
@@ -68,6 +70,34 @@ pub enum ExternalTargetRef {
     ExternalLink(String),
 }
 
+/// Surface elevation operation kind dispatched for heavy TIN surfaces in E4 edit tools.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditSurfaceOpKind {
+    Drape { insert_edge_intersections: bool },
+    ProjectToSurface,
+}
+
+/// Entity geometry input sent to the background worker for E4 Drape / Project › To Surface.
+#[derive(Debug, Clone)]
+pub enum EditSurfaceEntityInput {
+    Point {
+        entity_id: u64,
+        position: Vec3,
+    },
+    Polyline {
+        entity_id: u64,
+        vertices: Vec<Vec3>,
+        closed: bool,
+    },
+}
+
+/// Entity geometry output returned by the background worker for E4 Drape / Project › To Surface.
+#[derive(Debug, Clone)]
+pub enum EditSurfaceEntityOutput {
+    Point { entity_id: u64, position: Vec3 },
+    Polyline { entity_id: u64, vertices: Vec<Vec3> },
+}
+
 /// Progress update emitted from a background worker to the UI thread.
 #[derive(Debug, Clone)]
 pub struct JobProgress {
@@ -86,19 +116,25 @@ pub struct NamedBoundaryInput {
     pub polygon: BoundaryPolygon,
 }
 
-/// Per-polygon Cut/Fill result row.
+/// Per-polygon (and optional per-elevation-bench) Cut/Fill result row.
 #[derive(Debug, Clone)]
 pub struct CutFillRowResult {
     pub feature_id: Option<u32>,
     pub name: String,
+    pub bench_label: Option<String>,
+    pub min_z: Option<f64>,
+    pub max_z: Option<f64>,
     pub result: TinVolumeResult,
 }
 
-/// Per-polygon Multi-Seam SR result row.
+/// Per-polygon (and optional per-elevation-bench) Multi-Seam SR result row.
 #[derive(Debug, Clone)]
 pub struct MultiSeamRowResult {
     pub feature_id: Option<u32>,
     pub name: String,
+    pub bench_label: Option<String>,
+    pub min_z: Option<f64>,
+    pub max_z: Option<f64>,
     pub result: MultiSeamGeomResult,
 }
 
@@ -560,6 +596,7 @@ pub enum JobRequest {
         bottom_name: String,
         bottom: Arc<TinMesh>,
         boundaries: Vec<NamedBoundaryInput>,
+        elevation_slices: Option<Vec<ElevationSlice>>,
     },
     ComputeMultiSeamSr {
         topo_name: String,
@@ -568,6 +605,7 @@ pub enum JobRequest {
         pit_base: Arc<TinMesh>,
         seams: Vec<OwnedSeamSrInput>,
         boundaries: Vec<NamedBoundaryInput>,
+        elevation_slices: Option<Vec<ElevationSlice>>,
     },
     ComputeOverdig {
         actual_name: String,
@@ -715,6 +753,15 @@ pub enum JobRequest {
         line: SectionPolyline,
         polygon: Option<BoundaryPolygon>,
         grade_threshold_percent: f64,
+    },
+    /// Run E4 Drape or Project › To Surface on a heavy TIN (>20,000 triangles) off the UI thread.
+    RunEditSurfaceOp {
+        layer_id: String,
+        surface_name: String,
+        op: EditSurfaceOpKind,
+        tin: Arc<TinMesh>,
+        bvh: Arc<FlatBvh>,
+        entities: Vec<EditSurfaceEntityInput>,
     },
 }
 
@@ -944,6 +991,15 @@ pub enum JobResult {
         profile: SurfaceSectionProfile,
         profile_metrics: SurfaceProfileMetrics,
         surface_area_metrics: Option<SurfaceAreaInPolygonMetrics>,
+        elapsed_ms: f64,
+    },
+    EditSurfaceOp {
+        layer_id: String,
+        surface_name: String,
+        op: EditSurfaceOpKind,
+        outputs: Vec<EditSurfaceEntityOutput>,
+        outside_vertex_count: usize,
+        inserted_vertex_count: usize,
         elapsed_ms: f64,
     },
 }
@@ -1494,6 +1550,7 @@ fn execute_job(
             bottom_name,
             bottom,
             boundaries,
+            elevation_slices,
         } => {
             if is_cancelled(cancel) {
                 return JobOutcome::Cancelled {
@@ -1502,7 +1559,93 @@ fn execute_job(
                 };
             }
             let overlap_warnings = detect_boundary_overlaps(&boundaries);
-            let (rows, result) = if boundaries.is_empty() {
+            let active_slices = elevation_slices.as_deref().filter(|s| !s.is_empty());
+            let (rows, result) = if let Some(slices) = active_slices {
+                if boundaries.is_empty() {
+                    send_progress(
+                        progress_tx,
+                        job_id,
+                        0.20,
+                        "Cut/Fill Volume",
+                        format!(
+                            "Computing elevation breakdown ({} bench(es): {top_name} vs {bottom_name})...",
+                            slices.len()
+                        ),
+                    );
+                    let slice_results =
+                        match compute_tin_volume_by_elevation(&top, &bottom, None, slices) {
+                            Ok(r) => r,
+                            Err(e) => {
+                                return JobOutcome::Failed {
+                                    job_id,
+                                    error: e.to_string(),
+                                };
+                            }
+                        };
+                    let rows: Vec<CutFillRowResult> = slice_results
+                        .into_iter()
+                        .map(|ev| CutFillRowResult {
+                            feature_id: None,
+                            name: "ALL".to_string(),
+                            bench_label: Some(ev.slice.label),
+                            min_z: Some(ev.slice.min_z),
+                            max_z: Some(ev.slice.max_z),
+                            result: ev.result,
+                        })
+                        .collect();
+                    let total = aggregate_cut_fill_rows(&rows);
+                    (rows, total)
+                } else {
+                    let total_polys = boundaries.len();
+                    let mut rows = Vec::with_capacity(total_polys * slices.len());
+                    for (idx, bnd) in boundaries.iter().enumerate() {
+                        if is_cancelled(cancel) {
+                            return JobOutcome::Cancelled {
+                                job_id,
+                                stage: "Cut/Fill".to_string(),
+                            };
+                        }
+                        send_progress(
+                            progress_tx,
+                            job_id,
+                            0.15 + 0.75 * (idx as f32 / total_polys as f32),
+                            "Cut/Fill Volume",
+                            format!(
+                                "Computing elevation breakdown {}/{total_polys}: '{}' (#{})...",
+                                idx + 1,
+                                bnd.name,
+                                bnd.feature_id
+                            ),
+                        );
+                        let slice_results = match compute_tin_volume_by_elevation(
+                            &top,
+                            &bottom,
+                            Some(std::slice::from_ref(&bnd.polygon)),
+                            slices,
+                        ) {
+                            Ok(r) => r,
+                            Err(e) => {
+                                return JobOutcome::Failed {
+                                    job_id,
+                                    error: e.to_string(),
+                                };
+                            }
+                        };
+                        for ev in slice_results {
+                            rows.push(CutFillRowResult {
+                                feature_id: Some(bnd.feature_id),
+                                name: bnd.name.clone(),
+                                bench_label: Some(ev.slice.label),
+                                min_z: Some(ev.slice.min_z),
+                                max_z: Some(ev.slice.max_z),
+                                result: ev.result,
+                            });
+                        }
+                    }
+                    let total = aggregate_cut_fill_rows(&rows);
+                    (rows, total)
+                }
+            } else if boundaries.is_empty() {
                 send_progress(
                     progress_tx,
                     job_id,
@@ -1523,6 +1666,9 @@ fn execute_job(
                     vec![CutFillRowResult {
                         feature_id: None,
                         name: "GLOBAL".to_string(),
+                        bench_label: None,
+                        min_z: None,
+                        max_z: None,
                         result: r,
                     }],
                     r,
@@ -1565,6 +1711,9 @@ fn execute_job(
                     rows.push(CutFillRowResult {
                         feature_id: Some(bnd.feature_id),
                         name: bnd.name.clone(),
+                        bench_label: None,
+                        min_z: None,
+                        max_z: None,
                         result: r,
                     });
                 }
@@ -1618,6 +1767,7 @@ fn execute_job(
             pit_base,
             seams,
             boundaries,
+            elevation_slices,
         } => {
             if is_cancelled(cancel) {
                 return JobOutcome::Cancelled {
@@ -1638,7 +1788,100 @@ fn execute_job(
                 })
                 .collect();
 
-            let (rows, result) = if boundaries.is_empty() {
+            let active_slices = elevation_slices.as_deref().filter(|s| !s.is_empty());
+            let (rows, result) = if let Some(slices) = active_slices {
+                if boundaries.is_empty() {
+                    send_progress(
+                        progress_tx,
+                        job_id,
+                        0.20,
+                        "Multi-Seam SR",
+                        format!(
+                            "Evaluating {} seam(s) across {} bench(es) ({topo_name} -> {pit_base_name})...",
+                            seams.len(),
+                            slices.len()
+                        ),
+                    );
+                    let slice_results = match compute_multi_seam_sr_by_elevation(
+                        &topo,
+                        &pit_base,
+                        &seam_inputs,
+                        None,
+                        slices,
+                    ) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            return JobOutcome::Failed {
+                                job_id,
+                                error: e.to_string(),
+                            };
+                        }
+                    };
+                    let rows: Vec<MultiSeamRowResult> = slice_results
+                        .into_iter()
+                        .map(|ev| MultiSeamRowResult {
+                            feature_id: None,
+                            name: "ALL".to_string(),
+                            bench_label: Some(ev.slice.label),
+                            min_z: Some(ev.slice.min_z),
+                            max_z: Some(ev.slice.max_z),
+                            result: ev.result,
+                        })
+                        .collect();
+                    let total = aggregate_multi_seam_rows(&rows);
+                    (rows, total)
+                } else {
+                    let total_polys = boundaries.len();
+                    let mut rows = Vec::with_capacity(total_polys * slices.len());
+                    for (idx, bnd) in boundaries.iter().enumerate() {
+                        if is_cancelled(cancel) {
+                            return JobOutcome::Cancelled {
+                                job_id,
+                                stage: "Multi-Seam SR".to_string(),
+                            };
+                        }
+                        send_progress(
+                            progress_tx,
+                            job_id,
+                            0.15 + 0.80 * (idx as f32 / total_polys as f32),
+                            "Multi-Seam SR",
+                            format!(
+                                "Evaluating elevation breakdown {}/{total_polys}: '{}' (#{})...",
+                                idx + 1,
+                                bnd.name,
+                                bnd.feature_id
+                            ),
+                        );
+                        let slice_results = match compute_multi_seam_sr_by_elevation(
+                            &topo,
+                            &pit_base,
+                            &seam_inputs,
+                            Some(std::slice::from_ref(&bnd.polygon)),
+                            slices,
+                        ) {
+                            Ok(r) => r,
+                            Err(e) => {
+                                return JobOutcome::Failed {
+                                    job_id,
+                                    error: e.to_string(),
+                                };
+                            }
+                        };
+                        for ev in slice_results {
+                            rows.push(MultiSeamRowResult {
+                                feature_id: Some(bnd.feature_id),
+                                name: bnd.name.clone(),
+                                bench_label: Some(ev.slice.label),
+                                min_z: Some(ev.slice.min_z),
+                                max_z: Some(ev.slice.max_z),
+                                result: ev.result,
+                            });
+                        }
+                    }
+                    let total = aggregate_multi_seam_rows(&rows);
+                    (rows, total)
+                }
+            } else if boundaries.is_empty() {
                 send_progress(
                     progress_tx,
                     job_id,
@@ -1662,6 +1905,9 @@ fn execute_job(
                     vec![MultiSeamRowResult {
                         feature_id: None,
                         name: "GLOBAL".to_string(),
+                        bench_label: None,
+                        min_z: None,
+                        max_z: None,
                         result: r.clone(),
                     }],
                     r,
@@ -1705,6 +1951,9 @@ fn execute_job(
                     rows.push(MultiSeamRowResult {
                         feature_id: Some(bnd.feature_id),
                         name: bnd.name.clone(),
+                        bench_label: None,
+                        min_z: None,
+                        max_z: None,
                         result: r,
                     });
                 }
@@ -3183,6 +3432,120 @@ fn execute_job(
                     profile,
                     profile_metrics,
                     surface_area_metrics,
+                    elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+                }),
+            }
+        }
+        JobRequest::RunEditSurfaceOp {
+            layer_id,
+            surface_name,
+            op,
+            tin,
+            bvh,
+            entities,
+        } => {
+            let op_label = match op {
+                EditSurfaceOpKind::Drape { .. } => "Drape",
+                EditSurfaceOpKind::ProjectToSurface => "Project To Surface",
+            };
+            let total = entities.len().max(1);
+            let mut outputs = Vec::with_capacity(entities.len());
+            let mut outside_vertex_count = 0usize;
+            let mut inserted_vertex_count = 0usize;
+
+            for (idx, entity) in entities.into_iter().enumerate() {
+                if is_cancelled(cancel) {
+                    return JobOutcome::Cancelled {
+                        job_id,
+                        stage: op_label.to_string(),
+                    };
+                }
+                if idx == 0 || idx % 16 == 0 || idx + 1 == total {
+                    let frac = (idx as f32) / (total as f32);
+                    send_progress(
+                        progress_tx,
+                        job_id,
+                        frac,
+                        op_label,
+                        format!("{op_label} on '{surface_name}' ({}/{total})...", idx + 1),
+                    );
+                }
+
+                match entity {
+                    EditSurfaceEntityInput::Point {
+                        entity_id,
+                        position,
+                    } => {
+                        let res = match project_to_surface(&[position], &tin, &bvh) {
+                            Ok(r) => r,
+                            Err(e) => {
+                                return JobOutcome::Failed {
+                                    job_id,
+                                    error: e.to_string(),
+                                };
+                            }
+                        };
+                        outside_vertex_count += res.outside_vertex_count;
+                        let new_pos = res.vertices.first().copied().unwrap_or(position);
+                        outputs.push(EditSurfaceEntityOutput::Point {
+                            entity_id,
+                            position: new_pos,
+                        });
+                    }
+                    EditSurfaceEntityInput::Polyline {
+                        entity_id,
+                        vertices,
+                        closed,
+                    } => {
+                        let res = match op {
+                            EditSurfaceOpKind::Drape {
+                                insert_edge_intersections,
+                            } => drape_polyline(
+                                &vertices,
+                                closed,
+                                &tin,
+                                &bvh,
+                                insert_edge_intersections,
+                            ),
+                            EditSurfaceOpKind::ProjectToSurface => {
+                                project_to_surface(&vertices, &tin, &bvh)
+                            }
+                        };
+                        let res = match res {
+                            Ok(r) => r,
+                            Err(e) => {
+                                return JobOutcome::Failed {
+                                    job_id,
+                                    error: e.to_string(),
+                                };
+                            }
+                        };
+                        outside_vertex_count += res.outside_vertex_count;
+                        inserted_vertex_count += res.inserted_vertex_count;
+                        outputs.push(EditSurfaceEntityOutput::Polyline {
+                            entity_id,
+                            vertices: res.vertices,
+                        });
+                    }
+                }
+            }
+
+            send_progress(
+                progress_tx,
+                job_id,
+                1.0,
+                "Complete",
+                format!("{op_label} finished on '{surface_name}'."),
+            );
+            JobOutcome::Completed {
+                job_id,
+                result: Box::new(JobResult::EditSurfaceOp {
+                    layer_id,
+                    surface_name,
+                    op,
+                    outputs,
+                    outside_vertex_count,
+                    inserted_vertex_count,
                     elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
                 }),
             }

@@ -8,7 +8,7 @@
 //!   colored vector icons.
 
 use crate::app::PanelTab;
-use crate::state::{AppState, InteractionMode, RibbonTab, SelectedTreeItem};
+use crate::state::{AppState, EditTool, InteractionMode, RibbonTab, SelectedTreeItem};
 use egui::{Color32, CornerRadius, Margin, Pos2, Rect, RichText, Sense, Stroke, Vec2 as EguiVec2};
 use havex_domain::ViewportProjection;
 use havex_render::ViewOrientation;
@@ -39,6 +39,7 @@ pub struct RibbonAction {
     pub import_surface_file: bool,
     pub import_cad_group_dgn: bool,
     pub open_build_tin: bool,
+    pub open_volume_setup: bool,
     pub fit_extents: bool,
     pub fit_selected: bool,
     pub set_orientation: Option<ViewOrientation>,
@@ -232,6 +233,7 @@ pub fn show_ribbon(ui: &mut egui::Ui, state: &mut AppState) -> RibbonAction {
                                 RibbonTab::Home => {
                                     show_home_tab_groups(ui, state, busy, &mut action)
                                 }
+                                RibbonTab::Edit => show_edit_tab_groups(ui, state, busy),
                                 RibbonTab::Analyse => {
                                     show_analyse_tab_groups(ui, state, &mut action)
                                 }
@@ -582,66 +584,7 @@ fn show_home_tab_groups(
     ribbon_divider(ui);
 
     // 5. SNAP (global viewport picking/snapping controls)
-    ribbon_group(ui, "Snap", |ui| {
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 2.0;
-            if flat_icon_toggle_button(
-                ui,
-                RibbonIcon::SnapSurface,
-                "Surface",
-                state.analyse.snap_surface,
-                "Snap left-click to visible TIN surfaces (default ON)",
-            ) {
-                state.analyse.snap_surface = !state.analyse.snap_surface;
-                state.analyse.clear_hover();
-            }
-            if flat_icon_toggle_button(
-                ui,
-                RibbonIcon::SnapVertex,
-                "Vertex",
-                state.analyse.snap_vertex,
-                "Snap left-click to nearest vertex (hotkey S always forces Vertex)",
-            ) {
-                state.analyse.snap_vertex = !state.analyse.snap_vertex;
-                state.analyse.clear_hover();
-            }
-            if flat_icon_toggle_button(
-                ui,
-                RibbonIcon::SnapSegment,
-                "Segment",
-                state.analyse.snap_segment,
-                "Snap left-click to nearest segment with interpolated Z (hotkey E always forces Segment)",
-            ) {
-                state.analyse.snap_segment = !state.analyse.snap_segment;
-                state.analyse.clear_hover();
-            }
-        });
-
-        ui.vertical(|ui| {
-            ui.add_space(9.0);
-            ui.spacing_mut().item_spacing.y = 4.0;
-            ui.label(RichText::new("Radius").size(11.0).color(COL_CAPTION));
-            let mut radius = state.analyse.snap_radius_px;
-            let drag = ribbon_input_scope(ui, |ui| {
-                ui.add_sized(
-                    [62.0, 20.0],
-                    egui::DragValue::new(&mut radius)
-                        .range(crate::state::MIN_SNAP_RADIUS_PX..=crate::state::MAX_SNAP_RADIUS_PX)
-                        .speed(0.5)
-                        .max_decimals(1)
-                        .suffix(" px"),
-                )
-                .on_hover_text("Screen-space snap search radius in pixels")
-            });
-            if drag.changed() {
-                state.analyse.snap_radius_px = radius.clamp(
-                    crate::state::MIN_SNAP_RADIUS_PX,
-                    crate::state::MAX_SNAP_RADIUS_PX,
-                );
-                state.analyse.clear_hover();
-            }
-        });
-    });
+    show_snap_ribbon_group(ui, state);
 
     ribbon_divider(ui);
 
@@ -679,24 +622,6 @@ fn show_home_tab_groups(
                 }
             });
         });
-    });
-
-    ribbon_divider(ui);
-
-    // 6. ANALYSE
-    ribbon_group(ui, "Analyse", |ui| {
-        if ribbon_large_button(
-            ui,
-            RibbonIcon::VolumeSr,
-            "Volume\n& SR",
-            false,
-            true,
-            "Open / focus Volume & Multi-Seam Stripping Ratio panel",
-        )
-        .clicked()
-        {
-            action.focus_panel = Some(PanelTab::VolumeSr);
-        }
     });
 
     ribbon_divider(ui);
@@ -969,7 +894,27 @@ fn show_analyse_tab_groups(ui: &mut egui::Ui, state: &mut AppState, action: &mut
 
     ribbon_divider(ui);
 
-    // 2. PROFILE
+    // 2. CALCULATE
+    ribbon_group(ui, "Calculate", |ui| {
+        if ribbon_large_button(
+            ui,
+            RibbonIcon::VolumeSr,
+            "Volume\n& SR",
+            state.volume.setup_dialog_open,
+            true,
+            "Open Volume & Multi-Seam Stripping Ratio Setup window",
+        )
+        .clicked()
+        {
+            state.volume.setup_dialog_open = true;
+            action.open_volume_setup = true;
+            action.focus_panel = Some(PanelTab::VolumeSr);
+        }
+    });
+
+    ribbon_divider(ui);
+
+    // 3. PROFILE
     ribbon_group(ui, "Profile", |ui| {
         ui.vertical(|ui| {
             ui.add_space(6.0);
@@ -1067,7 +1012,7 @@ fn show_analyse_tab_groups(ui: &mut egui::Ui, state: &mut AppState, action: &mut
 
     ribbon_divider(ui);
 
-    // 3. INFORMATION (Element Details [D] + Element Statistics)
+    // 4. INFORMATION (Element Details [D] + Element Statistics)
     ribbon_group(ui, "Information", |ui| {
         let details_active = state.interaction_mode == InteractionMode::InspectElementDetails;
         if ribbon_large_button_w(
@@ -1117,6 +1062,482 @@ fn show_analyse_tab_groups(ui: &mut egui::Ui, state: &mut AppState, action: &mut
             }
         }
     });
+}
+
+fn show_snap_ribbon_group(ui: &mut egui::Ui, state: &mut AppState) {
+    ribbon_group(ui, "Snap", |ui| {
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            if flat_icon_toggle_button(
+                ui,
+                RibbonIcon::SnapSurface,
+                "Surface",
+                state.analyse.snap_surface,
+                "Snap left-click to visible TIN surfaces (default ON)",
+            ) {
+                state.analyse.snap_surface = !state.analyse.snap_surface;
+                state.analyse.clear_hover();
+            }
+            if flat_icon_toggle_button(
+                ui,
+                RibbonIcon::SnapVertex,
+                "Vertex",
+                state.analyse.snap_vertex,
+                "Snap left-click to nearest vertex (hotkey S always forces Vertex)",
+            ) {
+                state.analyse.snap_vertex = !state.analyse.snap_vertex;
+                state.analyse.clear_hover();
+            }
+            if flat_icon_toggle_button(
+                ui,
+                RibbonIcon::SnapSegment,
+                "Segment",
+                state.analyse.snap_segment,
+                "Snap left-click to nearest segment with interpolated Z (hotkey E always forces Segment)",
+            ) {
+                state.analyse.snap_segment = !state.analyse.snap_segment;
+                state.analyse.clear_hover();
+            }
+        });
+
+        ui.vertical(|ui| {
+            ui.add_space(9.0);
+            ui.spacing_mut().item_spacing.y = 4.0;
+            ui.label(RichText::new("Radius").size(11.0).color(COL_CAPTION));
+            let mut radius = state.analyse.snap_radius_px;
+            let drag = ribbon_input_scope(ui, |ui| {
+                ui.add_sized(
+                    [62.0, 20.0],
+                    egui::DragValue::new(&mut radius)
+                        .range(crate::state::MIN_SNAP_RADIUS_PX..=crate::state::MAX_SNAP_RADIUS_PX)
+                        .speed(0.5)
+                        .max_decimals(1)
+                        .suffix(" px"),
+                )
+                .on_hover_text("Screen-space snap search radius in pixels")
+            });
+            if drag.changed() {
+                state.analyse.snap_radius_px = radius.clamp(
+                    crate::state::MIN_SNAP_RADIUS_PX,
+                    crate::state::MAX_SNAP_RADIUS_PX,
+                );
+                state.analyse.clear_hover();
+            }
+        });
+    });
+}
+
+fn show_edit_tab_groups(ui: &mut egui::Ui, state: &mut AppState, busy: bool) {
+    let eligible = state.eligible_edit_layers();
+    if state
+        .edit
+        .selected_target_layer_id
+        .as_ref()
+        .is_none_or(|id| !eligible.iter().any(|(eid, _)| eid == id))
+    {
+        state.edit.selected_target_layer_id = eligible.first().map(|(id, _)| id.clone());
+    }
+
+    let session_active = state.is_edit_session_active();
+    let active_layer_dirty = state
+        .active_edit_layer_id()
+        .is_some_and(|id| state.is_layer_edit_dirty(id));
+    let can_undo = state.edit_can_undo();
+    let can_redo = state.edit_can_redo();
+
+    // 1. SESSION
+    ribbon_group(ui, "Session", |ui| {
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 3.0;
+            let selected_label = if let Some(active_name) = state.active_edit_layer_name() {
+                if active_layer_dirty {
+                    format!("{active_name} *")
+                } else {
+                    active_name.to_string()
+                }
+            } else if let Some(ref sel_id) = state.edit.selected_target_layer_id {
+                eligible
+                    .iter()
+                    .find(|(id, _)| id == sel_id)
+                    .map(|(_, lbl)| lbl.clone())
+                    .unwrap_or_else(|| "(No Hot .hvxgrp)".to_string())
+            } else {
+                "(No Hot .hvxgrp)".to_string()
+            };
+
+            ui.add_enabled_ui(!busy && !session_active && !eligible.is_empty(), |ui| {
+                ribbon_input_scope(ui, |ui| {
+                    egui::ComboBox::from_id_salt("havex_edit_target_layer")
+                        .width(168.0)
+                        .selected_text(selected_label)
+                        .show_ui(ui, |ui| {
+                            for (id, label) in &eligible {
+                                ui.selectable_value(
+                                    &mut state.edit.selected_target_layer_id,
+                                    Some(id.clone()),
+                                    label,
+                                );
+                            }
+                        });
+                });
+            });
+
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let can_start =
+                    !busy && !session_active && state.edit.selected_target_layer_id.is_some();
+                if flat_small_button(
+                    ui,
+                    "Start Edit",
+                    can_start,
+                    "Start an edit session on the selected Hot .hvxgrp CAD layer",
+                ) {
+                    if let Some(target_id) = state.edit.selected_target_layer_id.clone() {
+                        if let Err(err) = state.start_edit_session(&target_id) {
+                            state.last_error = Some(err.to_string());
+                        }
+                    }
+                }
+                if flat_small_button(
+                    ui,
+                    "Stop Edit",
+                    !busy && session_active,
+                    "End the active edit session (prompts Save/Discard/Cancel if dirty)",
+                ) {
+                    state.request_stop_edit_session();
+                }
+            });
+        });
+
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            let save_label = if active_layer_dirty {
+                "Save Edits *"
+            } else {
+                "Save Edits"
+            };
+            if flat_small_button(
+                ui,
+                save_label,
+                !busy && session_active && active_layer_dirty,
+                "Save active edit layer to its .hvxgrp container without ending the session",
+            ) {
+                if let Err(err) = state.save_active_edit_layer() {
+                    state.last_error = Some(err.to_string());
+                }
+            }
+            if flat_small_button(
+                ui,
+                "Discard Edits",
+                !busy && session_active && active_layer_dirty,
+                "Revert in-memory edits to the last saved point (preserves redo steps)",
+            ) {
+                if let Err(err) = state.discard_active_edit_layer() {
+                    state.last_error = Some(err.to_string());
+                }
+            }
+        });
+
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            if flat_small_button(
+                ui,
+                "Undo (Ctrl+Z)",
+                !busy && session_active && can_undo,
+                "Undo last edit changeset in active edit session",
+            ) {
+                if let Err(err) = state.edit_undo() {
+                    state.last_error = Some(err.to_string());
+                }
+            }
+            if flat_small_button(
+                ui,
+                "Redo (Ctrl+Y)",
+                !busy && session_active && can_redo,
+                "Redo next edit changeset in active edit session",
+            ) {
+                if let Err(err) = state.edit_redo() {
+                    state.last_error = Some(err.to_string());
+                }
+            }
+        });
+    });
+
+    ribbon_divider(ui);
+
+    // 2. ELEMENTS (E2: Edit Points, Delete, Properties; E3: Move, Copy, Rotate, Scale, Continue, Connect, Break, Subdivide)
+    ribbon_group(ui, "Elements", |ui| {
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            let edit_pts_active = session_active && state.edit.active_tool == EditTool::EditPoints;
+            ui.add_enabled_ui(!busy && session_active, |ui| {
+                if flat_toggle_button(
+                    ui,
+                    "Edit Points",
+                    edit_pts_active,
+                    "Drag vertices (with Snap), insert vertex on segment, or delete vertex",
+                ) {
+                    if edit_pts_active {
+                        state.deactivate_edit_points();
+                    } else if let Err(err) = state.activate_edit_points() {
+                        state.last_error = Some(err.to_string());
+                    }
+                }
+            });
+
+            let has_selection = !state.element_inspect.selected_elements.is_empty();
+            if flat_small_button(
+                ui,
+                "Delete (Del)",
+                !busy && session_active && has_selection,
+                "Delete selected elements belonging to the active edit layer",
+            ) {
+                if let Err(err) = state.edit_delete_selected() {
+                    state.last_error = Some(err.to_string());
+                }
+            }
+
+            let props_active = session_active && state.edit.properties_window_open;
+            ui.add_enabled_ui(!busy && session_active, |ui| {
+                if flat_toggle_button(
+                    ui,
+                    "Properties",
+                    props_active,
+                    "Edit closed flag, string ID, color, linetype, or text attributes",
+                ) {
+                    if props_active {
+                        state.close_edit_properties();
+                    } else if let Err(err) = state.open_edit_properties() {
+                        state.last_error = Some(err.to_string());
+                    }
+                }
+            });
+        });
+
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            let move_active = session_active && state.edit.active_tool == EditTool::Move;
+            ui.add_enabled_ui(!busy && session_active, |ui| {
+                if flat_toggle_button(
+                    ui,
+                    "Move",
+                    move_active,
+                    "Move selected elements by 2 pick points or ΔE/ΔN/ΔZ",
+                ) {
+                    if move_active {
+                        state.cancel_active_edit_tool();
+                    } else if let Err(err) = state.activate_edit_tool(EditTool::Move) {
+                        state.last_error = Some(err.to_string());
+                    }
+                }
+            });
+
+            ui.add_enabled_ui(!busy && session_active, |ui| {
+                ui.menu_button(RichText::new("Copy ▾").size(11.0), |ui| {
+                    const COPY_MENU_W: f32 = 132.0;
+                    ui.set_width(COPY_MENU_W);
+                    if menu_text_row(ui, "Duplicate", COPY_MENU_W, true) {
+                        ui.close();
+                        if let Err(err) = state.activate_edit_tool(EditTool::CopyDuplicate) {
+                            state.last_error = Some(err.to_string());
+                        }
+                    }
+                    if menu_text_row(ui, "Circular", COPY_MENU_W, true) {
+                        ui.close();
+                        if let Err(err) = state.activate_edit_tool(EditTool::CopyCircular) {
+                            state.last_error = Some(err.to_string());
+                        }
+                    }
+                    if menu_text_row(ui, "Parallel", COPY_MENU_W, true) {
+                        ui.close();
+                        if let Err(err) = state.activate_edit_tool(EditTool::CopyParallel) {
+                            state.last_error = Some(err.to_string());
+                        }
+                    }
+                });
+            });
+
+            let rotate_active = session_active && state.edit.active_tool == EditTool::Rotate;
+            ui.add_enabled_ui(!busy && session_active, |ui| {
+                if flat_toggle_button(
+                    ui,
+                    "Rotate",
+                    rotate_active,
+                    "Rotate selected elements in XY around base point (Z unchanged)",
+                ) {
+                    if rotate_active {
+                        state.cancel_active_edit_tool();
+                    } else if let Err(err) = state.activate_edit_tool(EditTool::Rotate) {
+                        state.last_error = Some(err.to_string());
+                    }
+                }
+            });
+        });
+
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            let scale_active = session_active && state.edit.active_tool == EditTool::Scale;
+            ui.add_enabled_ui(!busy && session_active, |ui| {
+                if flat_toggle_button(
+                    ui,
+                    "Scale",
+                    scale_active,
+                    "Scale selected elements around base point (XY factor + optional Z factor)",
+                ) {
+                    if scale_active {
+                        state.cancel_active_edit_tool();
+                    } else if let Err(err) = state.activate_edit_tool(EditTool::Scale) {
+                        state.last_error = Some(err.to_string());
+                    }
+                }
+            });
+
+            let continue_active = session_active && state.edit.active_tool == EditTool::Continue;
+            ui.add_enabled_ui(!busy && session_active, |ui| {
+                if flat_toggle_button(
+                    ui,
+                    "Continue",
+                    continue_active,
+                    "Extend open string from nearest end, or create new string/point when nothing is selected",
+                ) {
+                    if continue_active {
+                        state.cancel_active_edit_tool();
+                    } else if let Err(err) = state.activate_edit_tool(EditTool::Continue) {
+                        state.last_error = Some(err.to_string());
+                    }
+                }
+            });
+
+            let connect_active = session_active && state.edit.active_tool == EditTool::Connect;
+            ui.add_enabled_ui(!busy && session_active, |ui| {
+                if flat_toggle_button(
+                    ui,
+                    "Connect",
+                    connect_active,
+                    "Join 2 selected open strings into 1 string (second entity deleted)",
+                ) {
+                    if connect_active {
+                        state.cancel_active_edit_tool();
+                    } else if let Err(err) = state.activate_edit_tool(EditTool::Connect) {
+                        state.last_error = Some(err.to_string());
+                    }
+                }
+            });
+        });
+
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.add_enabled_ui(!busy && session_active, |ui| {
+                ui.menu_button(RichText::new("Break ▾").size(11.0), |ui| {
+                    const BREAK_MENU_W: f32 = 148.0;
+                    ui.set_width(BREAK_MENU_W);
+                    if menu_text_row(ui, "At Point", BREAK_MENU_W, true) {
+                        ui.close();
+                        if let Err(err) = state.activate_edit_tool(EditTool::BreakAtPoint) {
+                            state.last_error = Some(err.to_string());
+                        }
+                    }
+                    if menu_text_row(ui, "Between Points", BREAK_MENU_W, true) {
+                        ui.close();
+                        if let Err(err) = state.activate_edit_tool(EditTool::BreakBetweenPoints) {
+                            state.last_error = Some(err.to_string());
+                        }
+                    }
+                });
+            });
+
+            let subdivide_active = session_active && state.edit.active_tool == EditTool::Subdivide;
+            ui.add_enabled_ui(!busy && session_active, |ui| {
+                if flat_toggle_button(
+                    ui,
+                    "Subdivide",
+                    subdivide_active,
+                    "Insert vertices along string segments by max length L or N segments per edge",
+                ) {
+                    if subdivide_active {
+                        state.cancel_active_edit_tool();
+                    } else if let Err(err) = state.activate_edit_tool(EditTool::Subdivide) {
+                        state.last_error = Some(err.to_string());
+                    }
+                }
+            });
+
+            let offset_active = session_active && state.edit.active_tool == EditTool::Offset;
+            ui.add_enabled_ui(!busy && session_active, |ui| {
+                if flat_toggle_button(
+                    ui,
+                    "Offset",
+                    offset_active,
+                    "Offset open or closed strings horizontally by distance d and optional Δz (creates new string)",
+                ) {
+                    if offset_active {
+                        state.cancel_active_edit_tool();
+                    } else if let Err(err) = state.activate_edit_tool(EditTool::Offset) {
+                        state.last_error = Some(err.to_string());
+                    }
+                }
+            });
+        });
+
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            let extend_active = session_active && state.edit.active_tool == EditTool::Extend;
+            ui.add_enabled_ui(!busy && session_active, |ui| {
+                if flat_toggle_button(
+                    ui,
+                    "Extend",
+                    extend_active,
+                    "Extend open string end segment to intersect a boundary polyline (Z follows grade)",
+                ) {
+                    if extend_active {
+                        state.cancel_active_edit_tool();
+                    } else if let Err(err) = state.activate_edit_tool(EditTool::Extend) {
+                        state.last_error = Some(err.to_string());
+                    }
+                }
+            });
+
+            let drape_active = session_active && state.edit.active_tool == EditTool::Drape;
+            ui.add_enabled_ui(!busy && session_active, |ui| {
+                if flat_toggle_button(
+                    ui,
+                    "Drape",
+                    drape_active,
+                    "Drape strings and points onto a reference TIN surface (optionally inserting vertices at TIN edges)",
+                ) {
+                    if drape_active {
+                        state.cancel_active_edit_tool();
+                    } else if let Err(err) = state.activate_edit_tool(EditTool::Drape) {
+                        state.last_error = Some(err.to_string());
+                    }
+                }
+            });
+
+            ui.add_enabled_ui(!busy && session_active, |ui| {
+                ui.menu_button(RichText::new("Project ▾").size(11.0), |ui| {
+                    const PROJECT_MENU_W: f32 = 136.0;
+                    ui.set_width(PROJECT_MENU_W);
+                    if menu_text_row(ui, "To RL", PROJECT_MENU_W, true) {
+                        ui.close();
+                        if let Err(err) = state.activate_edit_tool(EditTool::ProjectToRl) {
+                            state.last_error = Some(err.to_string());
+                        }
+                    }
+                    if menu_text_row(ui, "To Surface", PROJECT_MENU_W, true) {
+                        ui.close();
+                        if let Err(err) = state.activate_edit_tool(EditTool::ProjectToSurface) {
+                            state.last_error = Some(err.to_string());
+                        }
+                    }
+                });
+            });
+        });
+    });
+
+    ribbon_divider(ui);
+
+    // 3. SNAP (reuses Analyse snap state without duplication)
+    show_snap_ribbon_group(ui, state);
 }
 
 /// Resolve the CAD layer ID to open in Build TIN (prefers currently selected CAD layer or group).
@@ -2227,7 +2648,7 @@ mod tests {
     fn ribbon_dividers_do_not_shift_on_hover() {
         let screen = Rect::from_min_size(Pos2::ZERO, EguiVec2::new(1440.0, 900.0));
 
-        for (tab, min_dividers) in [(RibbonTab::Home, 8usize), (RibbonTab::Analyse, 1usize)] {
+        for (tab, min_dividers) in [(RibbonTab::Home, 7usize), (RibbonTab::Analyse, 3usize)] {
             let ctx = egui::Context::default();
             let mut state = AppState::new();
             state.active_ribbon_tab = tab;

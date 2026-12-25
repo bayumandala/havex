@@ -298,12 +298,35 @@ impl AppState {
         Ok(true)
     }
 
-    /// Dispatch saving the current workspace into a project directory (`.havex/` v2 layout)
-    /// via the background worker.
-    pub fn dispatch_save_project(&mut self, project_dir: PathBuf) {
+    /// Save any dirty `.hvxgrp` edit layers first, then dispatch saving the project directory
+    /// (`.havex/` v2 layout) via the background worker. Fails cleanly if an edit save fails/conflicts.
+    pub fn save_project_with_edits(&mut self, project_dir: PathBuf) -> Result<(), AppError> {
+        if self.has_any_dirty_edit_layers() {
+            self.save_dirty_edit_layers()?;
+        }
         let dispatched_gen = self.live_save_generation;
         let job_id = self.dispatch_save_project_with_mode(project_dir, false);
         self.live_save_in_flight = Some((job_id, dispatched_gen));
+        Ok(())
+    }
+
+    /// Save dirty `.hvxgrp` edit layers and dispatch saving the active project directory.
+    /// Returns `Ok(true)` if dispatched, `Ok(false)` if Standalone, or `Err` on edit save failure/conflict.
+    pub fn save_current_project_with_edits(&mut self) -> Result<bool, AppError> {
+        if let Some(dir) = self.project_dir.clone() {
+            self.save_project_with_edits(dir)?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// Dispatch saving the current workspace into a project directory (`.havex/` v2 layout)
+    /// via the background worker. Saves any dirty `.hvxgrp` edit layers first.
+    pub fn dispatch_save_project(&mut self, project_dir: PathBuf) {
+        if let Err(err) = self.save_project_with_edits(project_dir) {
+            self.last_error = Some(err.to_string());
+        }
     }
 
     fn dispatch_save_project_with_mode(&mut self, project_dir: PathBuf, silent: bool) -> u64 {
@@ -390,6 +413,7 @@ impl AppState {
         self.boundaries.clear();
         self.cad_groups.clear();
         self.surface_groups.clear();
+        self.edit.clear_all();
         self.external_links.clear();
         self.external_link_statuses.clear();
         self.loaded_file_fingerprints.clear();

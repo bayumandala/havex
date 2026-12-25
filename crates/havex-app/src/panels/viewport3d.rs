@@ -1,5 +1,6 @@
 use crate::state::{
-    AppState, InteractionMode, PickBoxDrag, PickBoxMode, SnapQueryMode, SnapSourceKind,
+    AppState, EditPointsSubMode, EditTool, EditToolPhase, EntitySnapshot, InteractionMode,
+    PickBoxDrag, PickBoxMode, SnapQueryMode, SnapSourceKind,
 };
 use crate::theme;
 use egui::{Color32, Pos2, Rect, Sense, Stroke, TextureId, Vec2 as EguiVec2};
@@ -72,15 +73,23 @@ pub fn show_viewport3d(
         state.interaction_mode,
         InteractionMode::DrawVolumeBoundaryBox { .. }
     );
+    let is_edit_points_mode = state.interaction_mode == InteractionMode::EditPoints;
+    let is_edit_tool_mode = state.interaction_mode == InteractionMode::EditTool;
+    let is_edit_tool_select =
+        is_edit_tool_mode && state.edit.tool_workflow.phase == EditToolPhase::SelectElements;
+    let is_edit_tool_pick =
+        is_edit_tool_mode && state.edit.tool_workflow.phase == EditToolPhase::PickPoints;
     let (mod_shift, mod_ctrl) =
         ui.input(|i| (i.modifiers.shift, i.modifiers.ctrl || i.modifiers.command));
-    let is_pick_box_mode = is_pick_mode || is_navigate;
+    let is_pick_box_mode = is_pick_mode || is_navigate || is_edit_tool_select;
     let is_pick_box_gesture =
         is_pick_box_mode && (mod_shift || mod_ctrl || state.pick_box_drag.is_some());
     let can_primary_pan = !is_pick_box_gesture
+        && !(is_edit_points_mode && state.edit.edit_points.dragging.is_some())
         && (is_navigate
             || (state.interaction_mode != InteractionMode::ZoomWindow
                 && !is_draw_box_mode
+                && !is_edit_points_mode
                 && !ui.input(|i| i.pointer.could_any_button_be_click())));
 
     if response.dragged_by(egui::PointerButton::Middle) {
@@ -282,12 +291,73 @@ pub fn show_viewport3d(
         state.pick_box_drag = None;
     }
 
+    // 2e. Edit › Edit Points vertex drag interaction (commits ONE EditChangeSet on release).
+    if is_edit_points_mode {
+        let vw = f64::from(rect.width());
+        let vh = f64::from(rect.height());
+        if state.edit.edit_points.sub_mode == EditPointsSubMode::MoveVertex {
+            if response.drag_started_by(egui::PointerButton::Primary) {
+                let start_pos = ui
+                    .input(|i| i.pointer.press_origin())
+                    .or_else(|| response.interact_pointer_pos());
+                if let Some(pos) = start_pos {
+                    let sx = f64::from((pos.x - rect.min.x).clamp(0.0, rect.width()));
+                    let sy = f64::from((pos.y - rect.min.y).clamp(0.0, rect.height()));
+                    if let Some((kind, eid, vi)) =
+                        state.edit_points_pick_vertex_at_screen(sx, sy, vw, vh)
+                    {
+                        if let Err(err) = state.edit_points_begin_drag(kind, eid, vi) {
+                            state.last_error = Some(err.to_string());
+                        }
+                    }
+                }
+            }
+            if state.edit.edit_points.dragging.is_some()
+                && response.dragged_by(egui::PointerButton::Primary)
+            {
+                if let Some(pos) = response.interact_pointer_pos() {
+                    let sx = f64::from((pos.x - rect.min.x).clamp(0.0, rect.width()));
+                    let sy = f64::from((pos.y - rect.min.y).clamp(0.0, rect.height()));
+                    let snap_mode = if !ui.ctx().egui_wants_keyboard_input()
+                        && ui.input(|i| i.modifiers.is_none() && i.key_down(egui::Key::S))
+                    {
+                        SnapQueryMode::ForceVertex
+                    } else if !ui.ctx().egui_wants_keyboard_input()
+                        && ui.input(|i| i.modifiers.is_none() && i.key_down(egui::Key::E))
+                    {
+                        SnapQueryMode::ForceSegment
+                    } else {
+                        SnapQueryMode::Auto
+                    };
+                    match state.resolve_analyse_pick_screen_f64(sx, sy, vw, vh, snap_mode) {
+                        Ok(Some(picked)) => {
+                            if let Err(err) = state.edit_points_update_drag(picked.position) {
+                                state.last_error = Some(err.to_string());
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            state.last_error = Some(err.to_string());
+                        }
+                    }
+                }
+            }
+            if response.drag_stopped_by(egui::PointerButton::Primary)
+                && state.edit.edit_points.dragging.is_some()
+            {
+                if let Err(err) = state.edit_points_commit_drag() {
+                    state.last_error = Some(err.to_string());
+                }
+            }
+        }
+    }
+
     // 3. Exact f64 CPU raycast picking on hover & click (never reads f32 GPU depth buffer).
     let is_analyse_mode = matches!(
         state.interaction_mode,
         InteractionMode::Measure3D | InteractionMode::MeasurePolyline
     );
-    if !is_analyse_mode {
+    if !is_analyse_mode && !is_edit_points_mode && !is_edit_tool_pick {
         state.analyse.hover_preview = None;
     }
 
@@ -324,7 +394,7 @@ pub fn show_viewport3d(
                 Ok(hit) => {
                     state.hover_pick = hit.clone();
 
-                    if is_analyse_mode {
+                    if is_analyse_mode || is_edit_points_mode || is_edit_tool_pick {
                         if let Err(err) =
                             state.update_analyse_hover_preview(sx, sy, vw, vh, hit.as_ref())
                         {
@@ -332,9 +402,11 @@ pub fn show_viewport3d(
                         }
                     }
 
-                    // Bare `S` (force Vertex) / `E` (force Segment) hotkeys during Analyse modes.
+                    // Bare `S` (force Vertex) / `E` (force Segment) hotkeys during Analyse & E3 Edit Tool pick modes.
                     // Strictly requires no modifiers so `Ctrl+S` Save Project keeps working.
-                    if is_analyse_mode && !ui.ctx().egui_wants_keyboard_input() {
+                    if (is_analyse_mode || is_edit_tool_pick)
+                        && !ui.ctx().egui_wants_keyboard_input()
+                    {
                         let (bare_s, bare_e) = ui.input_mut(|i| {
                             if !i.modifiers.is_none() {
                                 return (false, false);
@@ -348,23 +420,53 @@ pub fn show_viewport3d(
                             (s, e)
                         });
                         if bare_s {
-                            if let Err(err) = state.pick_and_record_analyse_point(
-                                sx,
-                                sy,
-                                vw,
-                                vh,
-                                SnapQueryMode::ForceVertex,
-                            ) {
+                            let res = if is_edit_tool_pick {
+                                state
+                                    .edit_tool_pick_point_screen_f64(
+                                        sx,
+                                        sy,
+                                        vw,
+                                        vh,
+                                        SnapQueryMode::ForceVertex,
+                                    )
+                                    .map(|_| ())
+                            } else {
+                                state
+                                    .pick_and_record_analyse_point(
+                                        sx,
+                                        sy,
+                                        vw,
+                                        vh,
+                                        SnapQueryMode::ForceVertex,
+                                    )
+                                    .map(|_| ())
+                            };
+                            if let Err(err) = res {
                                 state.last_error = Some(err.to_string());
                             }
                         } else if bare_e {
-                            if let Err(err) = state.pick_and_record_analyse_point(
-                                sx,
-                                sy,
-                                vw,
-                                vh,
-                                SnapQueryMode::ForceSegment,
-                            ) {
+                            let res = if is_edit_tool_pick {
+                                state
+                                    .edit_tool_pick_point_screen_f64(
+                                        sx,
+                                        sy,
+                                        vw,
+                                        vh,
+                                        SnapQueryMode::ForceSegment,
+                                    )
+                                    .map(|_| ())
+                            } else {
+                                state
+                                    .pick_and_record_analyse_point(
+                                        sx,
+                                        sy,
+                                        vw,
+                                        vh,
+                                        SnapQueryMode::ForceSegment,
+                                    )
+                                    .map(|_| ())
+                            };
+                            if let Err(err) = res {
                                 state.last_error = Some(err.to_string());
                             }
                         }
@@ -422,6 +524,47 @@ pub fn show_viewport3d(
                             ) {
                                 state.last_error = Some(err.to_string());
                             }
+                        } else if is_edit_points_mode {
+                            match state.edit.edit_points.sub_mode {
+                                EditPointsSubMode::MoveVertex => {
+                                    if let Some((kind, eid, vi)) =
+                                        state.edit_points_pick_vertex_at_screen(sx, sy, vw, vh)
+                                    {
+                                        if let Err(err) =
+                                            state.edit_points_select_vertex(kind, eid, vi)
+                                        {
+                                            state.last_error = Some(err.to_string());
+                                        }
+                                    }
+                                }
+                                EditPointsSubMode::InsertVertex => {
+                                    if let Some((eid, seg_idx, t)) =
+                                        state.edit_points_pick_segment_at_screen(sx, sy, vw, vh)
+                                    {
+                                        if let Err(err) =
+                                            state.edit_points_insert_vertex_at_t(eid, seg_idx, t)
+                                        {
+                                            state.last_error = Some(err.to_string());
+                                        }
+                                    }
+                                }
+                            }
+                        } else if is_edit_tool_select {
+                            if let Err(err) =
+                                state.select_element_at_screen(sx, sy, vw, vh, mod_shift, mod_ctrl)
+                            {
+                                state.last_error = Some(err.to_string());
+                            }
+                        } else if is_edit_tool_pick {
+                            if let Err(err) = state.edit_tool_pick_point_screen_f64(
+                                sx,
+                                sy,
+                                vw,
+                                vh,
+                                SnapQueryMode::Auto,
+                            ) {
+                                state.last_error = Some(err.to_string());
+                            }
                         } else if is_navigate {
                             if let Err(err) =
                                 state.select_element_at_screen(sx, sy, vw, vh, mod_shift, mod_ctrl)
@@ -445,7 +588,9 @@ pub fn show_viewport3d(
                                 | InteractionMode::DrawSectionPolyline => {
                                     state.record_section_point(pick.point, true);
                                 }
-                                InteractionMode::ZoomWindow => {}
+                                InteractionMode::ZoomWindow
+                                | InteractionMode::EditPoints
+                                | InteractionMode::EditTool => {}
                             }
                         }
                     }
@@ -488,15 +633,21 @@ pub fn show_viewport3d(
                     state.last_error = Some(err.to_string());
                 }
             }
+            InteractionMode::EditTool => {
+                if let Err(err) = state.edit_tool_confirm_selection() {
+                    state.last_error = Some(err.to_string());
+                }
+            }
             _ => {}
         }
     }
 
-    if !ui.ctx().egui_wants_keyboard_input()
-        && state.interaction_mode == InteractionMode::MeasurePolyline
-        && ui.input(|i| i.key_pressed(egui::Key::Backspace))
-    {
-        state.pop_analyse_polyline_point();
+    if !ui.ctx().egui_wants_keyboard_input() && ui.input(|i| i.key_pressed(egui::Key::Backspace)) {
+        if state.interaction_mode == InteractionMode::MeasurePolyline {
+            state.pop_analyse_polyline_point();
+        } else if state.interaction_mode == InteractionMode::EditTool {
+            state.edit_tool_pop_draft_point();
+        }
     }
 
     if matches!(state.interaction_mode, InteractionMode::Navigate)
@@ -536,6 +687,9 @@ pub fn show_viewport3d(
             InteractionMode::PickSurfaceCropBoundary { .. } => {
                 state.cancel_pick_surface_crop_boundary();
             }
+            InteractionMode::EditPoints | InteractionMode::EditTool => {
+                state.handle_edit_escape_shortcut();
+            }
             InteractionMode::Navigate => {}
         }
     }
@@ -544,6 +698,8 @@ pub fn show_viewport3d(
     //    section preview, zoom window, hover tooltip, and Pickbox cursor.
     draw_text_annotations(ui, state, rect);
     draw_viewport_selection_overlay(ui, state, rect);
+    draw_edit_points_overlay(ui, state, rect);
+    draw_edit_tool_overlay(ui, state, rect);
     draw_boundary_pick_overlay(ui, state, rect);
     draw_pivot_axis_overlay(ui, state, rect);
     draw_measure_overlay(ui, state, rect);
@@ -999,6 +1155,8 @@ fn draw_stats_hud(ui: &egui::Ui, state: &AppState, rect: Rect) {
         InteractionMode::DrawSectionLine => "Section Line",
         InteractionMode::DrawSectionPolyline => "Section Polyline",
         InteractionMode::ZoomWindow => "Zoom Window (W)",
+        InteractionMode::EditPoints => "Edit Points",
+        InteractionMode::EditTool => "Edit Tool",
     };
 
     let stats = state.frame_stats;
@@ -1602,6 +1760,124 @@ fn draw_pickbox_cursor(
         egui::StrokeKind::Middle,
     );
     painter.circle_filled(pos, 1.3, Color32::from_rgb(0, 255, 224));
+}
+
+fn draw_edit_points_overlay(ui: &egui::Ui, state: &AppState, rect: Rect) {
+    if state.interaction_mode != InteractionMode::EditPoints {
+        return;
+    }
+    let Some(active_id) = state.edit.active_layer_id.as_deref() else {
+        return;
+    };
+    let Some((kind, eid)) = state.edit.edit_points.active_entity else {
+        return;
+    };
+    let Some(raw) = state
+        .boundaries
+        .iter()
+        .find(|b| b.id == active_id)
+        .and_then(|b| b.raw_data.as_ref())
+    else {
+        return;
+    };
+    let Some((_, snap)) = EntitySnapshot::capture_from_raw(raw, kind, eid) else {
+        return;
+    };
+    let aspect = (f64::from(rect.width()) / f64::from(rect.height()).max(1.0)).max(1e-4);
+    let Ok(vp) = state.camera.view_proj_reverse_z_f64(aspect) else {
+        return;
+    };
+    let painter = ui.painter().with_clip_rect(rect);
+
+    let vertices: Vec<Vec3> = match snap {
+        EntitySnapshot::Point { position, .. } => vec![position],
+        EntitySnapshot::Polyline { polyline, .. } => polyline.vertices,
+        EntitySnapshot::Text { .. } => Vec::new(),
+    };
+
+    let vw = f64::from(rect.width());
+    let vh = f64::from(rect.height());
+    for (vi, &v) in vertices.iter().enumerate() {
+        let Some((sx, sy)) = crate::state::project_world_to_screen(&state.camera, vp, v, vw, vh)
+        else {
+            continue;
+        };
+        let sp = Pos2::new(rect.min.x + sx as f32, rect.min.y + sy as f32);
+        let is_selected = state.edit.edit_points.selected_vertex == Some(vi);
+        let half = if is_selected { 5.0 } else { 3.5 };
+        let handle_rect = Rect::from_center_size(sp, EguiVec2::splat(half * 2.0));
+        let fill = if is_selected {
+            Color32::from_rgb(255, 110, 40)
+        } else {
+            Color32::from_rgb(255, 225, 65)
+        };
+        painter.rect_filled(handle_rect, 1.0, fill);
+        painter.rect_stroke(
+            handle_rect,
+            1.0,
+            Stroke::new(1.2, Color32::from_rgb(20, 22, 26)),
+            egui::StrokeKind::Outside,
+        );
+    }
+}
+
+fn draw_edit_tool_overlay(ui: &egui::Ui, state: &AppState, rect: Rect) {
+    if state.interaction_mode != InteractionMode::EditTool
+        || state.edit.tool_workflow.phase != EditToolPhase::PickPoints
+    {
+        return;
+    }
+    let picked = &state.edit.tool_workflow.picked_points;
+    let hover = state
+        .analyse
+        .hover_preview
+        .as_ref()
+        .and_then(|h| h.primary.as_ref())
+        .map(|p| p.position);
+    if picked.is_empty() && hover.is_none() {
+        return;
+    }
+
+    let aspect = (f64::from(rect.width()) / f64::from(rect.height()).max(1.0)).max(1e-4);
+    let Ok(vp) = state.camera.view_proj_reverse_z_f64(aspect) else {
+        return;
+    };
+    let vw = f64::from(rect.width());
+    let vh = f64::from(rect.height());
+    let painter = ui.painter().with_clip_rect(rect);
+
+    let project = |w: havex_geom::Vec3| -> Option<Pos2> {
+        let (sx, sy) = crate::state::project_world_to_screen(&state.camera, vp, w, vw, vh)?;
+        Some(Pos2::new(rect.min.x + sx as f32, rect.min.y + sy as f32))
+    };
+
+    let screen_pts: Vec<Pos2> = picked.iter().filter_map(|&p| project(p)).collect();
+    let line_stroke = Stroke::new(1.8, Color32::from_rgb(80, 220, 255));
+    let preview_stroke = Stroke::new(1.3, Color32::from_rgba_unmultiplied(80, 220, 255, 175));
+
+    if screen_pts.len() >= 2 {
+        for pair in screen_pts.windows(2) {
+            painter.line_segment([pair[0], pair[1]], line_stroke);
+        }
+    }
+    if let (Some(&last_sp), Some(hover_w)) = (screen_pts.last(), hover) {
+        if let Some(hover_sp) = project(hover_w) {
+            if matches!(
+                state.edit.active_tool,
+                EditTool::Move
+                    | EditTool::CopyDuplicate
+                    | EditTool::Rotate
+                    | EditTool::Continue
+                    | EditTool::BreakBetweenPoints
+            ) {
+                painter.line_segment([last_sp, hover_sp], preview_stroke);
+            }
+        }
+    }
+    for sp in &screen_pts {
+        painter.circle_filled(*sp, 4.0, Color32::from_rgb(255, 210, 60));
+        painter.circle_stroke(*sp, 4.0, Stroke::new(1.2, Color32::from_rgb(20, 22, 26)));
+    }
 }
 
 #[cfg(test)]

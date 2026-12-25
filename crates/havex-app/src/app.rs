@@ -2,6 +2,7 @@ use crate::panels::analyse::{show_analyse_panel, AnalysePanelAction};
 use crate::panels::batch_section::show_batch_section_panel;
 use crate::panels::cross_section::show_cross_section_panel;
 use crate::panels::diagnostics::show_diagnostics_panel;
+use crate::panels::edit_dialogs::show_edit_dialogs;
 use crate::panels::element_inspect::show_element_inspect_dialogs;
 use crate::panels::export_havvr::show_export_havvr_panel;
 use crate::panels::feedback::show_feedback_panel;
@@ -10,6 +11,7 @@ use crate::panels::project_explorer::{show_project_explorer, ProjectExplorerActi
 use crate::panels::project_settings::show_project_settings_modal;
 use crate::panels::ribbon::{resolve_build_tin_cad_layer_id, show_ribbon, RibbonAction};
 use crate::panels::viewport3d::{show_viewport3d, ViewportFrameOutput};
+use crate::panels::volume_dialog::show_volume_setup_dialog;
 use crate::panels::volume_panel::show_volume_panel;
 use crate::state::{
     AppState, BuildSurfaceCropMode, BuildSurfaceDialogSource, DeleteConfirmTarget,
@@ -245,7 +247,7 @@ impl HavexApp {
             .set_title("Open Project Folder (Havex / MineScape)")
             .pick_folder()
         {
-            self.state.open_project_folder(dir);
+            self.state.request_open_project_folder_with_dirty_check(dir);
         }
     }
 
@@ -364,6 +366,9 @@ impl HavexApp {
                     self.state.last_error = Some(err.to_string());
                 }
             }
+        }
+        if action.open_volume_setup {
+            self.state.volume.setup_dialog_open = true;
         }
         if let Some(panel) = action.focus_panel {
             self.focus_or_open_panel(panel);
@@ -870,6 +875,13 @@ impl eframe::App for HavexApp {
         self.state
             .poll_build_tin_preview(self.viewport_output.aspect);
 
+        // Intercept OS window close when any edit layer has unsaved edits.
+        if ctx.input(|i| i.viewport().close_requested())
+            && !self.state.request_close_app_with_dirty_check()
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        }
+
         // Global Ctrl+S shortcut for Save Project (routes to Save Project As in Standalone mode).
         if !self.state.worker.is_busy()
             && ctx.input_mut(|i| {
@@ -880,6 +892,45 @@ impl eframe::App for HavexApp {
             })
         {
             self.trigger_save_project();
+        }
+
+        // Edit Session keyboard shortcuts (`DEC-018`): active ONLY when an edit session is active
+        // and no text widget has focus. Outside edit mode, Ctrl+Z / Ctrl+Y are strict no-ops.
+        if !self.state.worker.is_busy()
+            && !ctx.egui_wants_keyboard_input()
+            && self.state.is_edit_session_active()
+        {
+            let redo_pressed = ctx.input_mut(|i| {
+                i.consume_shortcut(&egui::KeyboardShortcut::new(
+                    egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                    egui::Key::Z,
+                )) || i.consume_shortcut(&egui::KeyboardShortcut::new(
+                    egui::Modifiers::COMMAND,
+                    egui::Key::Y,
+                ))
+            });
+            if redo_pressed {
+                self.state.handle_edit_redo_shortcut();
+            } else if ctx.input_mut(|i| {
+                i.consume_shortcut(&egui::KeyboardShortcut::new(
+                    egui::Modifiers::COMMAND,
+                    egui::Key::Z,
+                ))
+            }) {
+                self.state.handle_edit_undo_shortcut();
+            } else if ctx.input_mut(|i| {
+                i.modifiers.is_none() && i.consume_key(egui::Modifiers::NONE, egui::Key::Delete)
+            }) {
+                self.state.handle_edit_delete_shortcut();
+            } else if (self.state.edit.active_tool != crate::state::EditTool::None
+                || self.state.edit.properties_window_open
+                || self.state.edit.edit_points.dragging.is_some())
+                && ctx.input_mut(|i| {
+                    i.modifiers.is_none() && i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
+                })
+            {
+                self.state.handle_edit_escape_shortcut();
+            }
         }
 
         // Global bare `D` shortcut for Element Details inspection mode.
@@ -1033,6 +1084,10 @@ impl eframe::App for HavexApp {
         self.show_trash_confirm_modal(&ctx);
         show_project_settings_modal(&ctx, &mut self.state);
         show_element_inspect_dialogs(&ctx, &mut self.state);
+        show_volume_setup_dialog(&ctx, &mut self.state, &mut self.dock_state);
+        if show_edit_dialogs(&ctx, &mut self.state) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
         self.state.tick_live_save();
         self.state.sync_feedback_from_status();
 
@@ -1049,6 +1104,7 @@ impl eframe::App for HavexApp {
     }
 
     fn on_exit(&mut self) {
+        self.state.clear_all_edit_stacks();
         let _ = self.state.flush_live_save_sync();
     }
 }

@@ -170,6 +170,12 @@ impl AppState {
     /// Open the confirmation modal to delete a CAD group (and its internal `.hvxgrp` file if present).
     /// External and `.dgn` groups are never deleted from disk — they are unloaded from the Layer Tree only.
     pub fn request_delete_cad_group(&mut self, group_name: &str) {
+        if self
+            .ensure_cad_group_not_edit_locked(group_name, "delete")
+            .is_err()
+        {
+            return;
+        }
         let layer_count = self
             .boundaries
             .iter()
@@ -192,6 +198,12 @@ impl AppState {
     /// Open the confirmation modal to delete a CAD layer from its internal `.hvxgrp` container.
     /// External, `.dgn`, and standalone layers are unloaded from the Layer Tree without touching disk.
     pub fn request_delete_cad_layer(&mut self, boundary_id: &str) {
+        if self
+            .ensure_cad_layer_not_edit_locked(boundary_id, "delete")
+            .is_err()
+        {
+            return;
+        }
         if let Some((file_path, layer_name)) = self.resolve_deletable_cad_layer_hvxgrp(boundary_id)
         {
             self.delete_confirm_modal = Some(DeleteConfirmModalState {
@@ -445,6 +457,7 @@ impl AppState {
                 file_path,
                 ..
             } => {
+                self.ensure_cad_group_not_edit_locked(&group_name, "delete")?;
                 // Disk-before-memory (`DEC-018`): move container to Project Trash before unloading.
                 let trashed_disk = if let Some(path) = file_path {
                     if self.is_internal_deletable_path(&path, "hvxgrp") && path.is_file() {
@@ -666,6 +679,7 @@ impl AppState {
     /// Project Trash when a project is open) and from the Layer Tree.
     /// External files and `.dgn` files are never modified or deleted.
     pub fn delete_cad_layer_and_persist(&mut self, boundary_id: &str) -> Result<String, AppError> {
+        self.ensure_cad_layer_not_edit_locked(boundary_id, "delete")?;
         let group_display_name = self
             .boundaries
             .iter()
@@ -713,7 +727,7 @@ impl AppState {
         Ok(removed_name)
     }
 
-    fn refresh_hvxgrp_cold_indices(&mut self, path: &Path, new_index: &HvxGrpIndex) {
+    pub(super) fn refresh_hvxgrp_cold_indices(&mut self, path: &Path, new_index: &HvxGrpIndex) {
         let key = normalize_path_key(path);
         for b in &mut self.boundaries {
             if let Some(ref mut cold) = b.hvxgrp_cold_source {
@@ -1523,6 +1537,7 @@ impl AppState {
         let mut eligible: Vec<String> = Vec::with_capacity(deduped.len());
         let mut skipped_same_group = 0usize;
         for id in &deduped {
+            self.ensure_cad_layer_not_edit_locked(id, "transfer")?;
             let bnd = self
                 .boundaries
                 .iter()
@@ -1730,6 +1745,7 @@ impl AppState {
             else {
                 return Err(AppError::LayerNotFound(g.clone()));
             };
+            self.ensure_cad_group_not_edit_locked(canonical_g, "transfer")?;
             if self.is_tree_item_missing(&SelectedTreeItem::CadFile(canonical_g.clone())) {
                 return Err(AppError::InvalidParameter(format!(
                     "CAD group '{canonical_g}' contains missing file(s) on disk"
@@ -1865,6 +1881,7 @@ impl AppState {
             else {
                 return Err(AppError::LayerNotFound(g.clone()));
             };
+            self.ensure_cad_group_not_edit_locked(canonical_g, "transfer")?;
             if self.is_tree_item_missing(&SelectedTreeItem::SurfaceGroup(canonical_g.clone())) {
                 return Err(AppError::InvalidParameter(format!(
                     "surface group '{canonical_g}' contains missing file(s) on disk"
@@ -2025,6 +2042,7 @@ impl AppState {
                 "target group name cannot be empty".to_string(),
             ));
         }
+        self.ensure_cad_layer_not_edit_locked(boundary_id, "transfer")?;
 
         let src_idx = self
             .boundaries
@@ -2207,6 +2225,7 @@ impl AppState {
                         bnd.cold_source = None;
                         bnd.hvxgrp_cold_source = Some(new_cold);
                     }
+                    self.edit.clear_layer_stack(boundary_id);
                     self.selected_tree_item =
                         Some(SelectedTreeItem::CadLayer(boundary_id.to_string()));
                     self.status_message =

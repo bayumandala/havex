@@ -659,6 +659,9 @@ fn cut_fill_worker_computes_exact_overlap_summary_and_panel_view_formatting() {
     let blank_row = vec![CutFillRowResult {
         feature_id: Some(77),
         name: "   ".to_string(),
+        bench_label: None,
+        min_z: None,
+        max_z: None,
         result: TinVolumeResult::default(),
     }];
     assert_eq!(format_boundary_row_label(&blank_row, 0), "#77");

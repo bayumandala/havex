@@ -1,4 +1,7 @@
 mod analyse;
+mod edit;
+mod edit_session;
+mod edit_tools;
 mod element_inspect;
 mod feedback;
 mod project_io;
@@ -10,6 +13,21 @@ pub use analyse::{
     PickedAnalysePoint, SnapQueryMode, SnapSourceKind, ANALYSE_SYNC_TRIANGLE_THRESHOLD,
     DEFAULT_GRADE_THRESHOLD_PERCENT, DEFAULT_SNAP_RADIUS_PX, MAX_GRADE_THRESHOLD_PERCENT,
     MAX_SNAP_RADIUS_PX, MIN_SNAP_RADIUS_PX,
+};
+pub use edit::{
+    allocate_next_entity_id, verify_raw_import_invariants, EditChangeSet, EditCommandStack,
+    EditEntityKind, EditStackError, EntityChange, EntitySnapshot, DEFAULT_MAX_EDIT_BYTES,
+    DEFAULT_MAX_EDIT_STEPS,
+};
+pub(crate) use edit_session::project_world_to_screen;
+pub use edit_session::{
+    EditConflictModal, EditDirtyConfirmModal, EditPointsDeleteEntityConfirm, EditPointsDragState,
+    EditPointsState, EditPointsSubMode, EditPropertiesDraft, EditPropertiesPatch, EditSessionState,
+    EditTool, PendingDirtyAction,
+};
+pub use edit_tools::{
+    ConnectInputMode, EditSurfaceDispatch, EditToolParams, EditToolPhase, EditToolWorkflowState,
+    RotateInputMode, SubdivideInputMode, EDIT_SURFACE_WORKER_TRIANGLE_THRESHOLD,
 };
 pub use element_inspect::{
     ElementDetailsTab, ElementInspectState, ElementStatsTab, HoverElementInfo, InspectedElement,
@@ -28,23 +46,26 @@ use crate::worker::{
     OwnedSeamSectionInput, OwnedSeamSrInput, OwnedSurfaceSectionInput, WorkerManager,
 };
 use havex_domain::{
-    AssetOrigin, BoundarySelection, CameraBookmark, CrsInfo, CustomOverlaySpec, ExternalLinkMeta,
-    ExternalLinkStatus, GeoRefCalibration, GpsPresetStore, LayerAuditRecipe, LayerKind, LayerMeta,
-    MultiSeamConfig, MultiSeamSrBlockReport, MultiSeamSrRecipe, MultiSeamSrReport, OverdigConfig,
-    OverdigRecipe, OverdigReport, OverdigRowReport, OverlayDashStyle, PlanReviewSummaryReport,
-    PlanReviewZoneMetrics, Project, ProjectMode, ProjectSettings, SanitizeConfig, SanitizeRecipe,
-    SeamSpec, SectionLineConfig, ViewportBackground, ViewportProjection, VolumeConfig,
-    VolumeRecipe, VolumeReport, VolumeRowReport,
+    AssetOrigin, BoundarySelection, CameraBookmark, CrsInfo, CustomOverlaySpec, CutFillSpec,
+    ExternalLinkMeta, ExternalLinkStatus, FormSpecEnvelope, FormSpecPayload, GeoRefCalibration,
+    GpsPresetStore, LayerAuditRecipe, LayerKind, LayerMeta, MultiSeamConfig,
+    MultiSeamSrBlockReport, MultiSeamSrRecipe, MultiSeamSrReport, MultiSeamSrSpec, OverdigConfig,
+    OverdigRecipe, OverdigReport, OverdigRowReport, OverdigSpec, OverlayDashStyle,
+    PlanReviewSummaryReport, PlanReviewZoneMetrics, PopulateBenchPreset, Project, ProjectMode,
+    ProjectSettings, SanitizeConfig, SanitizeRecipe, SeamSpec, SeamSpecEntry, SectionLineConfig,
+    SpecBoundaryMode, ViewportBackground, ViewportProjection, VolumeConfig, VolumeRecipe,
+    VolumeReport, VolumeRowReport, FORM_SPEC_SCHEMA_VERSION, SPEC_FORM_MULTI_SEAM_SR,
+    SPEC_FORM_OVERDIG, SPEC_FORM_VOLUME_CUT_FILL, SPEC_SUBCATEGORY_CALCULATE,
 };
 use havex_geom::{
     build_cdt, compute_multi_seam_sr, compute_overdig_underdig, compute_tin_volume,
     extract_contours, fit_translation_from_benchmarks, pick_boundary_nearest_2d, pick_vertical,
-    raycast_nearest_multi, slice_multi_seam_section, slice_surface_with_bvh, Aabb3,
-    BatchSectionConfig, BatchSectionItem, BenchmarkPoint, BoundaryFeature, BoundaryPolygon,
-    ContourOptions, FlatBvh, GeomError, MultiSeamGeomResult, MultiSeamSectionResult,
-    OverdigGeomResult, PlanReviewGeomResult, PlanReviewMode, SeamInput, SeamSectionSpec,
-    SectionPolyline, SurfaceSectionProfile, TextAnnotation, TinMesh, TinVolumeOverlapSummary,
-    TinVolumeResult, Vec2, Vec3,
+    raycast_nearest_multi, slice_multi_seam_section, slice_surface_with_bvh,
+    validate_elevation_slices, Aabb3, BatchSectionConfig, BatchSectionItem, BenchmarkPoint,
+    BoundaryFeature, BoundaryPolygon, ContourOptions, ElevationSlice, FlatBvh, GeomError,
+    MultiSeamGeomResult, MultiSeamSectionResult, OverdigGeomResult, PlanReviewGeomResult,
+    PlanReviewMode, SeamInput, SeamSectionSpec, SectionPolyline, SurfaceSectionProfile,
+    TextAnnotation, TinMesh, TinVolumeOverlapSummary, TinVolumeResult, Vec2, Vec3,
 };
 use havex_io::{
     compute_file_fingerprint, compute_file_sha256, default_gps_presets_path,
@@ -55,13 +76,15 @@ use havex_io::{
     partition_raw_import_for_hvxgrp, purge_trash_entry, read_dgn_file, read_dgn_layer_from_index,
     read_hvxgrp_layer_by_name, read_hvxsfc_surface_by_name, rename_surface_in_hvxsfc,
     resolve_asset_path, resolve_project_dir_from_path, restore_from_trash, sanitize_raw_data,
-    save_gps_presets, save_project, save_view_bookmarks_hvxview, trash_container_file, trash_layer,
-    upsert_layers_into_hvxgrp, upsert_surfaces_into_hvxsfc, AdoptTargetFolder, BoundaryHoleMode,
-    ContourDxfMode, DgnFileIndex, DgnFileSummary, DgnLayerIndex, DgnLayerSummary, DgnReadOptions,
-    DgnRecordSlice, DiagnosticReport, DxfLayerSummary, DxfReadOptions, ExportCategory,
-    FileFingerprint, HvxGeometry, HvxGrpIndex, HvxGrpLayerEntry, HvxGrpLayerInput, HvxSfcIndex,
-    HvxSfcSurfaceEntry, HvxSfcSurfaceInput, IoError, LayerConflictPolicy, LineTypePattern,
-    ProjectBundle, ProjectFsEntry, ProjectOpenKind, RawImportData, RestoreOutcome,
+    save_form_spec_to_path, save_form_spec_to_project, save_gps_presets, save_project,
+    save_view_bookmarks_hvxview, trash_container_file, trash_layer, upsert_layers_into_hvxgrp,
+    upsert_surfaces_into_hvxsfc, write_multi_seam_sr_csv_with_options,
+    write_overdig_report_csv_with_options, write_volume_report_csv_with_options, AdoptTargetFolder,
+    BoundaryHoleMode, ContourDxfMode, DgnFileIndex, DgnFileSummary, DgnLayerIndex, DgnLayerSummary,
+    DgnReadOptions, DgnRecordSlice, DiagnosticReport, DxfLayerSummary, DxfReadOptions,
+    ExportCategory, FileFingerprint, HvxGeometry, HvxGrpIndex, HvxGrpLayerEntry, HvxGrpLayerInput,
+    HvxSfcIndex, HvxSfcSurfaceEntry, HvxSfcSurfaceInput, IoError, LayerConflictPolicy,
+    LineTypePattern, ProjectBundle, ProjectFsEntry, ProjectOpenKind, RawImportData, RestoreOutcome,
     SafeWriteOptions, SectionDxfMode, SectionDxfOptions, Severity as DiagSeverity,
     SurfaceConflictPolicy, TrashItemKind, TrashListResult, DEFAULT_MAX_BACKUPS, HAVEX_INTERNAL_DIR,
     HAVEX_LAUNCHER_EXT, PROJECT_BACKUPS_DIR, PROJECT_GROUP_DIR, PROJECT_SURFACE_DIR,
@@ -178,6 +201,8 @@ pub enum InteractionMode {
     DrawSectionLine,
     DrawSectionPolyline,
     ZoomWindow,
+    EditPoints,
+    EditTool,
 }
 
 /// Color palette for coal seams in the 2D cross-section painter.
@@ -361,6 +386,17 @@ pub enum VolumeCalcTab {
     MultiSeamSr,
     Overdig,
     PlanReview,
+}
+
+impl VolumeCalcTab {
+    /// Stable `.hvxspec` form identifier for this calculation mode.
+    pub fn spec_form_id(self) -> &'static str {
+        match self {
+            Self::CutFill | Self::PlanReview => SPEC_FORM_VOLUME_CUT_FILL,
+            Self::MultiSeamSr => SPEC_FORM_MULTI_SEAM_SR,
+            Self::Overdig => SPEC_FORM_OVERDIG,
+        }
+    }
 }
 
 /// Editable coal seam configuration row inside the Multi-Seam SR panel.
@@ -711,10 +747,70 @@ impl GpsCalibrationUiState {
     }
 }
 
+/// Active sub-tab inside the floating Volume & SR Setup window (`panels/volume_dialog.rs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VolumeSetupTab {
+    #[default]
+    Setup,
+    Options,
+}
+
+/// State for the non-modal `Populate Elevation Benches` sub-dialog (`panels/spec_dialog.rs`).
+#[derive(Debug, Clone, Default)]
+pub struct PopulateDialogState {
+    pub open: bool,
+    pub preset: PopulateBenchPreset,
+}
+
+/// Operating mode for the `Load Form Specification` sub-dialog (`panels/spec_dialog.rs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SpecLoadDialogMode {
+    #[default]
+    LoadFull,
+    CopyBenches,
+}
+
+/// State for the `Load Form Specification` / `Copy Benches from Spec` sub-dialog.
+#[derive(Debug, Clone, Default)]
+pub struct SpecLoadDialogState {
+    pub open: bool,
+    pub mode: SpecLoadDialogMode,
+    pub selected_subcategory: String,
+    pub selected_form: String,
+    pub selected_name: String,
+    pub advanced_open: bool,
+    pub external_path: Option<PathBuf>,
+    pub error: Option<String>,
+    pub mismatched_envelope_for_benches: Option<FormSpecEnvelope>,
+}
+
+/// State for the `Save Form Specification` sub-dialog.
+#[derive(Debug, Clone, Default)]
+pub struct SpecSaveDialogState {
+    pub open: bool,
+    pub name: String,
+    pub error: Option<String>,
+}
+
 /// State for the Volume / Multi-Seam SR / Overdig / Plan Review panel (`panels/volume_panel.rs`).
 #[derive(Debug, Clone)]
 pub struct VolumePanelState {
     pub active_tab: VolumeCalcTab,
+    /// Non-modal floating configuration window (`panels/volume_dialog.rs`).
+    pub setup_dialog_open: bool,
+    pub setup_tab: VolumeSetupTab,
+    /// Custom Elevation Breakdown (`Options` tab; applies to Cut/Fill and Multi-Seam SR).
+    pub elevation_breakdown_enabled: bool,
+    pub elevation_slices: Vec<ElevationSlice>,
+    pub populate_preset: PopulateBenchPreset,
+    /// Active loaded/saved `.hvxspec` metadata.
+    pub active_spec_name: Option<String>,
+    pub active_spec_path: Option<PathBuf>,
+    pub spec_missing_layer_warnings: Vec<String>,
+    /// V4 sub-dialogs (`Populate`, `Load Form Specification`, `Save Form Specification`).
+    pub populate_dialog: PopulateDialogState,
+    pub spec_load_dialog: SpecLoadDialogState,
+    pub spec_save_dialog: SpecSaveDialogState,
     // Cut / Fill
     pub cut_fill_top_id: Option<String>,
     pub cut_fill_bottom_id: Option<String>,
@@ -761,6 +857,17 @@ impl Default for VolumePanelState {
     fn default() -> Self {
         Self {
             active_tab: VolumeCalcTab::CutFill,
+            setup_dialog_open: false,
+            setup_tab: VolumeSetupTab::Setup,
+            elevation_breakdown_enabled: false,
+            elevation_slices: Vec::new(),
+            populate_preset: PopulateBenchPreset::default(),
+            active_spec_name: None,
+            active_spec_path: None,
+            spec_missing_layer_warnings: Vec::new(),
+            populate_dialog: PopulateDialogState::default(),
+            spec_load_dialog: SpecLoadDialogState::default(),
+            spec_save_dialog: SpecSaveDialogState::default(),
             cut_fill_top_id: None,
             cut_fill_bottom_id: None,
             cut_fill_boundaries: VolumeBoundaryConfig::default(),
@@ -1006,15 +1113,17 @@ impl Measure3DResult {
 pub enum RibbonTab {
     #[default]
     Home,
+    Edit,
     Analyse,
 }
 
 impl RibbonTab {
-    pub const ALL: [Self; 2] = [Self::Home, Self::Analyse];
+    pub const ALL: [Self; 3] = [Self::Home, Self::Edit, Self::Analyse];
 
     pub const fn label(self) -> &'static str {
         match self {
             Self::Home => "Home",
+            Self::Edit => "Edit",
             Self::Analyse => "Analyse",
         }
     }
@@ -2344,6 +2453,7 @@ pub struct AppState {
     pub measure_end: Option<Vec3>,
     pub measure_result: Option<Measure3DResult>,
     pub analyse: AnalyseState,
+    pub edit: EditSessionState,
     pub element_inspect: ElementInspectState,
     pub feedback: FeedbackConsoleState,
     pub section: SectionUiState,
@@ -2465,6 +2575,7 @@ impl AppState {
             measure_end: None,
             measure_result: None,
             analyse: AnalyseState::default(),
+            edit: EditSessionState::default(),
             element_inspect: ElementInspectState::default(),
             feedback: FeedbackConsoleState::new(
                 "Ready — Import DXF, DGN, CSV, .dat, or Open project folder.".to_string(),
@@ -3486,7 +3597,7 @@ impl AppState {
             return Ok(false);
         }
 
-        let (mut raw, maybe_report) = if let Some(cold) = self.boundaries[idx].cold_source.clone() {
+        let (raw, maybe_report) = if let Some(cold) = self.boundaries[idx].cold_source.clone() {
             if cold
                 .path
                 .extension()
@@ -3580,7 +3691,7 @@ impl AppState {
             .find_map(|s| s.as_ref().and_then(|e| e.color))
             .or_else(|| raw.mesh_triangle_colors.iter().copied().flatten().next())
             .or_else(|| raw.point_colors.iter().copied().flatten().next());
-        let texts = std::mem::take(&mut raw.texts);
+        let texts = raw.texts.clone();
         let show_texts = texts.iter().any(|t| !t.is_annotation());
         let est_bytes = estimate_cad_layer_ram_bytes(Some(&raw), &features, &texts);
 
@@ -3605,8 +3716,13 @@ impl AppState {
     }
 
     /// Returns `true` if a CAD/boundary layer is actively referenced by volume/plan-review
-    /// calculations or picking and therefore must not be evicted to Cold.
+    /// calculations, picking, or an active/dirty edit session and therefore must not be evicted to Cold.
     pub fn is_boundary_pinned(&self, boundary_id: &str) -> bool {
+        if self.edit.active_layer_id.as_deref() == Some(boundary_id)
+            || self.is_layer_edit_dirty(boundary_id)
+        {
+            return true;
+        }
         if self
             .volume
             .cut_fill_boundaries
@@ -5267,6 +5383,7 @@ impl AppState {
     /// Rename an existing CAD group and reassign all member layers to the new group name.
     /// If backed by an internal `<project>/group/<old>.hvxgrp`, renames the container file on disk.
     pub fn rename_cad_group(&mut self, old_name: &str, new_name: &str) -> Result<String, AppError> {
+        self.ensure_cad_group_not_edit_locked(old_name, "rename")?;
         let trimmed = validate_group_name(new_name)?;
         if old_name == trimmed {
             return Ok(trimmed);
@@ -5331,10 +5448,15 @@ impl AppState {
         } else {
             self.cad_groups.push(renamed.clone());
         }
+        let mut renamed_member_ids = Vec::new();
         for bnd in &mut self.boundaries {
             if bnd.resolved_file_group() == old_name {
                 bnd.file_group_name = Some(renamed.clone());
+                renamed_member_ids.push(bnd.id.clone());
             }
+        }
+        for id in renamed_member_ids {
+            self.edit.clear_layer_stack(&id);
         }
         self.rename_tree_item_in_selection(
             &SelectedTreeItem::CadFile(old_name.to_string()),
@@ -5724,12 +5846,14 @@ impl AppState {
     /// Unload a single imported boundary layer, releasing its GPU overlay and restoring
     /// base TINs on any surface previously cropped by this boundary.
     pub fn unload_boundary(&mut self, layer_id: &str) -> Result<String, AppError> {
+        self.ensure_cad_layer_not_edit_locked(layer_id, "remove")?;
         let idx = self
             .boundaries
             .iter()
             .position(|b| b.id == layer_id)
             .ok_or_else(|| AppError::LayerNotFound(layer_id.to_string()))?;
         let removed = self.boundaries.remove(idx);
+        self.edit.clear_layer_stack(&removed.id);
 
         self.line_manager.remove_layer_overlays(&removed.id);
         self.point_manager.remove_layer(&removed.id);
@@ -5793,6 +5917,7 @@ impl AppState {
         self.boundaries.clear();
         self.cad_groups.clear();
         self.surface_groups.clear();
+        self.edit.clear_all();
         self.clear_tree_selection();
         self.display_order.clear();
         self.mesh_manager = MeshLayerManager::new();
@@ -8444,6 +8569,9 @@ impl AppState {
                 vec![CutFillRowResult {
                     feature_id: None,
                     name: "GLOBAL".to_string(),
+                    bench_label: None,
+                    min_z: None,
+                    max_z: None,
                     result: r,
                 }],
                 r,
@@ -8459,6 +8587,9 @@ impl AppState {
                 rows.push(CutFillRowResult {
                     feature_id: Some(bnd.feature_id),
                     name: bnd.name.clone(),
+                    bench_label: None,
+                    min_z: None,
+                    max_z: None,
                     result: r,
                 });
             }
@@ -8483,8 +8614,466 @@ impl AppState {
         Ok(result)
     }
 
+    /// Validate configured elevation slices when `elevation_breakdown_enabled` is active.
+    pub fn validate_volume_elevation_slices(&self) -> Result<(), AppError> {
+        if !self.volume.elevation_breakdown_enabled {
+            return Ok(());
+        }
+        if self.volume.elevation_slices.is_empty() {
+            return Err(AppError::InvalidParameter(
+                "add at least one elevation slice or disable Break down by Elevation".to_string(),
+            ));
+        }
+        for (idx, slice) in self.volume.elevation_slices.iter().enumerate() {
+            if slice.label.trim().is_empty() {
+                return Err(AppError::InvalidParameter(format!(
+                    "elevation slice #{} has an empty label",
+                    idx + 1
+                )));
+            }
+        }
+        validate_elevation_slices(&self.volume.elevation_slices)?;
+        Ok(())
+    }
+
+    /// Dispatch the currently active Volume / Multi-Seam SR / Overdig calculation to the worker.
+    pub fn dispatch_active_volume_job(&mut self) -> Result<(), AppError> {
+        match self.volume.active_tab {
+            VolumeCalcTab::CutFill | VolumeCalcTab::PlanReview => self.dispatch_cut_fill(),
+            VolumeCalcTab::MultiSeamSr => self.dispatch_multi_seam_sr(),
+            VolumeCalcTab::Overdig => self.dispatch_overdig(),
+        }
+    }
+
+    fn surface_name_by_id(&self, id: Option<&str>) -> Option<String> {
+        let sid = id?;
+        self.surfaces
+            .iter()
+            .find(|s| s.id == sid)
+            .map(|s| s.name.clone())
+    }
+
+    fn find_surface_id_by_name(&self, name: &str) -> Option<String> {
+        self.surfaces
+            .iter()
+            .find(|s| s.name == name)
+            .or_else(|| {
+                self.surfaces
+                    .iter()
+                    .find(|s| s.name.eq_ignore_ascii_case(name))
+            })
+            .map(|s| s.id.clone())
+    }
+
+    fn find_boundary_layer_by_name(&self, name: &str) -> Option<&BoundaryLayerState> {
+        self.boundaries.iter().find(|b| b.name == name).or_else(|| {
+            self.boundaries
+                .iter()
+                .find(|b| b.name.eq_ignore_ascii_case(name))
+        })
+    }
+
+    fn serialize_boundary_spec(
+        &self,
+        cfg: &VolumeBoundaryConfig,
+    ) -> (SpecBoundaryMode, Option<String>, Vec<String>) {
+        if !cfg.enabled || cfg.entries.is_empty() {
+            return (SpecBoundaryMode::None, None, Vec::new());
+        }
+        let mut layer_name: Option<String> = None;
+        let mut labels = Vec::with_capacity(cfg.entries.len());
+        for entry in &cfg.entries {
+            if entry.custom_polygon.is_some() {
+                continue;
+            }
+            if layer_name.is_none() {
+                layer_name = self
+                    .boundaries
+                    .iter()
+                    .find(|b| b.id == entry.boundary_layer_id)
+                    .map(|b| b.name.clone());
+            }
+            let trimmed = entry.name.trim();
+            if !trimmed.is_empty() {
+                labels.push(trimmed.to_string());
+            } else if let Some(bnd) = self
+                .boundaries
+                .iter()
+                .find(|b| b.id == entry.boundary_layer_id)
+            {
+                if let Some(feat) = bnd.features.iter().find(|f| f.id == entry.feature_id) {
+                    labels.push(feat.label.clone());
+                }
+            }
+        }
+        if layer_name.is_none() {
+            return (SpecBoundaryMode::None, None, Vec::new());
+        }
+        (SpecBoundaryMode::SelectedFeatures, layer_name, labels)
+    }
+
+    fn resolve_boundary_spec(
+        &self,
+        mode: SpecBoundaryMode,
+        layer_name: Option<&str>,
+        labels: &[String],
+        warnings: &mut Vec<String>,
+    ) -> VolumeBoundaryConfig {
+        match mode {
+            SpecBoundaryMode::None => VolumeBoundaryConfig::default(),
+            SpecBoundaryMode::AllInLayer => {
+                let Some(lname) = layer_name else {
+                    warnings.push("Boundary layer name missing in specification.".to_string());
+                    return VolumeBoundaryConfig::default();
+                };
+                let Some(bnd) = self.find_boundary_layer_by_name(lname) else {
+                    warnings.push(format!("Boundary layer '{lname}' not found in project."));
+                    return VolumeBoundaryConfig::default();
+                };
+                let entries = bnd
+                    .features
+                    .iter()
+                    .map(|f| VolumeBoundaryEntry {
+                        boundary_layer_id: bnd.id.clone(),
+                        feature_id: f.id,
+                        name: f.label.clone(),
+                        custom_polygon: None,
+                    })
+                    .collect();
+                VolumeBoundaryConfig {
+                    enabled: true,
+                    entries,
+                }
+            }
+            SpecBoundaryMode::SelectedFeatures => {
+                let Some(lname) = layer_name else {
+                    warnings.push("Boundary layer name missing in specification.".to_string());
+                    return VolumeBoundaryConfig::default();
+                };
+                let Some(bnd) = self.find_boundary_layer_by_name(lname) else {
+                    warnings.push(format!("Boundary layer '{lname}' not found in project."));
+                    return VolumeBoundaryConfig::default();
+                };
+                let mut entries = Vec::new();
+                for lbl in labels {
+                    let matched = bnd.features.iter().find(|f| f.label == *lbl).or_else(|| {
+                        bnd.features
+                            .iter()
+                            .find(|f| f.label.eq_ignore_ascii_case(lbl))
+                    });
+                    if let Some(feat) = matched {
+                        entries.push(VolumeBoundaryEntry {
+                            boundary_layer_id: bnd.id.clone(),
+                            feature_id: feat.id,
+                            name: feat.label.clone(),
+                            custom_polygon: None,
+                        });
+                    } else {
+                        warnings.push(format!(
+                            "Boundary feature '{lbl}' not found in layer '{}'.",
+                            bnd.name
+                        ));
+                    }
+                }
+                VolumeBoundaryConfig {
+                    enabled: !entries.is_empty(),
+                    entries,
+                }
+            }
+        }
+    }
+
+    /// Build a versioned [`FormSpecEnvelope`] from the currently active Volume / SR / Overdig form.
+    pub fn build_active_form_spec(&self, name: &str) -> FormSpecEnvelope {
+        let payload = match self.volume.active_tab {
+            VolumeCalcTab::CutFill | VolumeCalcTab::PlanReview => {
+                let (boundary_mode, boundary_layer_name, boundary_labels) =
+                    self.serialize_boundary_spec(&self.volume.cut_fill_boundaries);
+                FormSpecPayload::CutFill(CutFillSpec {
+                    top_surface_name: self
+                        .surface_name_by_id(self.volume.cut_fill_top_id.as_deref()),
+                    bottom_surface_name: self
+                        .surface_name_by_id(self.volume.cut_fill_bottom_id.as_deref()),
+                    boundary_mode,
+                    boundary_layer_name,
+                    boundary_labels,
+                    elevation_breakdown_enabled: self.volume.elevation_breakdown_enabled,
+                    elevation_slices: self.volume.elevation_slices.clone(),
+                    populate_preset: Some(self.volume.populate_preset.clone()),
+                })
+            }
+            VolumeCalcTab::MultiSeamSr => {
+                let (boundary_mode, boundary_layer_name, boundary_labels) =
+                    self.serialize_boundary_spec(&self.volume.sr_boundaries);
+                let seams = self
+                    .volume
+                    .sr_seams
+                    .iter()
+                    .map(|row| SeamSpecEntry {
+                        name: row.name.clone(),
+                        roof_surface_name: self.surface_name_by_id(row.roof_layer_id.as_deref()),
+                        floor_surface_name: self.surface_name_by_id(row.floor_layer_id.as_deref()),
+                        sg: row.sg,
+                        recovery: row.recovery,
+                        cot_m: row.cot_m,
+                    })
+                    .collect();
+                FormSpecPayload::MultiSeamSr(MultiSeamSrSpec {
+                    topo_surface_name: self.surface_name_by_id(self.volume.sr_topo_id.as_deref()),
+                    pit_base_surface_name: self
+                        .surface_name_by_id(self.volume.sr_pit_base_id.as_deref()),
+                    seams,
+                    boundary_mode,
+                    boundary_layer_name,
+                    boundary_labels,
+                    elevation_breakdown_enabled: self.volume.elevation_breakdown_enabled,
+                    elevation_slices: self.volume.elevation_slices.clone(),
+                    populate_preset: Some(self.volume.populate_preset.clone()),
+                })
+            }
+            VolumeCalcTab::Overdig => {
+                let (boundary_mode, boundary_layer_name, boundary_labels) =
+                    self.serialize_boundary_spec(&self.volume.overdig_boundaries);
+                FormSpecPayload::Overdig(OverdigSpec {
+                    actual_surface_name: self
+                        .surface_name_by_id(self.volume.overdig_actual_id.as_deref()),
+                    design_surface_name: self
+                        .surface_name_by_id(self.volume.overdig_design_id.as_deref()),
+                    tolerance_m: self.volume.overdig_tolerance_m,
+                    boundary_mode,
+                    boundary_layer_name,
+                    boundary_labels,
+                })
+            }
+        };
+
+        FormSpecEnvelope {
+            schema_version: FORM_SPEC_SCHEMA_VERSION,
+            subcategory: SPEC_SUBCATEGORY_CALCULATE.to_string(),
+            form: payload.form_id().to_string(),
+            name: name.trim().to_string(),
+            saved_at_utc: current_utc_iso8601(),
+            payload,
+        }
+    }
+
+    /// Apply a loaded [`FormSpecEnvelope`] to the active Volume / SR / Overdig form.
+    ///
+    /// Rejects form mismatches without mutating state. Missing surface or boundary layers are set
+    /// to `None` while preserving all other fields, recording warnings both in
+    /// `volume.spec_missing_layer_warnings` and the Feedback Console (`WARN`).
+    pub fn apply_form_spec(
+        &mut self,
+        envelope: FormSpecEnvelope,
+        source_path: Option<PathBuf>,
+    ) -> Result<(), String> {
+        let expected_form = self.volume.active_tab.spec_form_id();
+        if envelope.form != expected_form || envelope.payload.form_id() != expected_form {
+            return Err(format!(
+                "Form mismatch: specification '{}' is for '{}', but active form is '{}'.",
+                envelope.name, envelope.form, expected_form
+            ));
+        }
+
+        let mut warnings = Vec::new();
+        let match_surface =
+            |state: &AppState, role: &str, name: Option<&str>, warnings: &mut Vec<String>| {
+                let n = name?;
+                if let Some(id) = state.find_surface_id_by_name(n) {
+                    Some(id)
+                } else {
+                    warnings.push(format!("{role} surface '{n}' not found in project."));
+                    None
+                }
+            };
+
+        match envelope.payload {
+            FormSpecPayload::CutFill(spec) => {
+                let top_id =
+                    match_surface(self, "Top", spec.top_surface_name.as_deref(), &mut warnings);
+                let bot_id = match_surface(
+                    self,
+                    "Bottom",
+                    spec.bottom_surface_name.as_deref(),
+                    &mut warnings,
+                );
+                let bnd_cfg = self.resolve_boundary_spec(
+                    spec.boundary_mode,
+                    spec.boundary_layer_name.as_deref(),
+                    &spec.boundary_labels,
+                    &mut warnings,
+                );
+                self.volume.cut_fill_top_id = top_id;
+                self.volume.cut_fill_bottom_id = bot_id;
+                self.volume.cut_fill_boundaries = bnd_cfg;
+                self.volume.elevation_breakdown_enabled = spec.elevation_breakdown_enabled;
+                self.volume.elevation_slices = spec.elevation_slices;
+                if let Some(preset) = spec.populate_preset {
+                    self.volume.populate_preset = preset;
+                }
+            }
+            FormSpecPayload::MultiSeamSr(spec) => {
+                let topo_id = match_surface(
+                    self,
+                    "Topo",
+                    spec.topo_surface_name.as_deref(),
+                    &mut warnings,
+                );
+                let base_id = match_surface(
+                    self,
+                    "Pit Base",
+                    spec.pit_base_surface_name.as_deref(),
+                    &mut warnings,
+                );
+                let bnd_cfg = self.resolve_boundary_spec(
+                    spec.boundary_mode,
+                    spec.boundary_layer_name.as_deref(),
+                    &spec.boundary_labels,
+                    &mut warnings,
+                );
+                let mut seam_rows = Vec::with_capacity(spec.seams.len());
+                for seam in spec.seams {
+                    let roof_id = match_surface(
+                        self,
+                        &format!("Seam '{}' Roof", seam.name),
+                        seam.roof_surface_name.as_deref(),
+                        &mut warnings,
+                    );
+                    let floor_id = match_surface(
+                        self,
+                        &format!("Seam '{}' Floor", seam.name),
+                        seam.floor_surface_name.as_deref(),
+                        &mut warnings,
+                    );
+                    seam_rows.push(SrSeamRowState {
+                        name: seam.name,
+                        roof_layer_id: roof_id,
+                        floor_layer_id: floor_id,
+                        sg: seam.sg,
+                        recovery: seam.recovery,
+                        cot_m: seam.cot_m,
+                    });
+                }
+                self.volume.sr_topo_id = topo_id;
+                self.volume.sr_pit_base_id = base_id;
+                self.volume.sr_boundaries = bnd_cfg;
+                self.volume.sr_seams = seam_rows;
+                self.volume.elevation_breakdown_enabled = spec.elevation_breakdown_enabled;
+                self.volume.elevation_slices = spec.elevation_slices;
+                if let Some(preset) = spec.populate_preset {
+                    self.volume.populate_preset = preset;
+                }
+            }
+            FormSpecPayload::Overdig(spec) => {
+                let actual_id = match_surface(
+                    self,
+                    "Actual",
+                    spec.actual_surface_name.as_deref(),
+                    &mut warnings,
+                );
+                let design_id = match_surface(
+                    self,
+                    "Design",
+                    spec.design_surface_name.as_deref(),
+                    &mut warnings,
+                );
+                let bnd_cfg = self.resolve_boundary_spec(
+                    spec.boundary_mode,
+                    spec.boundary_layer_name.as_deref(),
+                    &spec.boundary_labels,
+                    &mut warnings,
+                );
+                self.volume.overdig_actual_id = actual_id;
+                self.volume.overdig_design_id = design_id;
+                self.volume.overdig_tolerance_m = spec.tolerance_m.max(0.0);
+                self.volume.overdig_boundaries = bnd_cfg;
+            }
+        }
+
+        self.volume.spec_missing_layer_warnings = warnings.clone();
+        for w in &warnings {
+            self.log_warn(format!("Loaded spec '{}': {w}", envelope.name));
+        }
+        self.volume.active_spec_name = Some(envelope.name.clone());
+        self.volume.active_spec_path = source_path;
+        self.status_message = if warnings.is_empty() {
+            format!("Loaded form specification '{}'.", envelope.name)
+        } else {
+            format!(
+                "Loaded form specification '{}' with {} missing-layer warning(s).",
+                envelope.name,
+                warnings.len()
+            )
+        };
+        self.last_error = None;
+        Ok(())
+    }
+
+    /// Copy only `elevation_slices` (and optional `populate_preset`) from another `.hvxspec`
+    /// without modifying active surfaces, seams, or boundaries.
+    pub fn copy_benches_from_spec(&mut self, envelope: &FormSpecEnvelope) -> Result<usize, String> {
+        let (slices, preset) = match &envelope.payload {
+            FormSpecPayload::CutFill(s) => (&s.elevation_slices, s.populate_preset.as_ref()),
+            FormSpecPayload::MultiSeamSr(s) => (&s.elevation_slices, s.populate_preset.as_ref()),
+            FormSpecPayload::Overdig(_) => {
+                return Err(format!(
+                    "Specification '{}' (overdig) does not contain elevation benches.",
+                    envelope.name
+                ));
+            }
+        };
+        let count = slices.len();
+        self.volume.elevation_slices = slices.clone();
+        if count > 0 {
+            self.volume.elevation_breakdown_enabled = true;
+        }
+        if let Some(p) = preset {
+            self.volume.populate_preset = p.clone();
+        }
+        self.status_message = format!(
+            "Copied {count} elevation bench(es) from specification '{}'.",
+            envelope.name
+        );
+        self.last_error = None;
+        Ok(count)
+    }
+
+    /// Save the active form specification into `<project_dir>/specs/<subcategory>/<form>/<name>.hvxspec`.
+    pub fn save_active_form_spec_to_project(&mut self, name: &str) -> Result<PathBuf, String> {
+        let root = self.project_dir.clone().ok_or_else(|| {
+            "No project folder is open; use Save As to choose a file.".to_string()
+        })?;
+        let envelope = self.build_active_form_spec(name);
+        let saved_path = save_form_spec_to_project(&root, &envelope).map_err(|e| e.to_string())?;
+        self.volume.active_spec_name = Some(envelope.name.clone());
+        self.volume.active_spec_path = Some(saved_path.clone());
+        self.status_message = format!(
+            "Saved form specification '{}' to {}",
+            envelope.name,
+            saved_path.display()
+        );
+        self.last_error = None;
+        Ok(saved_path)
+    }
+
+    /// Save the active form specification to an arbitrary `.hvxspec` path on disk.
+    pub fn save_active_form_spec_to_path(&mut self, path: &Path, name: &str) -> Result<(), String> {
+        let envelope = self.build_active_form_spec(name);
+        save_form_spec_to_path(path, &envelope).map_err(|e| e.to_string())?;
+        self.volume.active_spec_name = Some(envelope.name.clone());
+        self.volume.active_spec_path = Some(path.to_path_buf());
+        self.status_message = format!(
+            "Saved form specification '{}' to {}",
+            envelope.name,
+            path.display()
+        );
+        self.last_error = None;
+        Ok(())
+    }
+
     /// Dispatch Exact TIN-to-TIN Cut/Fill volume calculation to the background worker.
     pub fn dispatch_cut_fill(&mut self) -> Result<(), AppError> {
+        self.validate_volume_elevation_slices()?;
         let top_id = self
             .volume
             .cut_fill_top_id
@@ -8499,6 +9088,11 @@ impl AppState {
         let (top_name, top, _) = self.hydrated_surface_tin_bvh(&top_id)?;
         let (bottom_name, bottom, _) = self.hydrated_surface_tin_bvh(&bot_id)?;
         let boundaries = self.resolve_volume_boundary_inputs(&self.volume.cut_fill_boundaries)?;
+        let elevation_slices = if self.volume.elevation_breakdown_enabled {
+            Some(self.volume.elevation_slices.clone())
+        } else {
+            None
+        };
 
         let status = self.worker.submit(
             "Cut/Fill Volume",
@@ -8508,6 +9102,7 @@ impl AppState {
                 bottom_name,
                 bottom,
                 boundaries,
+                elevation_slices,
             },
         );
         self.active_job = Some(status);
@@ -8571,6 +9166,9 @@ impl AppState {
                 vec![MultiSeamRowResult {
                     feature_id: None,
                     name: "GLOBAL".to_string(),
+                    bench_label: None,
+                    min_z: None,
+                    max_z: None,
                     result: r.clone(),
                 }],
                 r,
@@ -8587,6 +9185,9 @@ impl AppState {
                 rows.push(MultiSeamRowResult {
                     feature_id: Some(bnd.feature_id),
                     name: bnd.name.clone(),
+                    bench_label: None,
+                    min_z: None,
+                    max_z: None,
                     result: r,
                 });
             }
@@ -8609,6 +9210,7 @@ impl AppState {
 
     /// Dispatch Multi-Seam Stripping Ratio calculation to the background worker.
     pub fn dispatch_multi_seam_sr(&mut self) -> Result<(), AppError> {
+        self.validate_volume_elevation_slices()?;
         let topo_id = self
             .volume
             .sr_topo_id
@@ -8623,6 +9225,11 @@ impl AppState {
         let (topo_name, topo, _) = self.hydrated_surface_tin_bvh(&topo_id)?;
         let (pit_base_name, pit_base, _) = self.hydrated_surface_tin_bvh(&base_id)?;
         let boundaries = self.resolve_volume_boundary_inputs(&self.volume.sr_boundaries)?;
+        let elevation_slices = if self.volume.elevation_breakdown_enabled {
+            Some(self.volume.elevation_slices.clone())
+        } else {
+            None
+        };
 
         let sr_rows = self.volume.sr_seams.clone();
         let mut seams = Vec::with_capacity(sr_rows.len());
@@ -8654,6 +9261,7 @@ impl AppState {
                 pit_base,
                 seams,
                 boundaries,
+                elevation_slices,
             },
         );
         self.active_job = Some(status);
@@ -11653,6 +12261,25 @@ impl AppState {
                         surface_area_metrics,
                     );
                 }
+                JobResult::EditSurfaceOp {
+                    layer_id,
+                    surface_name,
+                    op,
+                    outputs,
+                    outside_vertex_count,
+                    inserted_vertex_count,
+                    elapsed_ms,
+                } => {
+                    self.apply_edit_surface_op_worker_result(
+                        layer_id,
+                        surface_name,
+                        op,
+                        outputs,
+                        outside_vertex_count,
+                        inserted_vertex_count,
+                        elapsed_ms,
+                    );
+                }
             },
             JobOutcome::Cancelled { job_id, stage } => {
                 if self.live_save_in_flight.is_some_and(|(id, _)| id == job_id) {
@@ -12271,8 +12898,7 @@ impl AppState {
         Ok(())
     }
 
-    /// Dispatch exporting the last Cut/Fill volume result to CSV via worker.
-    pub fn dispatch_export_cut_fill_csv(&mut self, path: PathBuf) -> Result<(), AppError> {
+    fn build_cut_fill_report(&self) -> Result<VolumeReport, AppError> {
         let disp = self.volume.last_cut_fill.as_ref().ok_or_else(|| {
             AppError::InvalidParameter("compute Cut/Fill volume first before exporting".to_string())
         })?;
@@ -12281,10 +12907,23 @@ impl AppState {
         let rows: Vec<VolumeRowReport> = disp
             .rows
             .iter()
-            .map(|r| VolumeRowReport::from_result(&r.name, r.result))
+            .map(|r| {
+                if let (Some(bench_label), Some(min_z), Some(max_z)) =
+                    (r.bench_label.as_ref(), r.min_z, r.max_z)
+                {
+                    let slice = ElevationSlice {
+                        label: bench_label.clone(),
+                        min_z,
+                        max_z,
+                    };
+                    VolumeRowReport::from_elevation_result(&r.name, &slice, r.result)
+                } else {
+                    VolumeRowReport::from_result(&r.name, r.result)
+                }
+            })
             .collect();
         let total = VolumeRowReport::from_result("TOTAL", disp.result);
-        let report = VolumeReport {
+        Ok(VolumeReport {
             recipe: VolumeRecipe {
                 computed_at_unix: current_unix_timestamp(),
                 config: VolumeConfig {
@@ -12300,7 +12939,131 @@ impl AppState {
             total,
             grid_sanity: None,
             elapsed_ms: disp.elapsed_ms,
-        };
+        })
+    }
+
+    fn build_multi_seam_sr_report(&self) -> Result<MultiSeamSrReport, AppError> {
+        let disp = self.volume.last_multi_seam.as_ref().ok_or_else(|| {
+            AppError::InvalidParameter("compute Multi-Seam SR first before exporting".to_string())
+        })?;
+        let (boundary_source, boundary_selection, per_boundary) =
+            self.volume_boundary_meta_for_config(&self.volume.sr_boundaries);
+        let rows: Vec<MultiSeamSrBlockReport> = disp
+            .rows
+            .iter()
+            .map(|r| {
+                if let (Some(bench_label), Some(min_z), Some(max_z)) =
+                    (r.bench_label.as_ref(), r.min_z, r.max_z)
+                {
+                    let slice = ElevationSlice {
+                        label: bench_label.clone(),
+                        min_z,
+                        max_z,
+                    };
+                    MultiSeamSrBlockReport::from_elevation_result(&r.name, &slice, r.result.clone())
+                } else {
+                    MultiSeamSrBlockReport::from_result(&r.name, r.result.clone())
+                }
+            })
+            .collect();
+        let total = MultiSeamSrBlockReport::from_result("TOTAL", disp.result.clone());
+        let seams_cfg: Vec<SeamSpec> = self
+            .volume
+            .sr_seams
+            .iter()
+            .map(|r| SeamSpec {
+                name: r.name.clone(),
+                roof_source: r.roof_layer_id.clone().unwrap_or_default(),
+                floor_source: r.floor_layer_id.clone().unwrap_or_default(),
+                roof_layers: Vec::new(),
+                floor_layers: Vec::new(),
+                roof_from_3dface: false,
+                floor_from_3dface: false,
+                sg: r.sg,
+                recovery: r.recovery,
+                cot: r.cot_m,
+            })
+            .collect();
+        Ok(MultiSeamSrReport {
+            recipe: MultiSeamSrRecipe {
+                computed_at_unix: current_unix_timestamp(),
+                config: MultiSeamConfig {
+                    topo_source: disp.topo_name.clone(),
+                    pit_base_source: disp.pit_base_name.clone(),
+                    topo_layers: Vec::new(),
+                    pit_base_layers: Vec::new(),
+                    topo_from_3dface: false,
+                    pit_base_from_3dface: false,
+                    seams: seams_cfg,
+                    boundary_source,
+                    boundary_selection,
+                    per_boundary,
+                },
+            },
+            rows,
+            total,
+            elapsed_ms: disp.elapsed_ms,
+        })
+    }
+
+    fn build_overdig_report(&self) -> Result<OverdigReport, AppError> {
+        let disp = self.volume.last_overdig.as_ref().ok_or_else(|| {
+            AppError::InvalidParameter(
+                "compute Overdig/Underdig first before exporting".to_string(),
+            )
+        })?;
+        let (boundary_source, boundary_selection, per_boundary) =
+            self.volume_boundary_meta_for_config(&self.volume.overdig_boundaries);
+        let rows: Vec<OverdigRowReport> = disp
+            .rows
+            .iter()
+            .map(|r| OverdigRowReport::from_result(&r.name, r.result))
+            .collect();
+        let total = OverdigRowReport::from_result("TOTAL", disp.result);
+        Ok(OverdigReport {
+            recipe: OverdigRecipe {
+                computed_at_unix: current_unix_timestamp(),
+                config: OverdigConfig {
+                    actual_source: disp.actual_name.clone(),
+                    design_source: disp.design_name.clone(),
+                    tolerance_m: disp.result.tolerance_m,
+                    boundary_source,
+                    boundary_selection,
+                    per_boundary,
+                    grid_check_cell_size: None,
+                },
+            },
+            rows,
+            total,
+            grid_sanity: None,
+            elapsed_ms: disp.elapsed_ms,
+        })
+    }
+
+    /// Export the currently active Volume / Multi-Seam SR / Overdig report synchronously to CSV.
+    pub fn export_volume_report_csv(&self, path: &Path) -> Result<(), AppError> {
+        let units = self.project_settings.units.sanitized();
+        let export = self.project_settings.export.sanitized();
+        match self.volume.active_tab {
+            VolumeCalcTab::CutFill | VolumeCalcTab::PlanReview => {
+                let report = self.build_cut_fill_report()?;
+                write_volume_report_csv_with_options(path, &report, &units, &export)?;
+            }
+            VolumeCalcTab::MultiSeamSr => {
+                let report = self.build_multi_seam_sr_report()?;
+                write_multi_seam_sr_csv_with_options(path, &report, &units, &export)?;
+            }
+            VolumeCalcTab::Overdig => {
+                let report = self.build_overdig_report()?;
+                write_overdig_report_csv_with_options(path, &report, &units, &export)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Dispatch exporting the last Cut/Fill volume result to CSV via worker.
+    pub fn dispatch_export_cut_fill_csv(&mut self, path: PathBuf) -> Result<(), AppError> {
+        let report = self.build_cut_fill_report()?;
         let units = self.project_settings.units.sanitized();
         let export = self.project_settings.export.sanitized();
         let description = "Cut/Fill Volume CSV".to_string();
@@ -12322,54 +13085,7 @@ impl AppState {
 
     /// Dispatch exporting the last Multi-Seam SR result (+ uncovered area) to CSV via worker.
     pub fn dispatch_export_multi_seam_sr_csv(&mut self, path: PathBuf) -> Result<(), AppError> {
-        let disp = self.volume.last_multi_seam.as_ref().ok_or_else(|| {
-            AppError::InvalidParameter("compute Multi-Seam SR first before exporting".to_string())
-        })?;
-        let (boundary_source, boundary_selection, per_boundary) =
-            self.volume_boundary_meta_for_config(&self.volume.sr_boundaries);
-        let rows: Vec<MultiSeamSrBlockReport> = disp
-            .rows
-            .iter()
-            .map(|r| MultiSeamSrBlockReport::from_result(&r.name, r.result.clone()))
-            .collect();
-        let total = MultiSeamSrBlockReport::from_result("TOTAL", disp.result.clone());
-        let seams_cfg: Vec<SeamSpec> = self
-            .volume
-            .sr_seams
-            .iter()
-            .map(|r| SeamSpec {
-                name: r.name.clone(),
-                roof_source: r.roof_layer_id.clone().unwrap_or_default(),
-                floor_source: r.floor_layer_id.clone().unwrap_or_default(),
-                roof_layers: Vec::new(),
-                floor_layers: Vec::new(),
-                roof_from_3dface: false,
-                floor_from_3dface: false,
-                sg: r.sg,
-                recovery: r.recovery,
-                cot: r.cot_m,
-            })
-            .collect();
-        let report = MultiSeamSrReport {
-            recipe: MultiSeamSrRecipe {
-                computed_at_unix: current_unix_timestamp(),
-                config: MultiSeamConfig {
-                    topo_source: disp.topo_name.clone(),
-                    pit_base_source: disp.pit_base_name.clone(),
-                    topo_layers: Vec::new(),
-                    pit_base_layers: Vec::new(),
-                    topo_from_3dface: false,
-                    pit_base_from_3dface: false,
-                    seams: seams_cfg,
-                    boundary_source,
-                    boundary_selection,
-                    per_boundary,
-                },
-            },
-            rows,
-            total,
-            elapsed_ms: disp.elapsed_ms,
-        };
+        let report = self.build_multi_seam_sr_report()?;
         let units = self.project_settings.units.sanitized();
         let export = self.project_settings.export.sanitized();
         let description = "Multi-Seam SR CSV".to_string();
@@ -12391,37 +13107,7 @@ impl AppState {
 
     /// Dispatch exporting the last Overdig/Underdig result to CSV via worker.
     pub fn dispatch_export_overdig_csv(&mut self, path: PathBuf) -> Result<(), AppError> {
-        let disp = self.volume.last_overdig.as_ref().ok_or_else(|| {
-            AppError::InvalidParameter(
-                "compute Overdig/Underdig first before exporting".to_string(),
-            )
-        })?;
-        let (boundary_source, boundary_selection, per_boundary) =
-            self.volume_boundary_meta_for_config(&self.volume.overdig_boundaries);
-        let rows: Vec<OverdigRowReport> = disp
-            .rows
-            .iter()
-            .map(|r| OverdigRowReport::from_result(&r.name, r.result))
-            .collect();
-        let total = OverdigRowReport::from_result("TOTAL", disp.result);
-        let report = OverdigReport {
-            recipe: OverdigRecipe {
-                computed_at_unix: current_unix_timestamp(),
-                config: OverdigConfig {
-                    actual_source: disp.actual_name.clone(),
-                    design_source: disp.design_name.clone(),
-                    tolerance_m: disp.result.tolerance_m,
-                    boundary_source,
-                    boundary_selection,
-                    per_boundary,
-                    grid_check_cell_size: None,
-                },
-            },
-            rows,
-            total,
-            grid_sanity: None,
-            elapsed_ms: disp.elapsed_ms,
-        };
+        let report = self.build_overdig_report()?;
         let units = self.project_settings.units.sanitized();
         let export = self.project_settings.export.sanitized();
         let description = "Overdig/Underdig CSV".to_string();
@@ -12592,6 +13278,27 @@ fn current_unix_timestamp() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+fn current_utc_iso8601() -> String {
+    let secs = current_unix_timestamp() as i64;
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let hour = rem / 3600;
+    let minute = (rem % 3600) / 60;
+    let second = rem % 60;
+    // Howard Hinnant's civil-from-days algorithm (UTC, proleptic Gregorian).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}Z")
 }
 
 /// Liang-Barsky 2D segment vs axis-aligned rectangle intersection test (`[min_x, max_x] x [min_y, max_y]`).

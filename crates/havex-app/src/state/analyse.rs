@@ -263,6 +263,11 @@ impl AnalyseState {
         self.snap_index_cache.len()
     }
 
+    /// Returns `true` if `layer_id` currently has a warm cached `SnapIndex`.
+    pub fn has_cached_snap_index(&self, layer_id: &str) -> bool {
+        self.snap_index_cache.contains_key(layer_id)
+    }
+
     /// Clear hover preview and cache key.
     pub fn clear_hover(&mut self) {
         self.hover_preview = None;

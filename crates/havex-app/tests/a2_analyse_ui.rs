@@ -119,7 +119,10 @@ fn step_viewport_frame(
 
 #[test]
 fn t1_ribbon_measure_3d_moved_from_home_to_analyse() {
-    assert_eq!(RibbonTab::ALL, [RibbonTab::Home, RibbonTab::Analyse]);
+    assert_eq!(
+        RibbonTab::ALL,
+        [RibbonTab::Home, RibbonTab::Edit, RibbonTab::Analyse]
+    );
     assert_eq!(RibbonTab::Analyse.label(), "Analyse");
 
     let ctx = egui::Context::default();
@@ -157,6 +160,10 @@ fn t1_ribbon_measure_3d_moved_from_home_to_analyse() {
         "Measure 3D must be removed from Home tab, got: {home_texts:?}"
     );
     assert!(
+        !home_texts.iter().any(|t| t == "Volume\n& SR"),
+        "Volume & SR must be removed from Home tab, got: {home_texts:?}"
+    );
+    assert!(
         home_texts.iter().any(|t| t == "Analyse"),
         "Analyse tab button must be present in ribbon tab bar"
     );
@@ -167,15 +174,19 @@ fn t1_ribbon_measure_3d_moved_from_home_to_analyse() {
         );
     }
 
-    // Render Analyse tab (Measure + Profile groups, Snap moved to Home)
+    // Render Analyse tab (Measure + Calculate + Profile + Information groups, Snap moved to Home)
     state.active_ribbon_tab = RibbonTab::Analyse;
     let analyse_texts = run_ribbon(&ctx, &mut state);
     for expected in [
+        "Measure",
         "Point-to-\nPoint",
         "Polyline\n/ Area",
         "Closed",
         "Swap P1/P2",
         "Clear",
+        "Calculate",
+        "Volume\n& SR",
+        "Profile",
         "Surface",
         "Grade",
         "Analyse\nPanel",

@@ -1,4 +1,4 @@
-﻿//! Interactive Volume Cut/Fill, Multi-Seam Stripping Ratio, and Overdig/Underdig panel
+//! Interactive Volume Cut/Fill, Multi-Seam Stripping Ratio, and Overdig/Underdig panel
 //! (Milestone 5.2 + manual per-polygon boundary picking).
 //!
 //! Dispatches exact `f64` TIN-to-TIN calculations onto the background `rayon` worker
@@ -6,10 +6,13 @@
 //! `havex_domain::format_sr` (`"N/A"` when coal tonnage is zero).
 
 use crate::state::{AppState, CutFillDisplayResult, InteractionMode, VolumeCalcTab};
-use crate::worker::CutFillRowResult;
+use crate::worker::{
+    aggregate_cut_fill_rows, aggregate_multi_seam_rows, CutFillRowResult, MultiSeamRowResult,
+};
 use egui::{Color32, Grid, RichText, ScrollArea};
 use havex_domain::UnitSettings;
 use havex_geom::{MultiSeamGeomResult, OverdigGeomResult, SeamWarningSeverity, TinVolumeResult};
+use havex_io::ExportCategory;
 
 /// Formatted pairwise overlap volume breakdown for display in the Volume panel.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,7 +64,24 @@ pub enum CutFillOverlapWarningView {
 
 /// Format a boundary index (`index_a` / `index_b`) to its corresponding boundary name and `feature_id`.
 pub fn format_boundary_row_label(rows: &[CutFillRowResult], index: usize) -> String {
-    match rows.get(index) {
+    let target_row = if rows.iter().any(|r| r.bench_label.is_some()) {
+        let mut seen: Vec<(Option<u32>, &str)> = Vec::new();
+        let mut matched: Option<&CutFillRowResult> = None;
+        for row in rows {
+            let key = (row.feature_id, row.name.as_str());
+            if !seen.contains(&key) {
+                if seen.len() == index {
+                    matched = Some(row);
+                    break;
+                }
+                seen.push(key);
+            }
+        }
+        matched
+    } else {
+        rows.get(index)
+    };
+    match target_row {
         Some(row) => {
             let name = row.name.trim();
             match (name.is_empty(), row.feature_id) {
@@ -135,13 +155,27 @@ pub fn build_cut_fill_overlap_warning_view(
     }
 }
 
-/// Render the Volume / Multi-Seam SR / Overdig dock panel.
+/// Render the Volume / Multi-Seam SR / Overdig results dock panel.
 pub fn show_volume_panel(ui: &mut egui::Ui, state: &mut AppState) {
     if state.volume.active_tab == VolumeCalcTab::PlanReview {
         state.volume.active_tab = VolumeCalcTab::CutFill;
     }
 
+    let has_active_result = match state.volume.active_tab {
+        VolumeCalcTab::CutFill | VolumeCalcTab::PlanReview => state.volume.last_cut_fill.is_some(),
+        VolumeCalcTab::MultiSeamSr => state.volume.last_multi_seam.is_some(),
+        VolumeCalcTab::Overdig => state.volume.last_overdig.is_some(),
+    };
+
     ui.horizontal_wrapped(|ui| {
+        if ui
+            .button("Setup...")
+            .on_hover_text("Open floating Volume & SR Setup window")
+            .clicked()
+        {
+            state.volume.setup_dialog_open = true;
+        }
+        ui.separator();
         ui.selectable_value(
             &mut state.volume.active_tab,
             VolumeCalcTab::CutFill,
@@ -157,24 +191,80 @@ pub fn show_volume_panel(ui: &mut egui::Ui, state: &mut AppState) {
             VolumeCalcTab::Overdig,
             "Overdig (+/-tau)",
         );
+
+        if let Some(ref spec_name) = state.volume.active_spec_name {
+            ui.separator();
+            ui.small(
+                RichText::new(format!("Spec: {spec_name}")).color(Color32::from_rgb(130, 195, 255)),
+            );
+        }
+
+        ui.separator();
+        if ui
+            .add_enabled(has_active_result, egui::Button::new("Export CSV..."))
+            .on_hover_text("Export active Volume / SR / Overdig results to CSV (reports/)")
+            .clicked()
+        {
+            let (title, default_file) = match state.volume.active_tab {
+                VolumeCalcTab::CutFill | VolumeCalcTab::PlanReview => {
+                    ("Export Cut/Fill Volume Report (CSV)", "volume_cut_fill.csv")
+                }
+                VolumeCalcTab::MultiSeamSr => {
+                    ("Export Multi-Seam SR Report (CSV)", "multi_seam_sr.csv")
+                }
+                VolumeCalcTab::Overdig => (
+                    "Export Overdig/Underdig Report (CSV)",
+                    "overdig_underdig.csv",
+                ),
+            };
+            if let Some(path) = export_save_file_dialog(
+                state,
+                ExportCategory::ReportCsvOrExcel,
+                title,
+                default_file,
+                "CSV",
+                &["csv"],
+            ) {
+                match state.export_volume_report_csv(&path) {
+                    Ok(()) => {
+                        state.status_message =
+                            format!("Exported volume report CSV to {}", path.display());
+                        state.last_error = None;
+                    }
+                    Err(err) => {
+                        state.last_error = Some(err.to_string());
+                    }
+                }
+            }
+        }
     });
     ui.separator();
 
-    let surf_options: Vec<(String, String)> = state
-        .surfaces
-        .iter()
-        .map(|s| (s.id.clone(), s.name.clone()))
-        .collect();
-
-    ScrollArea::vertical()
+    ScrollArea::both()
         .auto_shrink([false, false])
         .show(ui, |ui| match state.volume.active_tab {
-            VolumeCalcTab::CutFill | VolumeCalcTab::PlanReview => {
-                show_cut_fill_tab(ui, state, &surf_options)
-            }
-            VolumeCalcTab::MultiSeamSr => show_multi_seam_tab(ui, state, &surf_options),
-            VolumeCalcTab::Overdig => show_overdig_tab(ui, state, &surf_options),
+            VolumeCalcTab::CutFill | VolumeCalcTab::PlanReview => show_cut_fill_results(ui, state),
+            VolumeCalcTab::MultiSeamSr => show_multi_seam_results(ui, state),
+            VolumeCalcTab::Overdig => show_overdig_results(ui, state),
         });
+}
+
+fn export_save_file_dialog(
+    state: &AppState,
+    category: ExportCategory,
+    title: &str,
+    file_name: &str,
+    filter_name: &str,
+    exts: &[&str],
+) -> Option<std::path::PathBuf> {
+    let mut dialog = rfd::FileDialog::new()
+        .set_title(title)
+        .set_file_name(file_name)
+        .add_filter(filter_name, exts);
+    if let Some(dir) = state.resolve_export_directory(category) {
+        dialog = dialog.set_directory(dir);
+    }
+    dialog.save_file()
 }
 
 pub(crate) fn show_boundary_calc_section(
@@ -482,106 +572,168 @@ fn show_cut_fill_overlap_warning(
     }
 }
 
-fn show_cut_fill_tab(ui: &mut egui::Ui, state: &mut AppState, surf_options: &[(String, String)]) {
-    Grid::new("vol_cut_fill_inputs")
-        .num_columns(2)
-        .spacing([8.0, 6.0])
-        .show(ui, |ui| {
-            ui.label("Top Surface:");
-            option_combo(
-                ui,
-                "cf_top_combo",
-                &mut state.volume.cut_fill_top_id,
-                surf_options,
-                "(Select)",
-            );
-            ui.end_row();
+fn show_cut_fill_results(ui: &mut egui::Ui, state: &AppState) {
+    let Some(ref disp) = state.volume.last_cut_fill else {
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new(
+                "No Cut/Fill results yet. Click 'Setup...' to configure surfaces and run a calculation.",
+            )
+            .weak(),
+        );
+        return;
+    };
 
-            ui.label("Bottom Surface:");
-            option_combo(
-                ui,
-                "cf_bot_combo",
-                &mut state.volume.cut_fill_bottom_id,
-                surf_options,
-                "(Select)",
-            );
-            ui.end_row();
-        });
+    let units = &state.project_settings.units;
+    ui.strong(format!(
+        "Result: {} vs {} ({:.1} ms)",
+        disp.top_name, disp.bottom_name, disp.elapsed_ms
+    ));
+    show_cut_fill_overlap_warning(ui, disp, units);
 
-    show_boundary_calc_section(ui, state, VolumeCalcTab::CutFill);
-
-    ui.add_space(6.0);
-    let busy = state.worker.is_busy();
-    if ui
-        .add_enabled(!busy, egui::Button::new("Compute Exact Cut/Fill"))
-        .clicked()
-    {
-        if let Err(err) = state.dispatch_cut_fill() {
-            state.last_error = Some(err.to_string());
-        }
+    let has_elevation = disp.rows.iter().any(|r| r.bench_label.is_some());
+    if has_elevation {
+        ui.add_space(4.0);
+        show_cut_fill_elevation_flat_table(ui, &disp.rows, &disp.result, units);
+        return;
     }
 
-    if let Some(ref disp) = state.volume.last_cut_fill {
-        ui.separator();
-        ui.strong(format!(
-            "Result: {} vs {} ({:.1} ms)",
-            disp.top_name, disp.bottom_name, disp.elapsed_ms
-        ));
-        show_cut_fill_overlap_warning(ui, disp, &state.project_settings.units);
+    let is_per_polygon =
+        disp.rows.len() > 1 || disp.rows.first().is_some_and(|r| r.feature_id.is_some());
 
-        let is_per_polygon =
-            disp.rows.len() > 1 || disp.rows.first().is_some_and(|r| r.feature_id.is_some());
+    if is_per_polygon {
+        for (idx, row) in disp.rows.iter().enumerate() {
+            ui.add_space(4.0);
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                let header = match row.feature_id {
+                    Some(fid) => format!("{} (#{fid})", row.name),
+                    None => row.name.clone(),
+                };
+                ui.strong(header);
+                show_cut_fill_metrics(ui, &format!("vol_cf_row_{idx}"), &row.result, units);
+            });
+        }
+        if disp.rows.len() > 1 {
+            ui.add_space(6.0);
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                let has_overlap = match &disp.overlap_summary {
+                    Some(summary) => !summary.pairs.is_empty(),
+                    None => !disp.overlap_warnings.is_empty(),
+                };
+                let note = if !has_overlap {
+                    format!("Total (Sum of {} Polygons)", disp.rows.len())
+                } else {
+                    format!(
+                        "Total (Arithmetic Sum of {} Polygons - includes overlap)",
+                        disp.rows.len()
+                    )
+                };
+                ui.strong(note);
+                show_cut_fill_metrics(ui, "vol_cf_total", &disp.result, units);
+            });
+        }
+    } else {
+        show_cut_fill_metrics(ui, "vol_cut_fill_result", &disp.result, units);
+    }
+}
 
-        if is_per_polygon {
-            for (idx, row) in disp.rows.iter().enumerate() {
-                ui.add_space(4.0);
-                egui::Frame::group(ui.style()).show(ui, |ui| {
-                    let header = match row.feature_id {
+fn format_opt_elev(value: Option<f64>, units: &UnitSettings) -> String {
+    match value {
+        Some(v) if v.is_finite() => units.format_length(v),
+        _ => "-".to_string(),
+    }
+}
+
+fn show_cut_fill_elevation_flat_table(
+    ui: &mut egui::Ui,
+    rows: &[CutFillRowResult],
+    total: &TinVolumeResult,
+    units: &UnitSettings,
+) {
+    // Partition contiguous rows into boundary groups.
+    let mut groups: Vec<&[CutFillRowResult]> = Vec::new();
+    let mut start = 0;
+    while start < rows.len() {
+        let key = (rows[start].feature_id, rows[start].name.as_str());
+        let mut end = start + 1;
+        while end < rows.len() && (rows[end].feature_id, rows[end].name.as_str()) == key {
+            end += 1;
+        }
+        groups.push(&rows[start..end]);
+        start = end;
+    }
+    let multi_boundary = groups.len() > 1;
+
+    Grid::new("vol_cf_elev_flat_table")
+        .num_columns(10)
+        .striped(true)
+        .spacing([10.0, 4.0])
+        .show(ui, |ui| {
+            ui.strong("Boundary");
+            ui.strong("Bench");
+            ui.strong("Min Z");
+            ui.strong("Max Z");
+            ui.strong("Cut");
+            ui.strong("Fill");
+            ui.strong("Net");
+            ui.strong("Cut Area");
+            ui.strong("Fill Area");
+            ui.strong("Covered Area");
+            ui.end_row();
+
+            for group in &groups {
+                for row in *group {
+                    let bnd_label = match row.feature_id {
                         Some(fid) => format!("{} (#{fid})", row.name),
                         None => row.name.clone(),
                     };
-                    ui.strong(header);
-                    show_cut_fill_metrics(
-                        ui,
-                        &format!("vol_cf_row_{idx}"),
-                        &row.result,
-                        &state.project_settings.units,
-                    );
-                });
+                    ui.label(bnd_label);
+                    ui.monospace(row.bench_label.as_deref().unwrap_or("-"));
+                    ui.monospace(format_opt_elev(row.min_z, units));
+                    ui.monospace(format_opt_elev(row.max_z, units));
+                    ui.monospace(units.format_volume(row.result.cut_volume_bcm));
+                    ui.monospace(units.format_volume(row.result.fill_volume_bcm));
+                    ui.monospace(units.format_volume_signed(row.result.net_volume_bcm));
+                    ui.monospace(units.format_area(row.result.cut_area_m2));
+                    ui.monospace(units.format_area(row.result.fill_area_m2));
+                    ui.monospace(units.format_area(row.result.covered_area_m2));
+                    ui.end_row();
+                }
+
+                if multi_boundary {
+                    if let Some(first) = group.first() {
+                        let sub = aggregate_cut_fill_rows(group);
+                        let bnd_label = match first.feature_id {
+                            Some(fid) => format!("{} (#{fid})", first.name),
+                            None => first.name.clone(),
+                        };
+                        ui.strong(bnd_label);
+                        ui.strong("Subtotal");
+                        ui.monospace("-");
+                        ui.monospace("-");
+                        ui.strong(units.format_volume(sub.cut_volume_bcm));
+                        ui.strong(units.format_volume(sub.fill_volume_bcm));
+                        ui.strong(units.format_volume_signed(sub.net_volume_bcm));
+                        ui.strong(units.format_area(sub.cut_area_m2));
+                        ui.strong(units.format_area(sub.fill_area_m2));
+                        ui.strong(units.format_area(sub.covered_area_m2));
+                        ui.end_row();
+                    }
+                }
             }
-            if disp.rows.len() > 1 {
-                ui.add_space(6.0);
-                egui::Frame::group(ui.style()).show(ui, |ui| {
-                    let has_overlap = match &disp.overlap_summary {
-                        Some(summary) => !summary.pairs.is_empty(),
-                        None => !disp.overlap_warnings.is_empty(),
-                    };
-                    let note = if !has_overlap {
-                        format!("Total (Sum of {} Polygons)", disp.rows.len())
-                    } else {
-                        format!(
-                            "Total (Arithmetic Sum of {} Polygons - includes overlap)",
-                            disp.rows.len()
-                        )
-                    };
-                    ui.strong(note);
-                    show_cut_fill_metrics(
-                        ui,
-                        "vol_cf_total",
-                        &disp.result,
-                        &state.project_settings.units,
-                    );
-                });
-            }
-        } else {
-            show_cut_fill_metrics(
-                ui,
-                "vol_cut_fill_result",
-                &disp.result,
-                &state.project_settings.units,
-            );
-        }
-    }
+
+            ui.strong("TOTAL");
+            ui.strong("-");
+            ui.monospace("-");
+            ui.monospace("-");
+            ui.strong(units.format_volume(total.cut_volume_bcm));
+            ui.strong(units.format_volume(total.fill_volume_bcm));
+            ui.strong(units.format_volume_signed(total.net_volume_bcm));
+            ui.strong(units.format_area(total.cut_area_m2));
+            ui.strong(units.format_area(total.fill_area_m2));
+            ui.strong(units.format_area(total.covered_area_m2));
+            ui.end_row();
+        });
 }
 
 fn show_cut_fill_metrics(
@@ -630,197 +782,211 @@ fn show_cut_fill_metrics(
     }
 }
 
-fn show_multi_seam_tab(ui: &mut egui::Ui, state: &mut AppState, surf_options: &[(String, String)]) {
-    Grid::new("vol_sr_inputs")
-        .num_columns(2)
-        .spacing([8.0, 6.0])
-        .show(ui, |ui| {
-            ui.label("Topo Surface:");
-            option_combo(
-                ui,
-                "sr_topo_combo",
-                &mut state.volume.sr_topo_id,
-                surf_options,
-                "(Select)",
-            );
-            ui.end_row();
+fn show_multi_seam_results(ui: &mut egui::Ui, state: &AppState) {
+    let Some(ref disp) = state.volume.last_multi_seam else {
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new(
+                "No Multi-Seam SR results yet. Click 'Setup...' to configure surfaces/seams and run a calculation.",
+            )
+            .weak(),
+        );
+        return;
+    };
 
-            ui.label("Pit Base Surface:");
-            option_combo(
-                ui,
-                "sr_base_combo",
-                &mut state.volume.sr_pit_base_id,
-                surf_options,
-                "(Select)",
-            );
-            ui.end_row();
-        });
+    let units = &state.project_settings.units;
+    ui.strong(format!(
+        "Multi-Seam SR: {} -> {} ({:.1} ms)",
+        disp.topo_name, disp.pit_base_name, disp.elapsed_ms
+    ));
+    show_overlap_warnings(ui, &disp.overlap_warnings);
 
-    show_boundary_calc_section(ui, state, VolumeCalcTab::MultiSeamSr);
+    let has_elevation = disp.rows.iter().any(|r| r.bench_label.is_some());
+    if has_elevation {
+        ui.add_space(4.0);
+        show_multi_seam_elevation_flat_table(ui, &disp.rows, &disp.result, units);
+        return;
+    }
 
-    ui.add_space(6.0);
-    ui.horizontal(|ui| {
-        ui.strong("Coal Seams (Top -> Bottom):");
-        if ui.small_button("+ Add Seam").clicked() {
-            state.add_sr_seam_row();
-        }
-    });
+    let is_per_polygon =
+        disp.rows.len() > 1 || disp.rows.first().is_some_and(|r| r.feature_id.is_some());
 
-    let mut remove_idx: Option<usize> = None;
-    let mut move_up_idx: Option<usize> = None;
-    let mut move_down_idx: Option<usize> = None;
-    let seam_len = state.volume.sr_seams.len();
-
-    for (idx, row) in state.volume.sr_seams.iter_mut().enumerate() {
-        egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(format!("#{}:", idx + 1));
-                ui.add(egui::TextEdit::singleline(&mut row.name).desired_width(92.0));
-                if idx > 0 && ui.small_button("^").clicked() {
-                    move_up_idx = Some(idx);
-                }
-                if idx + 1 < seam_len && ui.small_button("v").clicked() {
-                    move_down_idx = Some(idx);
-                }
-                if ui.small_button("x").clicked() {
-                    remove_idx = Some(idx);
-                }
+    if is_per_polygon {
+        for (idx, row) in disp.rows.iter().enumerate() {
+            ui.add_space(4.0);
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                let header = match row.feature_id {
+                    Some(fid) => format!("{} (#{fid})", row.name),
+                    None => row.name.clone(),
+                };
+                ui.strong(header);
+                show_multi_seam_metrics(ui, &format!("sr_row_{idx}"), &row.result, units);
             });
-
-            Grid::new(format!("sr_seam_grid_{idx}"))
-                .num_columns(2)
-                .spacing([6.0, 4.0])
-                .show(ui, |ui| {
-                    ui.label("Roof:");
-                    option_combo(
-                        ui,
-                        &format!("sr_roof_{idx}"),
-                        &mut row.roof_layer_id,
-                        surf_options,
-                        "(Select)",
-                    );
-                    ui.end_row();
-
-                    ui.label("Floor:");
-                    option_combo(
-                        ui,
-                        &format!("sr_floor_{idx}"),
-                        &mut row.floor_layer_id,
-                        surf_options,
-                        "(Select)",
-                    );
-                    ui.end_row();
-                });
-
-            ui.horizontal_wrapped(|ui| {
-                ui.label("SG:");
-                ui.add(
-                    egui::DragValue::new(&mut row.sg)
-                        .speed(0.01)
-                        .range(0.1..=5.0)
-                        .suffix(" t/m3"),
-                );
-                ui.label("Rec:");
-                ui.add(
-                    egui::DragValue::new(&mut row.recovery)
-                        .speed(0.01)
-                        .range(0.01..=1.0),
-                );
-                ui.label("CoT:");
-                let mut cot_disp = state.project_settings.units.length_from_m(row.cot_m);
-                let lu = state.project_settings.units.length.symbol();
-                if ui
-                    .add(
-                        egui::DragValue::new(&mut cot_disp)
-                            .speed(0.05)
-                            .range(0.0..=500.0)
-                            .suffix(format!(" {lu}")),
+        }
+        if disp.rows.len() > 1 {
+            ui.add_space(6.0);
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                let note = if disp.overlap_warnings.is_empty() {
+                    format!("Total (Sum of {} Polygons)", disp.rows.len())
+                } else {
+                    format!(
+                        "Total (Arithmetic Sum of {} Polygons - includes overlap)",
+                        disp.rows.len()
                     )
-                    .changed()
-                {
-                    row.cot_m = state.project_settings.units.length_to_m(cot_disp).max(0.0);
-                }
+                };
+                ui.strong(note);
+                show_multi_seam_metrics(ui, "sr_total", &disp.result, units);
             });
-        });
-    }
-
-    if let Some(i) = move_up_idx {
-        state.volume.sr_seams.swap(i - 1, i);
-    }
-    if let Some(i) = move_down_idx {
-        state.volume.sr_seams.swap(i, i + 1);
-    }
-    if let Some(i) = remove_idx {
-        if i < state.volume.sr_seams.len() {
-            state.volume.sr_seams.remove(i);
         }
+    } else {
+        show_multi_seam_metrics(ui, "vol_sr_summary", &disp.result, units);
     }
+}
 
-    ui.add_space(6.0);
-    let busy = state.worker.is_busy();
-    if ui
-        .add_enabled(!busy, egui::Button::new("Compute Multi-Seam SR"))
-        .clicked()
-    {
-        if let Err(err) = state.dispatch_multi_seam_sr() {
-            state.last_error = Some(err.to_string());
+fn show_multi_seam_elevation_flat_table(
+    ui: &mut egui::Ui,
+    rows: &[MultiSeamRowResult],
+    total: &MultiSeamGeomResult,
+    units: &UnitSettings,
+) {
+    let mut groups: Vec<&[MultiSeamRowResult]> = Vec::new();
+    let mut start = 0;
+    while start < rows.len() {
+        let key = (rows[start].feature_id, rows[start].name.as_str());
+        let mut end = start + 1;
+        while end < rows.len() && (rows[end].feature_id, rows[end].name.as_str()) == key {
+            end += 1;
         }
+        groups.push(&rows[start..end]);
+        start = end;
     }
+    let multi_boundary = groups.len() > 1;
 
-    if let Some(ref disp) = state.volume.last_multi_seam {
-        ui.separator();
-        ui.strong(format!(
-            "Multi-Seam SR: {} -> {} ({:.1} ms)",
-            disp.topo_name, disp.pit_base_name, disp.elapsed_ms
-        ));
-        show_overlap_warnings(ui, &disp.overlap_warnings);
+    Grid::new("vol_sr_elev_flat_table")
+        .num_columns(9)
+        .striped(true)
+        .spacing([10.0, 4.0])
+        .show(ui, |ui| {
+            ui.strong("Boundary");
+            ui.strong("Bench");
+            ui.strong("Min Z");
+            ui.strong("Max Z");
+            ui.strong("Excavation");
+            ui.strong("Coal Vol");
+            ui.strong("Coal Ton");
+            ui.strong("Waste");
+            ui.strong("SR");
+            ui.end_row();
 
-        let is_per_polygon =
-            disp.rows.len() > 1 || disp.rows.first().is_some_and(|r| r.feature_id.is_some());
-
-        if is_per_polygon {
-            for (idx, row) in disp.rows.iter().enumerate() {
-                ui.add_space(4.0);
-                egui::Frame::group(ui.style()).show(ui, |ui| {
-                    let header = match row.feature_id {
+            for group in &groups {
+                for row in *group {
+                    let bnd_label = match row.feature_id {
                         Some(fid) => format!("{} (#{fid})", row.name),
                         None => row.name.clone(),
                     };
-                    ui.strong(header);
-                    show_multi_seam_metrics(
-                        ui,
-                        &format!("sr_row_{idx}"),
-                        &row.result,
-                        &state.project_settings.units,
-                    );
-                });
+                    let r = &row.result;
+                    ui.label(bnd_label);
+                    ui.monospace(row.bench_label.as_deref().unwrap_or("-"));
+                    ui.monospace(format_opt_elev(row.min_z, units));
+                    ui.monospace(format_opt_elev(row.max_z, units));
+                    ui.monospace(units.format_volume(r.total_excavation_bcm));
+                    ui.monospace(units.format_volume(r.total_coal_bcm));
+                    ui.monospace(units.format_mass(r.total_coal_ton));
+                    ui.monospace(units.format_volume(r.waste_bcm));
+                    ui.monospace(units.format_sr(r.stripping_ratio));
+                    ui.end_row();
+                }
+
+                if multi_boundary {
+                    if let Some(first) = group.first() {
+                        let sub = aggregate_multi_seam_rows(group);
+                        let bnd_label = match first.feature_id {
+                            Some(fid) => format!("{} (#{fid})", first.name),
+                            None => first.name.clone(),
+                        };
+                        ui.strong(bnd_label);
+                        ui.strong("Subtotal");
+                        ui.monospace("-");
+                        ui.monospace("-");
+                        ui.strong(units.format_volume(sub.total_excavation_bcm));
+                        ui.strong(units.format_volume(sub.total_coal_bcm));
+                        ui.strong(units.format_mass(sub.total_coal_ton));
+                        ui.strong(units.format_volume(sub.waste_bcm));
+                        ui.strong(units.format_sr(sub.stripping_ratio));
+                        ui.end_row();
+                    }
+                }
             }
-            if disp.rows.len() > 1 {
-                ui.add_space(6.0);
-                egui::Frame::group(ui.style()).show(ui, |ui| {
-                    let note = if disp.overlap_warnings.is_empty() {
-                        format!("Total (Sum of {} Polygons)", disp.rows.len())
-                    } else {
-                        format!(
-                            "Total (Arithmetic Sum of {} Polygons - includes overlap)",
-                            disp.rows.len()
-                        )
+
+            ui.strong("TOTAL");
+            ui.strong("-");
+            ui.monospace("-");
+            ui.monospace("-");
+            ui.strong(units.format_volume(total.total_excavation_bcm));
+            ui.strong(units.format_volume(total.total_coal_bcm));
+            ui.strong(units.format_mass(total.total_coal_ton));
+            ui.strong(units.format_volume(total.waste_bcm));
+            ui.strong(units.format_sr(total.stripping_ratio));
+            ui.end_row();
+        });
+
+    let any_seams = rows.iter().any(|r| !r.result.seams.is_empty());
+    if any_seams {
+        ui.add_space(8.0);
+        ui.strong("Per-Seam Breakdown:");
+        Grid::new("vol_sr_elev_seam_flat_table")
+            .num_columns(7)
+            .striped(true)
+            .spacing([10.0, 4.0])
+            .show(ui, |ui| {
+                ui.strong("Boundary");
+                ui.strong("Bench");
+                ui.strong("Seam");
+                ui.strong("Coal Vol");
+                ui.strong("Coal Ton");
+                ui.strong("Below CoT");
+                ui.strong("Uncovered Area");
+                ui.end_row();
+
+                for row in rows {
+                    let bnd_label = match row.feature_id {
+                        Some(fid) => format!("{} (#{fid})", row.name),
+                        None => row.name.clone(),
                     };
-                    ui.strong(note);
-                    show_multi_seam_metrics(
-                        ui,
-                        "sr_total",
-                        &disp.result,
-                        &state.project_settings.units,
-                    );
-                });
-            }
-        } else {
-            show_multi_seam_metrics(
-                ui,
-                "vol_sr_summary",
-                &disp.result,
-                &state.project_settings.units,
+                    let bench_label = row.bench_label.as_deref().unwrap_or("-");
+                    for s in &row.result.seams {
+                        ui.label(&bnd_label);
+                        ui.monospace(bench_label);
+                        ui.label(&s.name);
+                        ui.monospace(units.format_volume(s.coal_volume_bcm));
+                        ui.monospace(units.format_mass(s.coal_tonnage_mt));
+                        ui.monospace(units.format_volume(s.below_cot_volume_bcm));
+                        ui.monospace(units.format_area(s.seam_uncovered_area_m2));
+                        ui.end_row();
+                    }
+                }
+            });
+    }
+
+    if !total.warnings.is_empty() {
+        ui.add_space(6.0);
+        ui.strong("Engineering Warnings:");
+        for w in &total.warnings {
+            let (tag, color) = match w.severity {
+                SeamWarningSeverity::HardWarning => {
+                    ("[HARD WARNING]", Color32::from_rgb(245, 105, 105))
+                }
+                SeamWarningSeverity::Warning => ("[WARNING]", Color32::from_rgb(242, 195, 78)),
+            };
+            ui.label(
+                RichText::new(format!(
+                    "{tag} {} ({}): {} (area {})",
+                    w.code,
+                    w.seam_name,
+                    w.message,
+                    units.format_area(w.affected_area_m2)
+                ))
+                .color(color),
             );
         }
     }
@@ -943,111 +1109,61 @@ fn show_multi_seam_metrics(
     }
 }
 
-fn show_overdig_tab(ui: &mut egui::Ui, state: &mut AppState, surf_options: &[(String, String)]) {
-    Grid::new("vol_overdig_inputs")
-        .num_columns(2)
-        .spacing([8.0, 6.0])
-        .show(ui, |ui| {
-            ui.label("Actual Surface:");
-            option_combo(
-                ui,
-                "od_actual_combo",
-                &mut state.volume.overdig_actual_id,
-                surf_options,
-                "(Select)",
-            );
-            ui.end_row();
+fn show_overdig_results(ui: &mut egui::Ui, state: &AppState) {
+    let Some(ref disp) = state.volume.last_overdig else {
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new(
+                "No Overdig/Underdig results yet. Click 'Setup...' to configure surfaces and run a calculation.",
+            )
+            .weak(),
+        );
+        return;
+    };
 
-            ui.label("Design Surface:");
-            option_combo(
-                ui,
-                "od_design_combo",
-                &mut state.volume.overdig_design_id,
-                surf_options,
-                "(Select)",
-            );
-            ui.end_row();
+    let units = &state.project_settings.units;
+    ui.strong(format!(
+        "Overdig/Underdig: {} vs {} (+/-{}, {:.1} ms)",
+        disp.actual_name,
+        disp.design_name,
+        units.format_length(disp.result.tolerance_m),
+        disp.elapsed_ms
+    ));
+    ui.small("Convention: dZ = Z_actual - Z_design (negative = Overdig, positive = Underdig)");
+    show_overlap_warnings(ui, &disp.overlap_warnings);
 
-            ui.label("Tolerance (+/-tau):");
-            let mut tol_disp = state
-                .project_settings
-                .units
-                .length_from_m(state.volume.overdig_tolerance_m);
-            let lu = state.project_settings.units.length.symbol();
-            if ui
-                .add(
-                    egui::DragValue::new(&mut tol_disp)
-                        .speed(0.01)
-                        .range(0.0..=200.0)
-                        .suffix(format!(" {lu}")),
-                )
-                .changed()
-            {
-                state.volume.overdig_tolerance_m =
-                    state.project_settings.units.length_to_m(tol_disp).max(0.0);
-            }
-            ui.end_row();
-        });
+    let is_per_polygon =
+        disp.rows.len() > 1 || disp.rows.first().is_some_and(|r| r.feature_id.is_some());
 
-    show_boundary_calc_section(ui, state, VolumeCalcTab::Overdig);
-
-    ui.add_space(6.0);
-    let busy = state.worker.is_busy();
-    if ui
-        .add_enabled(!busy, egui::Button::new("Compute Overdig / Underdig"))
-        .clicked()
-    {
-        if let Err(err) = state.dispatch_overdig() {
-            state.last_error = Some(err.to_string());
+    if is_per_polygon {
+        for (idx, row) in disp.rows.iter().enumerate() {
+            ui.add_space(4.0);
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                let header = match row.feature_id {
+                    Some(fid) => format!("{} (#{fid})", row.name),
+                    None => row.name.clone(),
+                };
+                ui.strong(header);
+                show_overdig_metrics(ui, &format!("vol_od_row_{idx}"), &row.result, units);
+            });
         }
-    }
-
-    if let Some(ref disp) = state.volume.last_overdig {
-        let units = &state.project_settings.units;
-        ui.separator();
-        ui.strong(format!(
-            "Overdig/Underdig: {} vs {} (+/-{}, {:.1} ms)",
-            disp.actual_name,
-            disp.design_name,
-            units.format_length(disp.result.tolerance_m),
-            disp.elapsed_ms
-        ));
-        ui.small("Convention: dZ = Z_actual - Z_design (negative = Overdig, positive = Underdig)");
-        show_overlap_warnings(ui, &disp.overlap_warnings);
-
-        let is_per_polygon =
-            disp.rows.len() > 1 || disp.rows.first().is_some_and(|r| r.feature_id.is_some());
-
-        if is_per_polygon {
-            for (idx, row) in disp.rows.iter().enumerate() {
-                ui.add_space(4.0);
-                egui::Frame::group(ui.style()).show(ui, |ui| {
-                    let header = match row.feature_id {
-                        Some(fid) => format!("{} (#{fid})", row.name),
-                        None => row.name.clone(),
-                    };
-                    ui.strong(header);
-                    show_overdig_metrics(ui, &format!("vol_od_row_{idx}"), &row.result, units);
-                });
-            }
-            if disp.rows.len() > 1 {
-                ui.add_space(6.0);
-                egui::Frame::group(ui.style()).show(ui, |ui| {
-                    let note = if disp.overlap_warnings.is_empty() {
-                        format!("Total (Sum of {} Polygons)", disp.rows.len())
-                    } else {
-                        format!(
-                            "Total (Arithmetic Sum of {} Polygons - includes overlap)",
-                            disp.rows.len()
-                        )
-                    };
-                    ui.strong(note);
-                    show_overdig_metrics(ui, "vol_od_total", &disp.result, units);
-                });
-            }
-        } else {
-            show_overdig_metrics(ui, "vol_overdig_result", &disp.result, units);
+        if disp.rows.len() > 1 {
+            ui.add_space(6.0);
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                let note = if disp.overlap_warnings.is_empty() {
+                    format!("Total (Sum of {} Polygons)", disp.rows.len())
+                } else {
+                    format!(
+                        "Total (Arithmetic Sum of {} Polygons - includes overlap)",
+                        disp.rows.len()
+                    )
+                };
+                ui.strong(note);
+                show_overdig_metrics(ui, "vol_od_total", &disp.result, units);
+            });
         }
+    } else {
+        show_overdig_metrics(ui, "vol_overdig_result", &disp.result, units);
     }
 }
 
