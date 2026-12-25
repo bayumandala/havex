@@ -1502,6 +1502,18 @@ impl AppState {
                         ));
                     }
                 }
+                if !m.vertex_angles.is_empty() {
+                    lines.push("Interior Angles :".to_string());
+                    for va in &m.vertex_angles {
+                        let a2 = va
+                            .angle_2d_deg
+                            .map_or_else(|| "-".to_string(), |a| format!("{a:.2}°"));
+                        let a3 = va
+                            .angle_3d_deg
+                            .map_or_else(|| "-".to_string(), |a| format!("{a:.2}°"));
+                        lines.push(format!("  V{:<2} 2D={a2} | 3D={a3}", va.vertex_index + 1));
+                    }
+                }
             }
         }
 
@@ -1657,6 +1669,36 @@ impl AppState {
                             "Grade_pct",
                         ],
                         rows: seg_rows,
+                    });
+                }
+                if !poly.vertex_angles.is_empty() {
+                    let angle_rows: Vec<Vec<String>> = poly
+                        .vertex_angles
+                        .iter()
+                        .map(|va| {
+                            vec![
+                                format!("V{}", va.vertex_index + 1),
+                                format!("{:.6}", va.position.x),
+                                format!("{:.6}", va.position.y),
+                                format!("{:.6}", va.position.z),
+                                va.angle_2d_deg
+                                    .map_or_else(String::new, |a| format!("{a:.4}")),
+                                va.angle_3d_deg
+                                    .map_or_else(String::new, |a| format!("{a:.4}")),
+                            ]
+                        })
+                        .collect();
+                    sections.push(AnalyseCsvSection {
+                        title: "Interior Angles",
+                        headers: &[
+                            "Vertex",
+                            "Easting_m",
+                            "Northing_m",
+                            "Elevation_m",
+                            "Angle2D_deg",
+                            "Angle3D_deg",
+                        ],
+                        rows: angle_rows,
                     });
                 }
             }

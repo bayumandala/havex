@@ -296,6 +296,73 @@ pub fn show_analyse_panel(ui: &mut egui::Ui, state: &mut AppState) -> AnalysePan
                                     });
                             });
                     }
+
+                    // 2b. Interior Angles table (when >= 2 segments / >= 3 vertices)
+                    if !poly.vertex_angles.is_empty() {
+                        ui.add_space(4.0);
+                        egui::CollapsingHeader::new(format!(
+                            "Interior Angles ({})",
+                            poly.vertex_angles.len()
+                        ))
+                        .default_open(true)
+                        .show(ui, |ui| {
+                            if ui.small_button("Copy Angles").clicked() {
+                                let mut lines = vec![
+                                    "Vertex\t2D Angle (°)\t3D Angle (°)".to_string(),
+                                ];
+                                for va in &poly.vertex_angles {
+                                    let a2 = va
+                                        .angle_2d_deg
+                                        .map_or_else(|| "-".to_string(), |a| format!("{a:.2}°"));
+                                    let a3 = va
+                                        .angle_3d_deg
+                                        .map_or_else(|| "-".to_string(), |a| format!("{a:.2}°"));
+                                    lines.push(format!("V{}\t{a2}\t{a3}", va.vertex_index + 1));
+                                }
+                                ui.ctx().copy_text(lines.join("\n"));
+                            }
+
+                            egui::Grid::new("havex_analyse_angles_grid")
+                                .num_columns(4)
+                                .striped(true)
+                                .spacing([8.0, 2.0])
+                                .show(ui, |ui| {
+                                    for hdr in ["Vertex", "2D Angle", "3D Angle", ""] {
+                                        ui.label(
+                                            RichText::new(hdr)
+                                                .font(theme::font_ui_medium(theme::SIZE_MICRO))
+                                                .color(theme::TEXT_SECONDARY),
+                                        );
+                                    }
+                                    ui.end_row();
+
+                                    let mono = theme::font_mono(theme::SIZE_MICRO);
+                                    for va in &poly.vertex_angles {
+                                        let a2 = va.angle_2d_deg.map_or_else(
+                                            || "-".to_string(),
+                                            |a| format!("{a:.2}°"),
+                                        );
+                                        let a3 = va.angle_3d_deg.map_or_else(
+                                            || "-".to_string(),
+                                            |a| format!("{a:.2}°"),
+                                        );
+                                        ui.label(
+                                            RichText::new(format!("V{}", va.vertex_index + 1))
+                                                .font(mono.clone()),
+                                        );
+                                        ui.label(RichText::new(&a2).font(mono.clone()));
+                                        ui.label(RichText::new(&a3).font(mono.clone()));
+                                        if ui.small_button("Copy").clicked() {
+                                            ui.ctx().copy_text(format!(
+                                                "V{}\t{a2}\t{a3}",
+                                                va.vertex_index + 1
+                                            ));
+                                        }
+                                        ui.end_row();
+                                    }
+                                });
+                        });
+                    }
                 }
             }
 

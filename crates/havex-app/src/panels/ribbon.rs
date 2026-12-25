@@ -26,6 +26,7 @@ const COL_CAPTION: Color32 = Color32::from_rgb(156, 163, 175);
 const COL_HOVER_BG: Color32 = Color32::from_rgb(60, 65, 75);
 const COL_ACTIVE_BG: Color32 = Color32::from_rgb(48, 92, 138);
 const COL_ACTIVE_STROKE: Color32 = Color32::from_rgb(92, 156, 224);
+const COL_INPUT_BG: Color32 = Color32::from_rgb(30, 33, 38);
 
 /// Actions emitted by the Ribbon UI to be executed by `HavexApp` (file dialogs, dock focus, exports).
 #[derive(Debug, Default)]
@@ -69,10 +70,22 @@ pub enum RibbonIcon {
     Bookmark,
     XyzAxis,
     Annotation,
+    Vertices,
     CycleBackground,
     EvictVram,
     BuildTin,
     VolumeSr,
+    SnapSurface,
+    SnapVertex,
+    SnapSegment,
+    MeasureP2p,
+    MeasurePolyline,
+    ClosedLoop,
+    SwapPoints,
+    ClearMeasure,
+    AnalysePanel,
+    ElementDetails,
+    ElementStatistics,
 }
 
 /// Render the complete top Ribbon (Tab Bar + Collapsible Command Strip + Active Job Bar).
@@ -505,6 +518,15 @@ fn show_home_tab_groups(
                 ) {
                     state.show_annotations = !state.show_annotations;
                 }
+
+                if ribbon_icon_only_button(
+                    ui,
+                    RibbonIcon::Vertices,
+                    state.show_vertices,
+                    "Vertices (V): show vertices clearly on all visible elements",
+                ) {
+                    state.toggle_vertices();
+                }
             });
 
             ui.horizontal(|ui| {
@@ -559,7 +581,71 @@ fn show_home_tab_groups(
 
     ribbon_divider(ui);
 
-    // 5. SLICING
+    // 5. SNAP (global viewport picking/snapping controls)
+    ribbon_group(ui, "Snap", |ui| {
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            if flat_icon_toggle_button(
+                ui,
+                RibbonIcon::SnapSurface,
+                "Surface",
+                state.analyse.snap_surface,
+                "Snap left-click to visible TIN surfaces (default ON)",
+            ) {
+                state.analyse.snap_surface = !state.analyse.snap_surface;
+                state.analyse.clear_hover();
+            }
+            if flat_icon_toggle_button(
+                ui,
+                RibbonIcon::SnapVertex,
+                "Vertex",
+                state.analyse.snap_vertex,
+                "Snap left-click to nearest vertex (hotkey S always forces Vertex)",
+            ) {
+                state.analyse.snap_vertex = !state.analyse.snap_vertex;
+                state.analyse.clear_hover();
+            }
+            if flat_icon_toggle_button(
+                ui,
+                RibbonIcon::SnapSegment,
+                "Segment",
+                state.analyse.snap_segment,
+                "Snap left-click to nearest segment with interpolated Z (hotkey E always forces Segment)",
+            ) {
+                state.analyse.snap_segment = !state.analyse.snap_segment;
+                state.analyse.clear_hover();
+            }
+        });
+
+        ui.vertical(|ui| {
+            ui.add_space(9.0);
+            ui.spacing_mut().item_spacing.y = 4.0;
+            ui.label(RichText::new("Radius").size(11.0).color(COL_CAPTION));
+            let mut radius = state.analyse.snap_radius_px;
+            let drag = ribbon_input_scope(ui, |ui| {
+                ui.add_sized(
+                    [62.0, 20.0],
+                    egui::DragValue::new(&mut radius)
+                        .range(crate::state::MIN_SNAP_RADIUS_PX..=crate::state::MAX_SNAP_RADIUS_PX)
+                        .speed(0.5)
+                        .max_decimals(1)
+                        .suffix(" px"),
+                )
+                .on_hover_text("Screen-space snap search radius in pixels")
+            });
+            if drag.changed() {
+                state.analyse.snap_radius_px = radius.clamp(
+                    crate::state::MIN_SNAP_RADIUS_PX,
+                    crate::state::MAX_SNAP_RADIUS_PX,
+                );
+                state.analyse.clear_hover();
+            }
+        });
+    });
+
+    ribbon_divider(ui);
+
+    // 6. SLICING
     ribbon_group(ui, "Slicing", |ui| {
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
@@ -800,148 +886,100 @@ fn show_home_tab_groups(
 fn show_analyse_tab_groups(ui: &mut egui::Ui, state: &mut AppState, action: &mut RibbonAction) {
     // 1. MEASURE
     ribbon_group(ui, "Measure", |ui| {
+        let p2p_active = state.interaction_mode == InteractionMode::Measure3D;
+        if ribbon_large_button_w(
+            ui,
+            RibbonIcon::MeasureP2p,
+            "Point-to-\nPoint",
+            56.0,
+            p2p_active,
+            true,
+            "Measure 3D Point-to-Point distance, bearing & grade (S: vertex, E: segment)",
+        )
+        .clicked()
+        {
+            state.interaction_mode = if p2p_active {
+                InteractionMode::Navigate
+            } else {
+                InteractionMode::Measure3D
+            };
+            if state.interaction_mode == InteractionMode::Navigate {
+                state.analyse.clear_hover();
+            }
+        }
+
+        let poly_active = state.interaction_mode == InteractionMode::MeasurePolyline;
+        if ribbon_large_button_w(
+            ui,
+            RibbonIcon::MeasurePolyline,
+            "Polyline\n/ Area",
+            56.0,
+            poly_active,
+            true,
+            "Measure multi-point Polyline & Area (Enter: finish, Backspace: undo, Esc: cancel)",
+        )
+        .clicked()
+        {
+            state.interaction_mode = if poly_active {
+                InteractionMode::Navigate
+            } else {
+                InteractionMode::MeasurePolyline
+            };
+            if state.interaction_mode == InteractionMode::Navigate {
+                state.analyse.clear_hover();
+            }
+        }
+
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 3.0;
-                let p2p_active = state.interaction_mode == InteractionMode::Measure3D;
-                if flat_toggle_button(
-                    ui,
-                    "Point-to-Point",
-                    p2p_active,
-                    "Measure 3D Point-to-Point distance, bearing & grade (S: vertex, E: segment)",
-                ) {
-                    state.interaction_mode = if p2p_active {
-                        InteractionMode::Navigate
-                    } else {
-                        InteractionMode::Measure3D
-                    };
-                    if state.interaction_mode == InteractionMode::Navigate {
-                        state.analyse.clear_hover();
-                    }
-                }
-                let poly_active = state.interaction_mode == InteractionMode::MeasurePolyline;
-                if flat_toggle_button(
-                    ui,
-                    "Polyline / Area",
-                    poly_active,
-                    "Measure multi-point Polyline & Area (Enter: finish, Backspace: undo, Esc: cancel)",
-                ) {
-                    state.interaction_mode = if poly_active {
-                        InteractionMode::Navigate
-                    } else {
-                        InteractionMode::MeasurePolyline
-                    };
-                    if state.interaction_mode == InteractionMode::Navigate {
-                        state.analyse.clear_hover();
-                    }
-                }
-            });
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                let mut closed = state.analyse.polyline_closed;
-                if ui
-                    .checkbox(&mut closed, RichText::new("Closed").size(11.0))
-                    .on_hover_text("Close polyline automatically to compute plan area & perimeter")
-                    .changed()
-                {
-                    state.set_analyse_polyline_closed(closed);
-                }
-                let can_swap = state.measure_start.is_some() && state.measure_end.is_some();
-                if flat_small_button(
-                    ui,
-                    "Swap P1/P2",
-                    can_swap,
-                    "Swap P1 and P2 and recompute Point-to-Point metrics",
-                ) {
-                    state.swap_measure_p1_p2();
-                }
-                let has_any = state.measure_start.is_some()
-                    || state.measure_result.is_some()
-                    || state.analyse.has_any_points();
-                if flat_small_button(
-                    ui,
-                    "Clear",
-                    has_any,
-                    "Clear active Point-to-Point / Polyline measurement",
-                ) {
-                    state.clear_measurement();
-                }
-            });
+            let closed = state.analyse.polyline_closed;
+            if flat_icon_toggle_button(
+                ui,
+                RibbonIcon::ClosedLoop,
+                "Closed",
+                closed,
+                "Close polyline automatically to compute plan area & perimeter",
+            ) {
+                state.set_analyse_polyline_closed(!closed);
+            }
+            let can_swap = state.measure_start.is_some() && state.measure_end.is_some();
+            if flat_icon_small_button(
+                ui,
+                RibbonIcon::SwapPoints,
+                "Swap P1/P2",
+                can_swap,
+                "Swap P1 and P2 and recompute Point-to-Point metrics",
+            ) {
+                state.swap_measure_p1_p2();
+            }
+            let has_any = state.measure_start.is_some()
+                || state.measure_result.is_some()
+                || state.analyse.has_any_points();
+            if flat_icon_small_button(
+                ui,
+                RibbonIcon::ClearMeasure,
+                "Clear",
+                has_any,
+                "Clear active Point-to-Point / Polyline measurement",
+            ) {
+                state.clear_measurement();
+            }
         });
     });
 
     ribbon_divider(ui);
 
-    // 2. SNAP
-    ribbon_group(ui, "Snap", |ui| {
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 2.0;
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 3.0;
-                if flat_toggle_button(
-                    ui,
-                    "Surface",
-                    state.analyse.snap_surface,
-                    "Snap left-click to visible TIN surfaces (default ON)",
-                ) {
-                    state.analyse.snap_surface = !state.analyse.snap_surface;
-                    state.analyse.clear_hover();
-                }
-                if flat_toggle_button(
-                    ui,
-                    "Vertex",
-                    state.analyse.snap_vertex,
-                    "Snap left-click to nearest vertex (hotkey S always forces Vertex)",
-                ) {
-                    state.analyse.snap_vertex = !state.analyse.snap_vertex;
-                    state.analyse.clear_hover();
-                }
-                if flat_toggle_button(
-                    ui,
-                    "Segment",
-                    state.analyse.snap_segment,
-                    "Snap left-click to nearest segment with interpolated Z (hotkey E always forces Segment)",
-                ) {
-                    state.analyse.snap_segment = !state.analyse.snap_segment;
-                    state.analyse.clear_hover();
-                }
-            });
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                ui.label(RichText::new("Radius").size(11.0).color(COL_CAPTION));
-                let mut radius = state.analyse.snap_radius_px;
-                let drag = ui
-                    .add(
-                        egui::DragValue::new(&mut radius)
-                            .range(
-                                crate::state::MIN_SNAP_RADIUS_PX..=crate::state::MAX_SNAP_RADIUS_PX,
-                            )
-                            .speed(0.5)
-                            .max_decimals(1)
-                            .suffix(" px"),
-                    )
-                    .on_hover_text("Screen-space snap search radius in pixels");
-                if drag.changed() {
-                    state.analyse.snap_radius_px = radius.clamp(
-                        crate::state::MIN_SNAP_RADIUS_PX,
-                        crate::state::MAX_SNAP_RADIUS_PX,
-                    );
-                    state.analyse.clear_hover();
-                }
-            });
-        });
-    });
-
-    ribbon_divider(ui);
-
-    // 3. PROFILE
+    // 2. PROFILE
     ribbon_group(ui, "Profile", |ui| {
         ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.add_space(6.0);
+            ui.spacing_mut().item_spacing.y = 6.0;
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                ui.label(RichText::new("Surface").size(11.0).color(COL_CAPTION));
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.add_sized(
+                    [44.0, 20.0],
+                    egui::Label::new(RichText::new("Surface").size(11.0).color(COL_CAPTION)),
+                );
                 let selected_label = match state.analyse.profile_surface_id.as_deref() {
                     Some(sel_id) => state
                         .surfaces
@@ -955,65 +993,129 @@ fn show_analyse_tab_groups(ui: &mut egui::Ui, state: &mut AppState, action: &mut
                 };
                 let mut next_selection = state.analyse.profile_surface_id.clone();
                 let mut changed = false;
-                egui::ComboBox::from_id_salt("havex_analyse_profile_surface")
-                    .width(135.0)
-                    .selected_text(RichText::new(selected_label).size(11.0))
-                    .show_ui(ui, |ui| {
-                        if ui
-                            .selectable_label(
-                                next_selection.is_none(),
-                                "Auto (First Hit / Visible)",
-                            )
-                            .clicked()
-                        {
-                            next_selection = None;
-                            changed = true;
-                        }
-                        for surf in &state.surfaces {
-                            let is_sel = next_selection.as_deref() == Some(surf.id.as_str());
-                            let label = if surf.is_cold() {
-                                format!("{} (Cold)", surf.name)
-                            } else {
-                                surf.name.clone()
-                            };
-                            if ui.selectable_label(is_sel, label).clicked() {
-                                next_selection = Some(surf.id.clone());
+                ribbon_input_scope(ui, |ui| {
+                    egui::ComboBox::from_id_salt("havex_analyse_profile_surface")
+                        .width(138.0)
+                        .selected_text(RichText::new(selected_label).size(11.0))
+                        .show_ui(ui, |ui| {
+                            if ui
+                                .selectable_label(
+                                    next_selection.is_none(),
+                                    "Auto (First Hit / Visible)",
+                                )
+                                .clicked()
+                            {
+                                next_selection = None;
                                 changed = true;
                             }
-                        }
-                    });
+                            for surf in &state.surfaces {
+                                let is_sel = next_selection.as_deref() == Some(surf.id.as_str());
+                                let label = if surf.is_cold() {
+                                    format!("{} (Cold)", surf.name)
+                                } else {
+                                    surf.name.clone()
+                                };
+                                if ui.selectable_label(is_sel, label).clicked() {
+                                    next_selection = Some(surf.id.clone());
+                                    changed = true;
+                                }
+                            }
+                        });
+                });
                 if changed {
                     state.set_analyse_profile_surface(next_selection);
                 }
             });
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                ui.label(RichText::new("Grade").size(11.0).color(COL_CAPTION));
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.add_sized(
+                    [44.0, 20.0],
+                    egui::Label::new(RichText::new("Grade").size(11.0).color(COL_CAPTION)),
+                );
                 let mut threshold = state.analyse.grade_threshold_percent;
-                let drag = ui
-                    .add(
+                let drag = ribbon_input_scope(ui, |ui| {
+                    ui.add_sized(
+                        [68.0, 20.0],
                         egui::DragValue::new(&mut threshold)
                             .range(0.0..=crate::state::MAX_GRADE_THRESHOLD_PERCENT)
                             .speed(0.5)
                             .max_decimals(1)
                             .suffix(" %"),
                     )
-                    .on_hover_text(
-                        "Grade exceedance threshold (%) along reference surface profile",
-                    );
+                    .on_hover_text("Grade exceedance threshold (%) along reference surface profile")
+                });
                 if drag.changed() {
                     state.set_analyse_grade_threshold(threshold);
                 }
-                if flat_small_button(
-                    ui,
-                    "Analyse Panel",
-                    true,
-                    "Open / focus Analyse results panel",
-                ) {
-                    action.focus_panel = Some(PanelTab::Analyse);
-                }
             });
         });
+
+        if ribbon_large_button_w(
+            ui,
+            RibbonIcon::AnalysePanel,
+            "Analyse\nPanel",
+            54.0,
+            false,
+            true,
+            "Open / focus Analyse results panel",
+        )
+        .clicked()
+        {
+            action.focus_panel = Some(PanelTab::Analyse);
+        }
+    });
+
+    ribbon_divider(ui);
+
+    // 3. INFORMATION (Element Details [D] + Element Statistics)
+    ribbon_group(ui, "Information", |ui| {
+        let details_active = state.interaction_mode == InteractionMode::InspectElementDetails;
+        if ribbon_large_button_w(
+            ui,
+            RibbonIcon::ElementDetails,
+            "Element\nDetails",
+            56.0,
+            details_active,
+            true,
+            "Element Details (D): click any element in 3D viewport to inspect vertices & attributes",
+        )
+        .clicked()
+        {
+            state.interaction_mode = if details_active {
+                InteractionMode::Navigate
+            } else {
+                InteractionMode::InspectElementDetails
+            };
+            if state.interaction_mode == InteractionMode::InspectElementDetails {
+                state.status_message =
+                    "Element Details active — click an element in Viewport 3D (Esc to exit)"
+                        .to_string();
+            }
+        }
+
+        let stats_active = state.interaction_mode == InteractionMode::InspectElementStatistics;
+        if ribbon_large_button_w(
+            ui,
+            RibbonIcon::ElementStatistics,
+            "Element\nStatistics",
+            60.0,
+            stats_active,
+            true,
+            "Element Statistics: click any element in 3D viewport to inspect min/max, lengths, polygon areas & duplicates",
+        )
+        .clicked()
+        {
+            state.interaction_mode = if stats_active {
+                InteractionMode::Navigate
+            } else {
+                InteractionMode::InspectElementStatistics
+            };
+            if state.interaction_mode == InteractionMode::InspectElementStatistics {
+                state.status_message =
+                    "Element Statistics active — click an element in Viewport 3D (Esc to exit)"
+                        .to_string();
+            }
+        }
     });
 }
 
@@ -1225,12 +1327,101 @@ fn apply_stable_ribbon_visuals(ui: &mut egui::Ui) {
     w.open.bg_stroke = Stroke::new(1.0, COL_ACTIVE_STROKE);
 }
 
+fn ribbon_input_scope<R>(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    ui.scope(|ui| {
+        let w = &mut ui.visuals_mut().widgets;
+        w.inactive.bg_fill = COL_INPUT_BG;
+        w.inactive.weak_bg_fill = COL_INPUT_BG;
+        w.inactive.bg_stroke = Stroke::new(1.0, COL_RIBBON_BORDER);
+        w.hovered.bg_fill = Color32::from_rgb(36, 40, 47);
+        w.hovered.weak_bg_fill = Color32::from_rgb(36, 40, 47);
+        w.hovered.bg_stroke = Stroke::new(1.0, COL_ACTIVE_STROKE);
+        add_contents(ui)
+    })
+    .inner
+}
+
 fn flat_small_button(ui: &mut egui::Ui, label: &str, enabled: bool, tooltip: &str) -> bool {
     paint_flat_label_button(ui, label, false, enabled, tooltip)
 }
 
 fn flat_toggle_button(ui: &mut egui::Ui, label: &str, selected: bool, tooltip: &str) -> bool {
     paint_flat_label_button(ui, label, selected, true, tooltip)
+}
+
+fn flat_icon_small_button(
+    ui: &mut egui::Ui,
+    icon: RibbonIcon,
+    label: &str,
+    enabled: bool,
+    tooltip: &str,
+) -> bool {
+    paint_flat_icon_label_button(ui, icon, label, false, enabled, tooltip)
+}
+
+fn flat_icon_toggle_button(
+    ui: &mut egui::Ui,
+    icon: RibbonIcon,
+    label: &str,
+    selected: bool,
+    tooltip: &str,
+) -> bool {
+    paint_flat_icon_label_button(ui, icon, label, selected, true, tooltip)
+}
+
+fn paint_flat_icon_label_button(
+    ui: &mut egui::Ui,
+    icon: RibbonIcon,
+    label: &str,
+    selected: bool,
+    enabled: bool,
+    tooltip: &str,
+) -> bool {
+    ui.add_enabled_ui(enabled, |ui| {
+        let font = egui::FontId::proportional(11.0);
+        let text_w = ui
+            .painter()
+            .layout_no_wrap(label.to_string(), font.clone(), Color32::WHITE)
+            .size()
+            .x;
+        let size = EguiVec2::new(text_w + 26.0, RIBBON_ROW_H);
+        let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+        if ui.is_rect_visible(rect) {
+            let (bg, border) = if selected {
+                (COL_ACTIVE_BG, Stroke::new(1.0, COL_ACTIVE_STROKE))
+            } else if resp.hovered() && enabled {
+                (COL_HOVER_BG, Stroke::new(1.0, COL_RIBBON_BORDER))
+            } else {
+                (Color32::TRANSPARENT, Stroke::NONE)
+            };
+            ui.painter().rect(
+                rect,
+                CornerRadius::same(2),
+                bg,
+                border,
+                egui::StrokeKind::Inside,
+            );
+            let fg = if enabled {
+                Color32::from_rgb(228, 232, 238)
+            } else {
+                Color32::from_rgb(120, 126, 136)
+            };
+            let icon_rect = Rect::from_center_size(
+                Pos2::new(rect.left() + 10.0, rect.center().y),
+                EguiVec2::splat(13.0),
+            );
+            paint_ribbon_icon(ui.painter(), icon_rect, icon, fg, selected);
+            ui.painter().text(
+                Pos2::new(rect.left() + 20.0, rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                label,
+                font,
+                fg,
+            );
+        }
+        resp.on_hover_text(tooltip).clicked()
+    })
+    .inner
 }
 
 fn paint_flat_label_button(
@@ -1346,8 +1537,20 @@ fn ribbon_large_button(
     enabled: bool,
     tooltip: &str,
 ) -> egui::Response {
+    ribbon_large_button_w(ui, icon, label, 48.0, selected, enabled, tooltip)
+}
+
+fn ribbon_large_button_w(
+    ui: &mut egui::Ui,
+    icon: RibbonIcon,
+    label: &str,
+    width: f32,
+    selected: bool,
+    enabled: bool,
+    tooltip: &str,
+) -> egui::Response {
     ui.add_enabled_ui(enabled, |ui| {
-        let size = EguiVec2::new(48.0, RIBBON_CONTROLS_H);
+        let size = EguiVec2::new(width, RIBBON_CONTROLS_H);
         let (rect, response) = ui.allocate_exact_size(size, Sense::click());
         if ui.is_rect_visible(rect) {
             let bg = if selected {
@@ -1621,6 +1824,25 @@ fn paint_ribbon_icon(
             painter.line_segment([p(0.31, 0.54), p(0.69, 0.54)], a_stroke);
             painter.line_segment([p(0.10, 0.94), p(0.90, 0.94)], Stroke::new(1.2, fg));
         }
+        RibbonIcon::Vertices => {
+            let edge = Stroke::new(1.2, fg);
+            let pts = [p(0.14, 0.78), p(0.36, 0.24), p(0.68, 0.62), p(0.86, 0.22)];
+            for seg in pts.windows(2) {
+                painter.line_segment([seg[0], seg[1]], edge);
+            }
+            let node_size = (w.min(h) * 0.24).max(3.6);
+            let fill = if selected {
+                Color32::from_rgb(255, 214, 92)
+            } else {
+                Color32::from_rgb(104, 210, 255)
+            };
+            let rim = Stroke::new(1.0, Color32::from_rgb(24, 28, 34));
+            for &pt in &pts {
+                let node_r = Rect::from_center_size(pt, EguiVec2::splat(node_size));
+                painter.rect_filled(node_r, CornerRadius::same(1), fill);
+                painter.rect_stroke(node_r, CornerRadius::same(1), rim, egui::StrokeKind::Middle);
+            }
+        }
         RibbonIcon::CycleBackground => {
             let c = r.center();
             let rad = w.min(h) * 0.31;
@@ -1688,6 +1910,197 @@ fn paint_ribbon_icon(
             painter.line_segment([p(0.88, 0.35), p(0.88, 0.72)], s);
             painter.line_segment([p(0.12, 0.72), p(0.50, 0.92)], s);
             painter.line_segment([p(0.50, 0.92), p(0.88, 0.72)], s);
+        }
+        RibbonIcon::SnapSurface => {
+            let top = p(0.50, 0.10);
+            let right = p(0.92, 0.50);
+            let bot = p(0.50, 0.90);
+            let left = p(0.08, 0.50);
+            let alpha = if selected { 115 } else { 65 };
+            painter.add(egui::Shape::convex_polygon(
+                vec![top, right, bot, left],
+                Color32::from_rgba_unmultiplied(84, 188, 152, alpha),
+                Stroke::NONE,
+            ));
+            let s = Stroke::new(1.2, Color32::from_rgb(104, 212, 174));
+            painter.add(egui::Shape::closed_line(vec![top, right, bot, left], s));
+            painter.line_segment(
+                [left, right],
+                Stroke::new(0.9, Color32::from_rgba_unmultiplied(104, 212, 174, 150)),
+            );
+            painter.circle_filled(
+                r.center(),
+                (w.min(h) * 0.16).max(2.0),
+                Color32::from_rgb(240, 186, 78),
+            );
+        }
+        RibbonIcon::SnapVertex => {
+            let line = Stroke::new(1.25, fg);
+            let vtx = p(0.50, 0.36);
+            painter.line_segment([p(0.10, 0.84), vtx], line);
+            painter.line_segment([vtx, p(0.90, 0.76)], line);
+            let box_r = Rect::from_center_size(vtx, EguiVec2::splat((w.min(h) * 0.38).max(4.5)));
+            painter.rect_filled(
+                box_r,
+                CornerRadius::same(1),
+                Color32::from_rgba_unmultiplied(92, 185, 240, if selected { 160 } else { 95 }),
+            );
+            painter.rect_stroke(
+                box_r,
+                1.0,
+                Stroke::new(1.3, Color32::from_rgb(112, 198, 255)),
+                egui::StrokeKind::Inside,
+            );
+        }
+        RibbonIcon::SnapSegment => {
+            painter.line_segment([p(0.12, 0.86), p(0.88, 0.14)], Stroke::new(1.4, fg));
+            let mid = p(0.50, 0.50);
+            let amber = Color32::from_rgb(240, 186, 78);
+            painter.line_segment([p(0.32, 0.32), p(0.68, 0.68)], Stroke::new(1.2, amber));
+            painter.circle_filled(mid, (w.min(h) * 0.17).max(2.0), amber);
+        }
+        RibbonIcon::MeasureP2p => {
+            let p1 = p(0.16, 0.82);
+            let p2 = p(0.84, 0.18);
+            let sky = Color32::from_rgb(112, 198, 255);
+            let gold = Color32::from_rgb(240, 186, 78);
+            // Subtle right-triangle ΔH / ΔZ projection hint
+            let corner = p(0.84, 0.82);
+            let dim = Stroke::new(1.0, Color32::from_rgba_unmultiplied(156, 166, 180, 145));
+            painter.line_segment([p1, corner], dim);
+            painter.line_segment([corner, p2], dim);
+            // Primary 3D slope line + endpoints
+            painter.line_segment([p1, p2], Stroke::new(1.6, sky));
+            let dot_r = (w.min(h) * 0.12).max(2.2);
+            painter.circle_filled(p1, dot_r, gold);
+            painter.circle_filled(p2, dot_r, gold);
+        }
+        RibbonIcon::MeasurePolyline => {
+            let pts = vec![p(0.14, 0.78), p(0.36, 0.24), p(0.76, 0.34), p(0.86, 0.82)];
+            painter.add(egui::Shape::convex_polygon(
+                pts.clone(),
+                Color32::from_rgba_unmultiplied(84, 188, 152, if selected { 105 } else { 65 }),
+                Stroke::NONE,
+            ));
+            let s = Stroke::new(1.35, Color32::from_rgb(104, 212, 174));
+            for pair in pts.windows(2) {
+                painter.line_segment([pair[0], pair[1]], s);
+            }
+            painter.line_segment(
+                [pts[3], pts[0]],
+                Stroke::new(1.0, Color32::from_rgba_unmultiplied(104, 212, 174, 145)),
+            );
+            let gold = Color32::from_rgb(240, 186, 78);
+            let dot_r = (w.min(h) * 0.10).max(1.8);
+            for pt in pts {
+                painter.circle_filled(pt, dot_r, gold);
+            }
+        }
+        RibbonIcon::ClosedLoop => {
+            let pts = vec![p(0.18, 0.78), p(0.24, 0.22), p(0.78, 0.22), p(0.84, 0.78)];
+            let col = if selected {
+                Color32::from_rgb(104, 212, 174)
+            } else {
+                fg
+            };
+            if selected {
+                painter.add(egui::Shape::convex_polygon(
+                    pts.clone(),
+                    Color32::from_rgba_unmultiplied(84, 188, 152, 85),
+                    Stroke::NONE,
+                ));
+            }
+            painter.add(egui::Shape::closed_line(pts, Stroke::new(1.25, col)));
+        }
+        RibbonIcon::SwapPoints => {
+            let top_col = Color32::from_rgb(112, 198, 255);
+            let s_top = Stroke::new(1.3, top_col);
+            let s_bot = Stroke::new(1.3, fg);
+            // Top arrow ->
+            painter.line_segment([p(0.14, 0.32), p(0.86, 0.32)], s_top);
+            painter.line_segment([p(0.66, 0.14), p(0.86, 0.32)], s_top);
+            painter.line_segment([p(0.66, 0.50), p(0.86, 0.32)], s_top);
+            // Bottom arrow <-
+            painter.line_segment([p(0.86, 0.68), p(0.14, 0.68)], s_bot);
+            painter.line_segment([p(0.34, 0.50), p(0.14, 0.68)], s_bot);
+            painter.line_segment([p(0.34, 0.86), p(0.14, 0.68)], s_bot);
+        }
+        RibbonIcon::ClearMeasure => {
+            let clear = Stroke::new(1.5, Color32::from_rgb(242, 152, 74));
+            painter.line_segment([p(0.22, 0.22), p(0.78, 0.78)], clear);
+            painter.line_segment([p(0.78, 0.22), p(0.22, 0.78)], clear);
+        }
+        RibbonIcon::AnalysePanel => {
+            // Elevation profile curve over axes (matches Home's BuildTin / VolumeSr craft)
+            let axis = Stroke::new(
+                1.15,
+                Color32::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), 175),
+            );
+            painter.line_segment([p(0.12, 0.14), p(0.12, 0.86)], axis);
+            painter.line_segment([p(0.12, 0.86), p(0.90, 0.86)], axis);
+
+            let c0 = p(0.14, 0.72);
+            let c1 = p(0.38, 0.44);
+            let c2 = p(0.62, 0.56);
+            let c3 = p(0.88, 0.22);
+            // Subtle fill under profile segments
+            let fill = Color32::from_rgba_unmultiplied(92, 185, 240, 65);
+            painter.add(egui::Shape::convex_polygon(
+                vec![c0, c1, p(0.38, 0.85), p(0.14, 0.85)],
+                fill,
+                Stroke::NONE,
+            ));
+            painter.add(egui::Shape::convex_polygon(
+                vec![c1, c2, p(0.62, 0.85), p(0.38, 0.85)],
+                fill,
+                Stroke::NONE,
+            ));
+            painter.add(egui::Shape::convex_polygon(
+                vec![c2, c3, p(0.88, 0.85), p(0.62, 0.85)],
+                fill,
+                Stroke::NONE,
+            ));
+
+            let curve = Stroke::new(1.5, Color32::from_rgb(112, 198, 255));
+            painter.line_segment([c0, c1], curve);
+            painter.line_segment([c1, c2], curve);
+            painter.line_segment([c2, c3], curve);
+            painter.circle_filled(
+                c3,
+                (w.min(h) * 0.10).max(1.8),
+                Color32::from_rgb(240, 186, 78),
+            );
+        }
+        RibbonIcon::ElementDetails => {
+            // Crisp blue info circle + white 'i' (Minescape-inspired, Havex palette)
+            let c = r.center();
+            let rad = w.min(h) * 0.44;
+            painter.circle_filled(c, rad, Color32::from_rgb(56, 124, 196));
+            painter.circle_stroke(c, rad, Stroke::new(1.2, Color32::from_rgb(122, 192, 248)));
+            // Dot of 'i'
+            painter.circle_filled(p(0.50, 0.30), (w.min(h) * 0.08).max(1.5), Color32::WHITE);
+            // Stem of 'i'
+            painter.line_segment(
+                [p(0.50, 0.44), p(0.50, 0.76)],
+                Stroke::new((w.min(h) * 0.13).max(2.0), Color32::WHITE),
+            );
+        }
+        RibbonIcon::ElementStatistics => {
+            // Crisp geometric Sigma (Σ)
+            let s = Stroke::new(1.8, Color32::from_rgb(235, 240, 246));
+            let accent = Stroke::new(1.3, Color32::from_rgb(112, 198, 255));
+            let tl = p(0.20, 0.14);
+            let tr = p(0.82, 0.14);
+            let mid = p(0.54, 0.50);
+            let bl = p(0.20, 0.86);
+            let br = p(0.82, 0.86);
+            painter.line_segment([tr, tl], s);
+            painter.line_segment([tl, mid], s);
+            painter.line_segment([mid, bl], s);
+            painter.line_segment([bl, br], s);
+            // Subtle serif ticks on top-right & bottom-right
+            painter.line_segment([tr, p(0.82, 0.26)], accent);
+            painter.line_segment([br, p(0.82, 0.74)], accent);
         }
     }
 }
@@ -1812,43 +2225,19 @@ mod tests {
 
     #[test]
     fn ribbon_dividers_do_not_shift_on_hover() {
-        let ctx = egui::Context::default();
-        let mut state = AppState::new();
         let screen = Rect::from_min_size(Pos2::ZERO, EguiVec2::new(1440.0, 900.0));
 
-        // Warm up 2 idle frames so layout settles.
-        let mut baseline_xs = Vec::new();
-        for _ in 0..2 {
-            let mut out = ctx.run_ui(
-                egui::RawInput {
-                    screen_rect: Some(screen),
-                    ..Default::default()
-                },
-                |ui| {
-                    egui::Panel::top("havex_ribbon_hover_test")
-                        .frame(egui::Frame::NONE)
-                        .show(ui, |ui| {
-                            let _ = show_ribbon(ui, &mut state);
-                        });
-                },
-            );
-            baseline_xs = collect_divider_xs(&out.shapes);
-            out.textures_delta.clear();
-        }
-        assert!(
-            baseline_xs.len() >= 7,
-            "expected >= 7 section dividers, found {}",
-            baseline_xs.len()
-        );
+        for (tab, min_dividers) in [(RibbonTab::Home, 8usize), (RibbonTab::Analyse, 1usize)] {
+            let ctx = egui::Context::default();
+            let mut state = AppState::new();
+            state.active_ribbon_tab = tab;
 
-        // Sweep hover across all ribbon controls (top & bottom rows of the command strip).
-        for y in [44.0_f32, 66.0_f32, 82.0_f32] {
-            for step in 0..45 {
-                let x = 12.0 + (step as f32) * 18.0;
+            // Warm up 2 idle frames so layout settles.
+            let mut baseline_xs = Vec::new();
+            for _ in 0..2 {
                 let mut out = ctx.run_ui(
                     egui::RawInput {
                         screen_rect: Some(screen),
-                        events: vec![egui::Event::PointerMoved(Pos2::new(x, y))],
                         ..Default::default()
                     },
                     |ui| {
@@ -1859,18 +2248,49 @@ mod tests {
                             });
                     },
                 );
-                let xs = collect_divider_xs(&out.shapes);
+                baseline_xs = collect_divider_xs(&out.shapes);
                 out.textures_delta.clear();
-                assert_eq!(
-                    xs.len(),
-                    baseline_xs.len(),
-                    "divider count changed at hover ({x}, {y})"
-                );
-                for (idx, (a, b)) in baseline_xs.iter().zip(xs.iter()).enumerate() {
-                    assert!(
-                        (a - b).abs() < 0.01,
-                        "divider #{idx} shifted from {a} to {b} when hovering ({x}, {y})"
+            }
+            assert!(
+                baseline_xs.len() >= min_dividers,
+                "tab {:?}: expected >= {min_dividers} section dividers, found {}",
+                tab,
+                baseline_xs.len()
+            );
+
+            // Sweep hover across all ribbon controls (top & bottom rows of the command strip).
+            for y in [44.0_f32, 66.0_f32, 82.0_f32] {
+                for step in 0..45 {
+                    let x = 12.0 + (step as f32) * 18.0;
+                    let mut out = ctx.run_ui(
+                        egui::RawInput {
+                            screen_rect: Some(screen),
+                            events: vec![egui::Event::PointerMoved(Pos2::new(x, y))],
+                            ..Default::default()
+                        },
+                        |ui| {
+                            egui::Panel::top("havex_ribbon_hover_test")
+                                .frame(egui::Frame::NONE)
+                                .show(ui, |ui| {
+                                    let _ = show_ribbon(ui, &mut state);
+                                });
+                        },
                     );
+                    let xs = collect_divider_xs(&out.shapes);
+                    out.textures_delta.clear();
+                    assert_eq!(
+                        xs.len(),
+                        baseline_xs.len(),
+                        "tab {:?}: divider count changed at hover ({x}, {y})",
+                        tab
+                    );
+                    for (idx, (a, b)) in baseline_xs.iter().zip(xs.iter()).enumerate() {
+                        assert!(
+                            (a - b).abs() < 0.01,
+                            "tab {:?}: divider #{idx} shifted from {a} to {b} when hovering ({x}, {y})",
+                            tab
+                        );
+                    }
                 }
             }
         }

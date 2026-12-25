@@ -2,6 +2,7 @@ use crate::panels::analyse::{show_analyse_panel, AnalysePanelAction};
 use crate::panels::batch_section::show_batch_section_panel;
 use crate::panels::cross_section::show_cross_section_panel;
 use crate::panels::diagnostics::show_diagnostics_panel;
+use crate::panels::element_inspect::show_element_inspect_dialogs;
 use crate::panels::export_havvr::show_export_havvr_panel;
 use crate::panels::feedback::show_feedback_panel;
 use crate::panels::layer_tree::{show_layer_tree, LayerTreeAction};
@@ -119,6 +120,10 @@ impl GpuViewportBridge {
         );
         state.line_manager.sync_gpu(&self.render_state.device);
         state.point_manager.sync_gpu(&self.render_state.device);
+        if state.show_vertices {
+            state.ensure_visible_vertices_synced();
+            state.vertex_manager.sync_gpu(&self.render_state.device);
+        }
 
         let mut encoder =
             self.render_state
@@ -135,7 +140,7 @@ impl GpuViewportBridge {
 
         let stats = self
             .pipelines
-            .render_scene_with_points(
+            .render_scene_with_points_and_vertices(
                 &self.render_state.queue,
                 &mut encoder,
                 &target.color_view,
@@ -147,6 +152,8 @@ impl GpuViewportBridge {
                 &state.mesh_manager,
                 &state.line_manager,
                 Some(&state.point_manager),
+                state.show_vertices.then_some(&state.vertex_manager),
+                state.show_vertices,
             )
             .map_err(|e| e.to_string())?;
 
@@ -875,6 +882,32 @@ impl eframe::App for HavexApp {
             self.trigger_save_project();
         }
 
+        // Global bare `D` shortcut for Element Details inspection mode.
+        if !ctx.egui_wants_keyboard_input()
+            && ctx.input_mut(|i| {
+                i.modifiers.is_none() && i.consume_key(egui::Modifiers::NONE, egui::Key::D)
+            })
+        {
+            if self.state.interaction_mode == InteractionMode::InspectElementDetails {
+                self.state.interaction_mode = InteractionMode::Navigate;
+                self.state.status_message = "Exited Element Details mode.".to_string();
+            } else {
+                self.state.interaction_mode = InteractionMode::InspectElementDetails;
+                self.state.status_message =
+                    "Element Details active (D) — click an element in Viewport 3D (Esc to exit)"
+                        .to_string();
+            }
+        }
+
+        // Global bare `V` shortcut to toggle viewport vertex highlighting on/off.
+        if !ctx.egui_wants_keyboard_input()
+            && ctx.input_mut(|i| {
+                i.modifiers.is_none() && i.consume_key(egui::Modifiers::NONE, egui::Key::V)
+            })
+        {
+            self.state.toggle_vertices();
+        }
+
         // Execute any deferred OS file-picker dialog after context menus have closed cleanly.
         if let Some(req) = self.pending_import_dialog.take() {
             match req {
@@ -999,6 +1032,7 @@ impl eframe::App for HavexApp {
         self.show_delete_confirm_modal(&ctx);
         self.show_trash_confirm_modal(&ctx);
         show_project_settings_modal(&ctx, &mut self.state);
+        show_element_inspect_dialogs(&ctx, &mut self.state);
         self.state.tick_live_save();
         self.state.sync_feedback_from_status();
 

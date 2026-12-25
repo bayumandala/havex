@@ -1,4 +1,5 @@
 mod analyse;
+mod element_inspect;
 mod feedback;
 mod project_io;
 mod storage_ops;
@@ -9,6 +10,11 @@ pub use analyse::{
     PickedAnalysePoint, SnapQueryMode, SnapSourceKind, ANALYSE_SYNC_TRIANGLE_THRESHOLD,
     DEFAULT_GRADE_THRESHOLD_PERCENT, DEFAULT_SNAP_RADIUS_PX, MAX_GRADE_THRESHOLD_PERCENT,
     MAX_SNAP_RADIUS_PX, MIN_SNAP_RADIUS_PX,
+};
+pub use element_inspect::{
+    ElementDetailsTab, ElementInspectState, ElementStatsTab, HoverElementInfo, InspectedElement,
+    InspectedElementKind, ViewportElementRef, DEFAULT_DUPLICATE_TOL_M, ELEMENT_INSPECT_OVERLAY_ID,
+    MAX_SELECTION_VERTEX_DOTS, VIEWPORT_SELECTION_OVERLAY_ID,
 };
 pub use feedback::{FeedbackConsoleState, FeedbackEntry, FeedbackLevel, FEEDBACK_MAX_ENTRIES};
 
@@ -157,6 +163,8 @@ pub enum InteractionMode {
     Navigate,
     Measure3D,
     MeasurePolyline,
+    InspectElementDetails,
+    InspectElementStatistics,
     PickVolumeBoundary {
         tab: VolumeCalcTab,
         selected: Vec<(String, u32)>,
@@ -1742,6 +1750,87 @@ fn build_cad_layer_points(bnd: &BoundaryLayerState, origin: [f64; 3]) -> PointGe
     geom
 }
 
+#[inline]
+fn surface_vertex_key(layer_id: &str) -> String {
+    format!("surf:{layer_id}")
+}
+
+#[inline]
+fn boundary_vertex_key(layer_id: &str) -> String {
+    format!("cad:{layer_id}")
+}
+
+fn build_cad_layer_vertices(bnd: &BoundaryLayerState, origin: [f64; 3]) -> PointGeometry {
+    let mut geom = PointGeometry::default();
+    let mut has_points = false;
+
+    if let Some(ref raw) = bnd.raw_data {
+        for (poly_idx, poly) in raw.strings.polylines.iter().enumerate() {
+            if poly.vertices.is_empty() {
+                continue;
+            }
+            let ent = if bnd.use_entity_styles {
+                raw.polyline_styles
+                    .get(poly_idx)
+                    .and_then(|opt| opt.as_ref())
+            } else {
+                None
+            };
+            let color = ent.and_then(|e| e.color).unwrap_or(bnd.color);
+            for &v in &poly.vertices {
+                geom.push_world_point([v.x, v.y, v.z], origin, color, &mut has_points);
+            }
+        }
+        for &v in &raw.mesh.vertices {
+            geom.push_world_point([v.x, v.y, v.z], origin, bnd.color, &mut has_points);
+        }
+    }
+
+    if geom.is_empty() && !bnd.features.is_empty() {
+        for feat in &bnd.features {
+            for (i, pt) in feat.polygon.exterior.iter().enumerate() {
+                let z = feat.exterior_z.get(i).copied().unwrap_or(bnd.elevation_z);
+                geom.push_world_point([pt.x, pt.y, z], origin, bnd.color, &mut has_points);
+            }
+            for (h_idx, hole) in feat.polygon.holes.iter().enumerate() {
+                let hz = feat.holes_z.get(h_idx);
+                for (i, pt) in hole.iter().enumerate() {
+                    let z = hz
+                        .and_then(|zs| zs.get(i).copied())
+                        .unwrap_or(bnd.elevation_z);
+                    geom.push_world_point([pt.x, pt.y, z], origin, bnd.color, &mut has_points);
+                }
+            }
+        }
+    }
+
+    geom
+}
+
+fn build_surface_layer_vertices(surf: &SurfaceLayerState, origin: [f64; 3]) -> PointGeometry {
+    if !(surf.show_mesh || surf.show_wireframe || surf.show_breaklines) {
+        return PointGeometry::default();
+    }
+    let Some(tin) = surf.active_tin() else {
+        return PointGeometry::default();
+    };
+    let color = if surf.show_wireframe {
+        surf.wireframe_color
+    } else {
+        surf.solid_color
+    };
+    let mut geom = PointGeometry {
+        points: Vec::with_capacity(tin.vertices.len()),
+        local_aabb_min: [0.0; 3],
+        local_aabb_max: [0.0; 3],
+    };
+    let mut has_points = false;
+    for &[x, y, z] in &tin.vertices {
+        geom.push_world_point([x, y, z], origin, color, &mut has_points);
+    }
+    geom
+}
+
 /// Resolution strategy when importing a `.dgn` whose group name already exists in Layer Tree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DgnGroupConflictMode {
@@ -2232,12 +2321,16 @@ pub struct AppState {
     pub mesh_manager: MeshLayerManager,
     pub line_manager: LineLayerManager,
     pub point_manager: PointLayerManager,
+    /// Dedicated GPU point overlay for highlighting vertices of visible elements (`V` toggle).
+    pub vertex_manager: PointLayerManager,
     pub interaction_mode: InteractionMode,
     /// Persistent 3D rotation pivot in full `f64` UTM world space (set by `C`, stays fixed during pan).
     pub pivot_world: Option<Vec3>,
     pub show_pivot_axis: bool,
     /// Global master toggle for displaying DXF annotations (`TextKind::Annotation`) in the 3D viewport.
     pub show_annotations: bool,
+    /// Global toggle (`V` shortcut) to highlight vertices on all visible viewport elements.
+    pub show_vertices: bool,
     pub is_orbiting: bool,
     /// Viewport-local drag start `[x, y]` while dragging a `W` Zoom Window rectangle.
     pub zoom_window_start: Option<[f32; 2]>,
@@ -2251,6 +2344,7 @@ pub struct AppState {
     pub measure_end: Option<Vec3>,
     pub measure_result: Option<Measure3DResult>,
     pub analyse: AnalyseState,
+    pub element_inspect: ElementInspectState,
     pub feedback: FeedbackConsoleState,
     pub section: SectionUiState,
     pub batch_section: BatchSectionUiState,
@@ -2355,10 +2449,12 @@ impl AppState {
             mesh_manager: MeshLayerManager::new(),
             line_manager: LineLayerManager::new(),
             point_manager: PointLayerManager::new(),
+            vertex_manager: PointLayerManager::new(),
             interaction_mode: InteractionMode::Navigate,
             pivot_world: None,
             show_pivot_axis: false,
             show_annotations: false,
+            show_vertices: false,
             is_orbiting: false,
             zoom_window_start: None,
             draw_box_start: None,
@@ -2369,6 +2465,7 @@ impl AppState {
             measure_end: None,
             measure_result: None,
             analyse: AnalyseState::default(),
+            element_inspect: ElementInspectState::default(),
             feedback: FeedbackConsoleState::new(
                 "Ready — Import DXF, DGN, CSV, .dat, or Open project folder.".to_string(),
             ),
@@ -3639,6 +3736,8 @@ impl AppState {
             };
             self.mesh_manager.remove_layer(&surf_id);
             self.line_manager.remove_layer_overlays(&surf_id);
+            self.vertex_manager
+                .remove_layer(&surface_vertex_key(&surf_id));
             warm_total = warm_total.saturating_sub(bytes);
             freed = freed.saturating_add(bytes);
             evicted += 1;
@@ -5458,6 +5557,8 @@ impl AppState {
             self.line_manager
                 .remove_overlay(&bnd.id, LineKind::Boundary);
             self.point_manager.remove_layer(&bnd.id);
+            self.vertex_manager
+                .remove_layer(&boundary_vertex_key(&bnd.id));
             return Ok(());
         }
         let geom = build_cad_layer_lines(bnd, origin);
@@ -5474,6 +5575,17 @@ impl AppState {
         } else {
             self.point_manager
                 .upsert_layer(bnd.id.clone(), pt_geom, true);
+        }
+        let vkey = boundary_vertex_key(&bnd.id);
+        if self.show_vertices && bnd.display_visible {
+            let vtx_geom = build_cad_layer_vertices(bnd, origin);
+            if vtx_geom.is_empty() {
+                self.vertex_manager.remove_layer(&vkey);
+            } else {
+                self.vertex_manager.upsert_layer(vkey, vtx_geom, true);
+            }
+        } else {
+            self.vertex_manager.remove_layer(&vkey);
         }
         self.mark_project_dirty();
         Ok(())
@@ -5516,6 +5628,8 @@ impl AppState {
 
         self.mesh_manager.remove_layer(&removed.id);
         self.line_manager.remove_layer_overlays(&removed.id);
+        self.vertex_manager
+            .remove_layer(&surface_vertex_key(&removed.id));
 
         // Clear overdig design references pointing to the unloaded surface.
         let mut resync_ids = Vec::new();
@@ -5619,6 +5733,19 @@ impl AppState {
 
         self.line_manager.remove_layer_overlays(&removed.id);
         self.point_manager.remove_layer(&removed.id);
+        self.vertex_manager
+            .remove_layer(&boundary_vertex_key(&removed.id));
+        if self
+            .element_inspect
+            .selected_elements
+            .iter()
+            .any(|e| e.layer_id == removed.id)
+        {
+            self.element_inspect
+                .selected_elements
+                .retain(|e| e.layer_id != removed.id);
+            self.sync_viewport_selection_overlay();
+        }
 
         match &mut self.interaction_mode {
             InteractionMode::PickVolumeBoundary { selected, .. }
@@ -5671,6 +5798,9 @@ impl AppState {
         self.mesh_manager = MeshLayerManager::new();
         self.line_manager = LineLayerManager::new();
         self.point_manager = PointLayerManager::new();
+        self.vertex_manager = PointLayerManager::new();
+        self.element_inspect.selected_elements.clear();
+        self.element_inspect.selected_dot_cache.clear();
         self.reset_empty_scene_state();
         self.last_import_report = None;
         self.diagnostics.focused_point = None;
@@ -6098,6 +6228,9 @@ impl AppState {
             let _ = self
                 .line_manager
                 .set_visibility(layer_id, LineKind::ContourMinor, false);
+            let _ = self
+                .vertex_manager
+                .set_visibility(&surface_vertex_key(layer_id), false);
             self.enforce_surface_warm_cache_budget();
             self.mark_project_dirty();
             return Ok(());
@@ -6298,6 +6431,10 @@ impl AppState {
                 .set_visibility(&surf.id, LineKind::ContourMinor, false)?;
         }
 
+        // Invalidate cached surface vertices so crop/color/wireframe changes never leave stale nodes.
+        self.vertex_manager
+            .remove_layer(&surface_vertex_key(layer_id));
+        self.sync_surface_vertices(layer_id);
         self.mark_project_dirty();
         Ok(())
     }
@@ -6320,6 +6457,9 @@ impl AppState {
                     .line_manager
                     .set_visibility(boundary_id, LineKind::Boundary, false);
                 let _ = self.point_manager.set_visibility(boundary_id, false);
+                let _ = self
+                    .vertex_manager
+                    .set_visibility(&boundary_vertex_key(boundary_id), false);
                 return Ok(());
             }
             let had_origin = self.project_origin.is_some();
@@ -6358,16 +6498,136 @@ impl AppState {
             if hydrated && !had_origin {
                 let _ = self.fit_camera_to_visible(16.0 / 9.0);
             }
+            self.sync_boundary_vertices(boundary_id);
         } else {
             // Drop GPU + CPU line & point overlays immediately when hidden so hidden layers cost 0 bytes.
             self.line_manager
                 .remove_overlay(boundary_id, LineKind::Boundary);
             self.point_manager.remove_layer(boundary_id);
+            self.vertex_manager
+                .remove_layer(&boundary_vertex_key(boundary_id));
             self.enforce_cad_warm_cache_budget();
+        }
+        if !self.element_inspect.selected_elements.is_empty() {
+            self.sync_viewport_selection_overlay();
         }
         self.sync_display_order();
         self.mark_project_dirty();
         Ok(())
+    }
+
+    /// Enable or disable viewport vertex highlight mode (`V` shortcut / Graphics ribbon toggle).
+    pub fn set_show_vertices(&mut self, show: bool) {
+        self.show_vertices = show;
+        if show {
+            self.sync_all_visible_vertices();
+            self.status_message = "Vertices ON (V)".to_string();
+        } else {
+            self.vertex_manager.set_all_visibility(false);
+            self.status_message = "Vertices OFF (V)".to_string();
+        }
+    }
+
+    /// Toggle viewport vertex highlight mode (`V` shortcut / Graphics ribbon toggle).
+    pub fn toggle_vertices(&mut self) {
+        self.set_show_vertices(!self.show_vertices);
+    }
+
+    fn sync_boundary_vertices(&mut self, boundary_id: &str) {
+        let key = boundary_vertex_key(boundary_id);
+        let Some(bnd) = self.boundaries.iter().find(|b| b.id == boundary_id) else {
+            self.vertex_manager.remove_layer(&key);
+            return;
+        };
+        if !bnd.visible {
+            self.vertex_manager.remove_layer(&key);
+            return;
+        }
+        if !self.show_vertices || !bnd.display_visible {
+            let _ = self.vertex_manager.set_visibility(&key, false);
+            return;
+        }
+        if !self.vertex_manager.has_renderable_layer(&key) {
+            let origin = self.project_origin.unwrap_or([0.0, 0.0, 0.0]);
+            let geom = build_cad_layer_vertices(bnd, origin);
+            if !geom.is_empty() {
+                self.vertex_manager.upsert_layer(key, geom, true);
+            }
+        } else {
+            let _ = self.vertex_manager.set_visibility(&key, true);
+        }
+    }
+
+    fn sync_surface_vertices(&mut self, layer_id: &str) {
+        let key = surface_vertex_key(layer_id);
+        let Some(surf) = self.surfaces.iter().find(|s| s.id == layer_id) else {
+            self.vertex_manager.remove_layer(&key);
+            return;
+        };
+        let active = self.show_vertices
+            && surf.is_displayed()
+            && (surf.show_mesh || surf.show_wireframe || surf.show_breaklines);
+        if !active {
+            let _ = self.vertex_manager.set_visibility(&key, false);
+            return;
+        }
+        if !self.vertex_manager.has_renderable_layer(&key) {
+            let origin = self.project_origin.unwrap_or([0.0, 0.0, 0.0]);
+            let geom = build_surface_layer_vertices(surf, origin);
+            if !geom.is_empty() {
+                self.vertex_manager.upsert_layer(key, geom, true);
+            }
+        } else {
+            let _ = self.vertex_manager.set_visibility(&key, true);
+        }
+    }
+
+    /// Ensure all currently visible surfaces & CAD layers have vertex overlays staged when
+    /// `show_vertices` is enabled (cheap O(layers) check safe to call per frame).
+    pub fn ensure_visible_vertices_synced(&mut self) {
+        if !self.show_vertices {
+            return;
+        }
+        let mut changed = false;
+        let origin = self.project_origin.unwrap_or([0.0, 0.0, 0.0]);
+        for bnd in &self.boundaries {
+            let key = boundary_vertex_key(&bnd.id);
+            if bnd.visible && bnd.display_visible && !self.vertex_manager.has_renderable_layer(&key)
+            {
+                let geom = build_cad_layer_vertices(bnd, origin);
+                if !geom.is_empty() {
+                    self.vertex_manager.upsert_layer(key, geom, true);
+                    changed = true;
+                }
+            }
+        }
+        for surf in &self.surfaces {
+            let key = surface_vertex_key(&surf.id);
+            let active = surf.is_displayed()
+                && (surf.show_mesh || surf.show_wireframe || surf.show_breaklines);
+            if active && !self.vertex_manager.has_renderable_layer(&key) {
+                let geom = build_surface_layer_vertices(surf, origin);
+                if !geom.is_empty() {
+                    self.vertex_manager.upsert_layer(key, geom, true);
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.sync_display_order();
+        }
+    }
+
+    fn sync_all_visible_vertices(&mut self) {
+        let boundary_ids: Vec<String> = self.boundaries.iter().map(|b| b.id.clone()).collect();
+        for id in boundary_ids {
+            self.sync_boundary_vertices(&id);
+        }
+        let surface_ids: Vec<String> = self.surfaces.iter().map(|s| s.id.clone()).collect();
+        for id in surface_ids {
+            self.sync_surface_vertices(&id);
+        }
+        self.sync_display_order();
     }
 
     /// Synchronize `display_order` with loaded surfaces & boundaries and push ranks to GPU managers.
@@ -6393,6 +6653,10 @@ impl AppState {
             self.mesh_manager.set_draw_order(id, rank);
             self.line_manager.set_layer_draw_order(id, rank);
             self.point_manager.set_draw_order(id, rank);
+            self.vertex_manager
+                .set_draw_order(&surface_vertex_key(id), rank);
+            self.vertex_manager
+                .set_draw_order(&boundary_vertex_key(id), rank);
         }
     }
 
@@ -7122,9 +7386,10 @@ impl AppState {
         let (m_count, m_bytes) = self.mesh_manager.evict_hidden();
         let (l_count, l_bytes) = self.line_manager.evict_hidden();
         let (p_count, p_bytes) = self.point_manager.evict_hidden();
+        let (v_count, v_bytes) = self.vertex_manager.evict_hidden();
         let (c_count, c_bytes) = self.evict_all_hidden_cold_layers();
-        let total_count = m_count + l_count + p_count;
-        let total_bytes = m_bytes + l_bytes + p_bytes;
+        let total_count = m_count + l_count + p_count + v_count;
+        let total_bytes = m_bytes + l_bytes + p_bytes + v_bytes;
         self.status_message = if c_count > 0 {
             format!(
                 "Evicted {total_count} hidden GPU resource(s) ({:.2} MB VRAM) & {c_count} cached CAD layer(s) ({:.2} MB RAM)",

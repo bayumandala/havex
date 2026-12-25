@@ -95,45 +95,101 @@ pub fn show_feedback_panel(ui: &mut egui::Ui, state: &mut AppState) {
 
     ui.separator();
 
-    let visible_indices: Vec<usize> = state
-        .feedback
-        .entries()
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, e)| state.feedback.is_level_visible(e.level).then_some(idx))
-        .collect();
-
-    let row_height = ui.text_style_height(&egui::TextStyle::Monospace) + 2.0;
     let auto_scroll = state.feedback.auto_scroll;
     state.feedback.scroll_to_bottom_pending = false;
+    let (display_text, display_spans) = state.feedback.visible_display_buffer();
 
     egui::Frame::NONE
-        .fill(Color32::from_rgb(16, 19, 24))
+        .fill(theme::SURFACE_CONSOLE)
         .inner_margin(egui::Margin::symmetric(6, 4))
         .show(ui, |ui| {
             let scroll = egui::ScrollArea::vertical()
                 .id_salt("havex_feedback_console_scroll")
                 .auto_shrink([false, false])
                 .stick_to_bottom(auto_scroll);
-            scroll.show_rows(ui, row_height, visible_indices.len(), |ui, row_range| {
-                let entries = state.feedback.entries();
+            scroll.show(ui, |ui| {
                 let font = theme::font_mono(theme::SIZE_DATA);
-                for vis_row in row_range {
-                    let Some(&entry_idx) = visible_indices.get(vis_row) else {
-                        continue;
-                    };
-                    let Some(entry) = entries.get(entry_idx) else {
-                        continue;
-                    };
-                    let color = feedback_level_color(entry.level);
-                    let line = format!(
-                        "[{}] [{:<6}] {}",
-                        entry.timestamp,
-                        entry.level.label(),
-                        entry.message
-                    );
-                    ui.label(RichText::new(line).font(font.clone()).color(color));
-                }
+                let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap_width: f32| {
+                    let text = buf.as_str();
+                    let mut job = egui::text::LayoutJob::default();
+                    job.wrap.max_width = wrap_width;
+                    let mut offset = 0usize;
+                    for &(byte_len, level) in display_spans {
+                        let end = offset.saturating_add(byte_len).min(text.len());
+                        if let Some(slice) = text.get(offset..end) {
+                            job.append(
+                                slice,
+                                0.0,
+                                egui::TextFormat::simple(font.clone(), feedback_level_color(level)),
+                            );
+                        }
+                        offset = end;
+                    }
+                    if offset < text.len() {
+                        if let Some(rest) = text.get(offset..) {
+                            job.append(
+                                rest,
+                                0.0,
+                                egui::TextFormat::simple(font.clone(), theme::TEXT_PRIMARY),
+                            );
+                        }
+                    }
+                    ui.fonts_mut(|f| f.layout_job(job))
+                };
+
+                // Read-only TextEdit (`&str` buffer): enables drag-select, double/triple click,
+                // Ctrl+A, and Ctrl+C natively while preventing edits.
+                let mut text_ref: &str = display_text;
+                let output = egui::TextEdit::multiline(&mut text_ref)
+                    .id(egui::Id::unique("havex_feedback_console_text"))
+                    .frame(egui::Frame::NONE)
+                    .desired_width(f32::INFINITY)
+                    .desired_rows(1)
+                    .min_size(ui.available_size())
+                    .layouter(&mut layouter)
+                    .show(ui);
+
+                let selected = output
+                    .cursor_range
+                    .map(|range| {
+                        egui::TextBuffer::char_range(&display_text, range.as_sorted_char_range())
+                    })
+                    .unwrap_or("");
+                let has_selection = !selected.is_empty();
+
+                output.response.context_menu(|ui| {
+                    if ui
+                        .add_enabled(has_selection, egui::Button::new("Copy"))
+                        .clicked()
+                    {
+                        ui.ctx().copy_text(selected.to_owned());
+                        ui.close();
+                    }
+                    if ui
+                        .add_enabled(!display_text.is_empty(), egui::Button::new("Select All"))
+                        .clicked()
+                    {
+                        let mut edit_state = output.state.clone();
+                        let char_count = display_text.chars().count();
+                        edit_state
+                            .cursor
+                            .set_char_range(Some(egui::text::CCursorRange::two(
+                                egui::text::CCursor::new(0),
+                                egui::text::CCursor::new(char_count),
+                            )));
+                        edit_state.store(ui.ctx(), output.response.id);
+                        ui.memory_mut(|m| m.request_focus(output.response.id));
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui
+                        .add_enabled(!display_text.is_empty(), egui::Button::new("Copy All"))
+                        .clicked()
+                    {
+                        ui.ctx().copy_text(display_text.to_owned());
+                        ui.close();
+                    }
+                });
             });
         });
 }

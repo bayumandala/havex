@@ -51,6 +51,11 @@ pub struct FeedbackConsoleState {
     pub(crate) scroll_to_bottom_pending: bool,
     last_observed_error: Option<String>,
     last_observed_status: String,
+    version: u64,
+    cached_display_version: u64,
+    cached_display_filter_mask: u8,
+    cached_display_text: String,
+    cached_display_spans: Vec<(usize, FeedbackLevel)>,
 }
 
 impl Default for FeedbackConsoleState {
@@ -73,6 +78,11 @@ impl FeedbackConsoleState {
             scroll_to_bottom_pending: false,
             last_observed_error: None,
             last_observed_status: initial_status,
+            version: 0,
+            cached_display_version: u64::MAX,
+            cached_display_filter_mask: u8::MAX,
+            cached_display_text: String::new(),
+            cached_display_spans: Vec::new(),
         }
     }
 
@@ -102,6 +112,7 @@ impl FeedbackConsoleState {
             }
         }
         self.entries.push_back(entry);
+        self.version = self.version.wrapping_add(1);
         self.scroll_to_bottom_pending = true;
         if level == FeedbackLevel::Error && !self.is_tab_active {
             self.has_unread_error = true;
@@ -110,8 +121,47 @@ impl FeedbackConsoleState {
 
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.version = self.version.wrapping_add(1);
         self.has_unread_error = false;
         self.scroll_to_bottom_pending = false;
+    }
+
+    fn filter_mask(&self) -> u8 {
+        u8::from(self.show_info)
+            | (u8::from(self.show_result) << 1)
+            | (u8::from(self.show_warn) << 2)
+            | (u8::from(self.show_error) << 3)
+    }
+
+    /// Cached visible console text and per-entry `(byte_len, FeedbackLevel)` spans for selectable display.
+    pub fn visible_display_buffer(&mut self) -> (&str, &[(usize, FeedbackLevel)]) {
+        let mask = self.filter_mask();
+        if self.cached_display_version != self.version || self.cached_display_filter_mask != mask {
+            self.cached_display_text.clear();
+            self.cached_display_spans.clear();
+            for entry in &self.entries {
+                if !self.is_level_visible(entry.level) {
+                    continue;
+                }
+                let start = self.cached_display_text.len();
+                if !self.cached_display_text.is_empty() {
+                    self.cached_display_text.push('\n');
+                }
+                use std::fmt::Write as _;
+                let _ = write!(
+                    self.cached_display_text,
+                    "[{}] [{:<6}] {}",
+                    entry.timestamp,
+                    entry.level.label(),
+                    entry.message
+                );
+                let byte_len = self.cached_display_text.len() - start;
+                self.cached_display_spans.push((byte_len, entry.level));
+            }
+            self.cached_display_version = self.version;
+            self.cached_display_filter_mask = mask;
+        }
+        (&self.cached_display_text, &self.cached_display_spans)
     }
 
     /// Format all currently visible (filtered) entries as copy-ready plain text.

@@ -1234,3 +1234,89 @@ fn hotkey_f_tight_fit_excludes_hidden_and_lamp_off_layers_utm() {
     assert!((state.camera.target_rtc - target_saved).length() < 1e-12);
     assert!((state.camera.distance - dist_saved).abs() < 1e-12);
 }
+
+#[test]
+fn vertices_toggle_populates_visible_surface_and_polygon_vertices_and_evicts_when_off() {
+    let mut state = AppState::new();
+    assert!(!state.show_vertices);
+
+    let tin = build_plane_tin(UTM_E, UTM_N, 100.0, |_x, _y| 100.0);
+    let surf_id = state.add_surface_tin("Topo", tin, None).unwrap();
+
+    let hidden_tin = build_plane_tin(UTM_E + 200.0, UTM_N, 50.0, |_x, _y| 95.0);
+    let hidden_surf_id = state.add_surface_tin("Hidden", hidden_tin, None).unwrap();
+    state
+        .surfaces
+        .iter_mut()
+        .find(|s| s.id == hidden_surf_id)
+        .unwrap()
+        .visible = false;
+    state.sync_surface_layer(&hidden_surf_id).unwrap();
+
+    let poly = BoundaryPolygon {
+        exterior: vec![
+            Vec2::new(UTM_E + 10.0, UTM_N + 10.0),
+            Vec2::new(UTM_E + 90.0, UTM_N + 10.0),
+            Vec2::new(UTM_E + 90.0, UTM_N + 90.0),
+            Vec2::new(UTM_E + 10.0, UTM_N + 90.0),
+        ],
+        holes: Vec::new(),
+    };
+    let feat = BoundaryFeature {
+        id: 1,
+        label: "PIT_BLOCK".to_string(),
+        source_layer: "DESIGN".to_string(),
+        aabb: poly.aabb().unwrap(),
+        area_2d: poly.area_2d(),
+        polygon: poly,
+        exterior_z: vec![100.0; 4],
+        holes_z: Vec::new(),
+    };
+    let bnd_id = state
+        .add_boundary_features("PitDesign", vec![feat], None)
+        .unwrap();
+
+    // Off by default -> zero vertex overlays built.
+    assert!(state
+        .vertex_manager
+        .get(&format!("surf:{surf_id}"))
+        .is_none());
+    assert!(state.vertex_manager.get(&format!("cad:{bnd_id}")).is_none());
+
+    // Toggle ON -> builds vertices for visible surface (4) & visible polygon (4), ignores hidden.
+    state.toggle_vertices();
+    assert!(state.show_vertices);
+    let surf_vtx = state
+        .vertex_manager
+        .get(&format!("surf:{surf_id}"))
+        .unwrap();
+    assert!(surf_vtx.visible);
+    assert_eq!(surf_vtx.cpu_geom.point_count(), 4);
+
+    let bnd_vtx = state.vertex_manager.get(&format!("cad:{bnd_id}")).unwrap();
+    assert!(bnd_vtx.visible);
+    assert_eq!(bnd_vtx.cpu_geom.point_count(), 4);
+
+    assert!(state
+        .vertex_manager
+        .get(&format!("surf:{hidden_surf_id}"))
+        .is_none());
+
+    // Toggle OFF -> hides all vertex overlays without deleting layer state.
+    state.toggle_vertices();
+    assert!(!state.show_vertices);
+    assert!(
+        !state
+            .vertex_manager
+            .get(&format!("surf:{surf_id}"))
+            .unwrap()
+            .visible
+    );
+    assert!(
+        !state
+            .vertex_manager
+            .get(&format!("cad:{bnd_id}"))
+            .unwrap()
+            .visible
+    );
+}

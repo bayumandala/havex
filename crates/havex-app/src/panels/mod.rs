@@ -2,6 +2,7 @@ pub mod analyse;
 pub mod batch_section;
 pub mod cross_section;
 pub mod diagnostics;
+pub mod element_inspect;
 pub mod export_havvr;
 pub mod feedback;
 pub mod layer_tree;

@@ -74,13 +74,14 @@ pub fn show_viewport3d(
     );
     let (mod_shift, mod_ctrl) =
         ui.input(|i| (i.modifiers.shift, i.modifiers.ctrl || i.modifiers.command));
+    let is_pick_box_mode = is_pick_mode || is_navigate;
     let is_pick_box_gesture =
-        is_pick_mode && (mod_shift || mod_ctrl || state.pick_box_drag.is_some());
-    let can_primary_pan = is_navigate
-        || (state.interaction_mode != InteractionMode::ZoomWindow
-            && !is_draw_box_mode
-            && !is_pick_box_gesture
-            && !ui.input(|i| i.pointer.could_any_button_be_click()));
+        is_pick_box_mode && (mod_shift || mod_ctrl || state.pick_box_drag.is_some());
+    let can_primary_pan = !is_pick_box_gesture
+        && (is_navigate
+            || (state.interaction_mode != InteractionMode::ZoomWindow
+                && !is_draw_box_mode
+                && !ui.input(|i| i.pointer.could_any_button_be_click())));
 
     if response.dragged_by(egui::PointerButton::Middle) {
         const ORBIT_SENSITIVITY: f64 = 0.006;
@@ -226,8 +227,9 @@ pub fn show_viewport3d(
         state.draw_box_start = None;
     }
 
-    // 2d. Shift+Drag (box select / add) and Ctrl+Drag (box deselect / remove) during polygon picking.
-    if is_pick_mode {
+    // 2d. Shift+Drag (box select / add) and Ctrl+Drag (box deselect / remove) during polygon picking
+    //     or normal (`Navigate`) element selection.
+    if is_pick_box_mode {
         if response.drag_started_by(egui::PointerButton::Primary) && (mod_shift || mod_ctrl) {
             if let Some(pos) = response.interact_pointer_pos() {
                 let mode = if mod_ctrl {
@@ -249,15 +251,28 @@ pub fn show_viewport3d(
                 if let Some(end_pos) = response.interact_pointer_pos() {
                     let x1 = (end_pos.x - rect.min.x).clamp(0.0, rect.width());
                     let y1 = (end_pos.y - rect.min.y).clamp(0.0, rect.height());
-                    if let Err(err) = state.apply_pick_box_screen_f64(
-                        f64::from(drag.start[0]),
-                        f64::from(drag.start[1]),
-                        f64::from(x1),
-                        f64::from(y1),
-                        f64::from(rect.width()),
-                        f64::from(rect.height()),
-                        drag.mode,
-                    ) {
+                    let res = if is_pick_mode {
+                        state.apply_pick_box_screen_f64(
+                            f64::from(drag.start[0]),
+                            f64::from(drag.start[1]),
+                            f64::from(x1),
+                            f64::from(y1),
+                            f64::from(rect.width()),
+                            f64::from(rect.height()),
+                            drag.mode,
+                        )
+                    } else {
+                        state.apply_normal_select_box_screen_f64(
+                            f64::from(drag.start[0]),
+                            f64::from(drag.start[1]),
+                            f64::from(x1),
+                            f64::from(y1),
+                            f64::from(rect.width()),
+                            f64::from(rect.height()),
+                            drag.mode,
+                        )
+                    };
+                    if let Err(err) = res {
                         state.last_error = Some(err.to_string());
                     }
                 }
@@ -276,12 +291,34 @@ pub fn show_viewport3d(
         state.analyse.hover_preview = None;
     }
 
+    let is_pointer_dragging = state.is_orbiting
+        || state.pick_box_drag.is_some()
+        || state.zoom_window_start.is_some()
+        || state.draw_box_start.is_some()
+        || response.dragged_by(egui::PointerButton::Primary)
+        || response.dragged_by(egui::PointerButton::Middle);
+    let is_scrolling = ui.input(|i| i.smooth_scroll_delta.y.abs() > 0.0);
+
     if let Some(pointer_pos) = response.hover_pos() {
         if rect.contains(pointer_pos) {
             let sx = f64::from(pointer_pos.x - rect.min.x);
             let sy = f64::from(pointer_pos.y - rect.min.y);
             let vw = f64::from(rect.width());
             let vh = f64::from(rect.height());
+
+            if is_pointer_dragging || is_scrolling {
+                state.clear_hover_element();
+            } else {
+                let now_secs = ui.input(|i| i.time);
+                if let Some(wait_secs) = state.advance_hover_dwell(sx as f32, sy as f32, now_secs) {
+                    ui.ctx()
+                        .request_repaint_after(std::time::Duration::from_secs_f64(
+                            wait_secs.max(0.016),
+                        ));
+                } else if let Err(err) = state.update_hover_element_at_screen(sx, sy, vw, vh) {
+                    state.last_error = Some(err.to_string());
+                }
+            }
 
             match state.pick_screen_f64(sx, sy, vw, vh) {
                 Ok(hit) => {
@@ -362,12 +399,45 @@ pub fn show_viewport3d(
                             ) {
                                 state.last_error = Some(err.to_string());
                             }
+                        } else if matches!(
+                            state.interaction_mode,
+                            InteractionMode::InspectElementDetails
+                                | InteractionMode::InspectElementStatistics
+                        ) {
+                            let open_details = matches!(
+                                state.interaction_mode,
+                                InteractionMode::InspectElementDetails
+                            );
+                            let open_stats = matches!(
+                                state.interaction_mode,
+                                InteractionMode::InspectElementStatistics
+                            );
+                            if let Err(err) = state.pick_element_at_screen(
+                                sx,
+                                sy,
+                                vw,
+                                vh,
+                                open_details,
+                                open_stats,
+                            ) {
+                                state.last_error = Some(err.to_string());
+                            }
+                        } else if is_navigate {
+                            if let Err(err) =
+                                state.select_element_at_screen(sx, sy, vw, vh, mod_shift, mod_ctrl)
+                            {
+                                state.last_error = Some(err.to_string());
+                            }
+                            if let Some(pick) = hit {
+                                state.last_click_pick = Some(pick);
+                            }
                         } else if let Some(pick) = hit {
                             match state.interaction_mode.clone() {
-                                InteractionMode::Navigate => {
-                                    state.last_click_pick = Some(pick);
-                                }
-                                InteractionMode::Measure3D | InteractionMode::MeasurePolyline => {}
+                                InteractionMode::Navigate => {}
+                                InteractionMode::Measure3D
+                                | InteractionMode::MeasurePolyline
+                                | InteractionMode::InspectElementDetails
+                                | InteractionMode::InspectElementStatistics => {}
                                 InteractionMode::PickVolumeBoundary { .. }
                                 | InteractionMode::DrawVolumeBoundaryBox { .. }
                                 | InteractionMode::PickSurfaceCropBoundary { .. } => {}
@@ -394,7 +464,11 @@ pub fn show_viewport3d(
                     state.last_error = Some(err.to_string());
                 }
             }
+        } else {
+            state.clear_hover_element();
         }
+    } else {
+        state.clear_hover_element();
     }
 
     if !ui.ctx().egui_wants_keyboard_input() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
@@ -425,6 +499,14 @@ pub fn show_viewport3d(
         state.pop_analyse_polyline_point();
     }
 
+    if matches!(state.interaction_mode, InteractionMode::Navigate)
+        && !state.element_inspect.selected_elements.is_empty()
+        && !ui.ctx().egui_wants_keyboard_input()
+        && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+    {
+        state.clear_viewport_selection();
+    }
+
     if !matches!(state.interaction_mode, InteractionMode::Navigate)
         && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
     {
@@ -441,6 +523,10 @@ pub fn show_viewport3d(
             InteractionMode::Measure3D | InteractionMode::MeasurePolyline => {
                 state.cancel_analyse_mode();
             }
+            InteractionMode::InspectElementDetails | InteractionMode::InspectElementStatistics => {
+                state.interaction_mode = InteractionMode::Navigate;
+                state.status_message = "Exited element inspection mode.".to_string();
+            }
             InteractionMode::PickVolumeBoundary { .. } => {
                 state.cancel_pick_volume_boundary();
             }
@@ -454,8 +540,10 @@ pub fn show_viewport3d(
         }
     }
 
-    // 4. Draw DXF text annotations, 3D XYZ pivot axis, measurement markers, section preview, and zoom window.
+    // 4. Draw DXF text annotations, normal selection, 3D XYZ pivot axis, measurement markers,
+    //    section preview, zoom window, hover tooltip, and Pickbox cursor.
     draw_text_annotations(ui, state, rect);
+    draw_viewport_selection_overlay(ui, state, rect);
     draw_boundary_pick_overlay(ui, state, rect);
     draw_pivot_axis_overlay(ui, state, rect);
     draw_measure_overlay(ui, state, rect);
@@ -463,6 +551,8 @@ pub fn show_viewport3d(
     draw_zoom_window_overlay(ui, state, rect, response.interact_pointer_pos());
     draw_volume_boundary_box_overlay(ui, state, rect, response.interact_pointer_pos());
     draw_pick_box_overlay(ui, state, rect, response.interact_pointer_pos());
+    draw_hover_element_tooltip(ui, state, rect, response.hover_pos(), is_pointer_dragging);
+    draw_pickbox_cursor(ui, state, rect, response.hover_pos(), is_pointer_dragging);
 
     // 5. Draw compact top-left performance & telemetry HUD.
     draw_stats_hud(ui, state, rect);
@@ -901,6 +991,8 @@ fn draw_stats_hud(ui: &egui::Ui, state: &AppState, rect: Rect) {
         InteractionMode::Navigate => "Navigate",
         InteractionMode::Measure3D => "Measure 3D",
         InteractionMode::MeasurePolyline => "Polyline / Area",
+        InteractionMode::InspectElementDetails => "Element Details (D)",
+        InteractionMode::InspectElementStatistics => "Element Statistics",
         InteractionMode::PickVolumeBoundary { .. } => "Pick Volume Boundary",
         InteractionMode::DrawVolumeBoundaryBox { .. } => "Draw Boundary Box",
         InteractionMode::PickSurfaceCropBoundary { .. } => "Pick Surface Crop",
@@ -1317,6 +1409,201 @@ fn draw_pick_box_overlay(ui: &egui::Ui, state: &AppState, rect: Rect, pointer_po
     );
 }
 
+fn draw_viewport_selection_overlay(ui: &egui::Ui, state: &AppState, rect: Rect) {
+    if state.element_inspect.selected_dot_cache.is_empty() {
+        return;
+    }
+
+    // Lines are rendered on the GPU via `VIEWPORT_SELECTION_OVERLAY_ID`; only project cached dots.
+    let painter = ui.painter_at(rect);
+    let vw = f64::from(rect.width());
+    let vh = f64::from(rect.height());
+    let highlight = Color32::from_rgb(0, 255, 224);
+    let dot_outline = Stroke::new(1.2, Color32::from_rgb(8, 16, 22));
+
+    for &v in &state.element_inspect.selected_dot_cache {
+        if let Some((sx, sy)) = state.project_world_to_screen(v, vw, vh) {
+            let p = Pos2::new(rect.min.x + sx, rect.min.y + sy);
+            painter.circle_filled(p, 3.8, highlight);
+            painter.circle_stroke(p, 3.8, dot_outline);
+        }
+    }
+}
+
+/// Format an `f64` coordinate with thousands separators and 2 decimals (e.g. `421,321.37`).
+fn format_coord_grouped(val: f64) -> String {
+    if !val.is_finite() {
+        return "-".to_string();
+    }
+    let neg = val < 0.0;
+    let formatted = format!("{:.2}", val.abs());
+    let (int_part, frac_part) = formatted.split_once('.').unwrap_or((&formatted, "00"));
+    let mut grouped = String::with_capacity(int_part.len() + int_part.len() / 3 + 5);
+    if neg {
+        grouped.push('-');
+    }
+    let len = int_part.len();
+    for (i, ch) in int_part.chars().enumerate() {
+        if i > 0 && (len - i) % 3 == 0 {
+            grouped.push(',');
+        }
+        grouped.push(ch);
+    }
+    grouped.push('.');
+    grouped.push_str(frac_part);
+    grouped
+}
+
+fn draw_hover_element_tooltip(
+    ui: &egui::Ui,
+    state: &AppState,
+    rect: Rect,
+    pointer_pos: Option<Pos2>,
+    is_pointer_dragging: bool,
+) {
+    if is_pointer_dragging {
+        return;
+    }
+    let Some(pos) = pointer_pos.filter(|p| rect.contains(*p)) else {
+        return;
+    };
+    let Some(ref info) = state.element_inspect.hover_element else {
+        return;
+    };
+
+    let painter = ui.painter_at(rect);
+    let header_font = theme::font_ui_medium(theme::SIZE_MICRO);
+    let body_font = theme::font_mono(theme::SIZE_MICRO);
+    let label_color = theme::TEXT_SECONDARY;
+    let value_color = theme::TEXT_PRIMARY;
+    let header_text_color = Color32::WHITE;
+    let header_bg = theme::TOOLTIP_HEADER_BG;
+    let body_bg = theme::TOOLTIP_BODY_BG;
+    let border = Stroke::new(1.0, theme::TOOLTIP_BORDER);
+
+    let rows: [(&str, String); 6] = [
+        ("Design file:", info.file_group.clone()),
+        ("Layer name:", info.layer_name.clone()),
+        ("Element ID:", info.element_id.to_string()),
+        ("X :", format_coord_grouped(info.hit_point.x)),
+        ("Y :", format_coord_grouped(info.hit_point.y)),
+        ("Z :", format_coord_grouped(info.hit_point.z)),
+    ];
+
+    let header_galley = painter.layout_no_wrap(
+        info.kind.label().to_string(),
+        header_font,
+        header_text_color,
+    );
+    let mut label_galleys = Vec::with_capacity(rows.len());
+    let mut value_galleys = Vec::with_capacity(rows.len());
+    let mut max_label_w = 0.0_f32;
+    let mut max_value_w = 0.0_f32;
+    let mut row_h = 11.0_f32;
+    let row_count = rows.len();
+    for (lbl, val) in rows {
+        let lg = painter.layout_no_wrap(lbl.to_string(), body_font.clone(), label_color);
+        let vg = painter.layout_no_wrap(val, body_font.clone(), value_color);
+        max_label_w = max_label_w.max(lg.size().x);
+        max_value_w = max_value_w.max(vg.size().x);
+        row_h = row_h.max(lg.size().y).max(vg.size().y);
+        label_galleys.push(lg);
+        value_galleys.push(vg);
+    }
+
+    let pad_x = 5.0_f32;
+    let pad_y = 2.0_f32;
+    let col_gap = 6.0_f32;
+    // Trim 1.5px of font line-height leading so rows sit tightly together without overlap.
+    let row_step = (row_h - 1.5).max(11.0);
+    let header_h = header_galley.size().y + 3.0;
+    let body_h = (row_count as f32) * row_step + pad_y * 2.0 + 1.0;
+    let box_w = (max_label_w + col_gap + max_value_w + pad_x * 2.0)
+        .max(header_galley.size().x + pad_x * 2.0)
+        .max(136.0);
+    let box_h = header_h + body_h;
+
+    // Position slightly below-right of cursor, flipping/clamping inside viewport rect.
+    let mut x = pos.x + 12.0;
+    let mut y = pos.y + 14.0;
+    if x + box_w > rect.max.x - 6.0 {
+        x = (pos.x - box_w - 10.0).max(rect.min.x + 6.0);
+    }
+    if y + box_h > rect.max.y - 6.0 {
+        y = (pos.y - box_h - 10.0).max(rect.min.y + 6.0);
+    }
+
+    let card_rect = Rect::from_min_size(Pos2::new(x, y), EguiVec2::new(box_w, box_h));
+    let header_rect = Rect::from_min_size(card_rect.min, EguiVec2::new(box_w, header_h));
+
+    // Subtle drop shadow
+    painter.rect_filled(
+        card_rect.translate(EguiVec2::new(2.0, 2.0)),
+        2.0,
+        Color32::from_black_alpha(75),
+    );
+    painter.rect_filled(card_rect, 2.0, body_bg);
+    painter.rect_filled(header_rect, 0.0, header_bg);
+    painter.rect_stroke(card_rect, 2.0, border, egui::StrokeKind::Outside);
+
+    painter.galley(
+        Pos2::new(
+            header_rect.min.x + pad_x,
+            header_rect.center().y - header_galley.size().y * 0.5,
+        ),
+        header_galley,
+        header_text_color,
+    );
+
+    let mut cur_y = header_rect.max.y + pad_y;
+    let val_x = card_rect.min.x + pad_x + max_label_w + col_gap;
+    for (lg, vg) in label_galleys.into_iter().zip(value_galleys) {
+        painter.galley(Pos2::new(card_rect.min.x + pad_x, cur_y), lg, label_color);
+        painter.galley(Pos2::new(val_x, cur_y), vg, value_color);
+        cur_y += row_step;
+    }
+}
+
+/// Returns `true` when the active interaction mode uses the CAD Pickbox cursor instead of the
+/// default OS pointer.
+#[inline]
+pub fn is_pickbox_cursor_mode(mode: &InteractionMode) -> bool {
+    !matches!(mode, InteractionMode::Navigate)
+}
+
+fn draw_pickbox_cursor(
+    ui: &egui::Ui,
+    state: &AppState,
+    rect: Rect,
+    pointer_pos: Option<Pos2>,
+    is_pointer_dragging: bool,
+) {
+    if !is_pickbox_cursor_mode(&state.interaction_mode) || is_pointer_dragging {
+        return;
+    }
+    let Some(pos) = pointer_pos.filter(|p| rect.contains(*p)) else {
+        return;
+    };
+
+    ui.ctx().set_cursor_icon(egui::CursorIcon::None);
+
+    let painter = ui.painter_at(rect);
+    let pick_rect = Rect::from_center_size(pos, EguiVec2::splat(12.0));
+    painter.rect_stroke(
+        pick_rect,
+        0.0,
+        Stroke::new(3.0, Color32::from_black_alpha(190)),
+        egui::StrokeKind::Middle,
+    );
+    painter.rect_stroke(
+        pick_rect,
+        0.0,
+        Stroke::new(1.5, Color32::from_rgb(245, 250, 255)),
+        egui::StrokeKind::Middle,
+    );
+    painter.circle_filled(pos, 1.3, Color32::from_rgb(0, 255, 224));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1535,5 +1822,290 @@ mod tests {
         };
         assert_eq!(poly.exterior.len(), 4);
         assert!(poly.area_2d() > 1.0);
+    }
+
+    #[test]
+    fn format_coord_grouped_formats_utm_coordinates() {
+        assert_eq!(format_coord_grouped(421_321.37), "421,321.37");
+        assert_eq!(format_coord_grouped(9_690_880.89), "9,690,880.89");
+        assert_eq!(format_coord_grouped(15.17), "15.17");
+        assert_eq!(format_coord_grouped(-1_234.5), "-1,234.50");
+        assert_eq!(format_coord_grouped(f64::NAN), "-");
+    }
+
+    #[test]
+    fn pickbox_cursor_active_in_selection_modes_and_default_in_navigate() {
+        assert!(!is_pickbox_cursor_mode(&InteractionMode::Navigate));
+        assert!(is_pickbox_cursor_mode(&pick_boundary_mode()));
+        assert!(is_pickbox_cursor_mode(
+            &InteractionMode::PickSurfaceCropBoundary {
+                selected: Vec::new()
+            }
+        ));
+        assert!(is_pickbox_cursor_mode(
+            &InteractionMode::InspectElementDetails
+        ));
+        assert!(is_pickbox_cursor_mode(
+            &InteractionMode::InspectElementStatistics
+        ));
+        assert!(is_pickbox_cursor_mode(&InteractionMode::Measure3D));
+        assert!(is_pickbox_cursor_mode(&InteractionMode::DrawSectionLine));
+    }
+
+    #[test]
+    fn hover_tooltip_and_normal_selection_click_shift_ctrl_box_utm() {
+        use crate::state::InspectedElementKind;
+        use havex_geom::{Polyline3D, StringSet};
+        use havex_io::{EntityIdTable, RawImportData};
+
+        let mut state = AppState::new();
+        let e0 = 421_300.0_f64;
+        let n0 = 9_690_880.0_f64;
+        let z0 = 15.17_f64;
+
+        let line1 = Polyline3D {
+            layer: "251119_P08_COMB".to_string(),
+            string_id: None,
+            closed: false,
+            vertices: vec![Vec3::new(e0, n0, z0), Vec3::new(e0 + 40.0, n0, z0)],
+        };
+        let poly2 = Polyline3D {
+            layer: "251119_P08_COMB".to_string(),
+            string_id: None,
+            closed: true,
+            vertices: vec![
+                Vec3::new(e0, n0 + 30.0, z0),
+                Vec3::new(e0 + 40.0, n0 + 30.0, z0),
+                Vec3::new(e0 + 40.0, n0 + 60.0, z0),
+                Vec3::new(e0, n0 + 60.0, z0),
+            ],
+        };
+
+        let raw = RawImportData {
+            strings: StringSet {
+                polylines: vec![line1, poly2],
+            },
+            entity_ids: EntityIdTable {
+                point_ids: Vec::new(),
+                polyline_ids: vec![168_340, 168_341],
+                text_ids: Vec::new(),
+                mesh_triangle_ids: Vec::new(),
+                next_entity_id: 168_342,
+            },
+            ..Default::default()
+        };
+
+        let layer = crate::state::BoundaryLayerState {
+            id: "cad_1".to_string(),
+            name: "251119_P08_COMB".to_string(),
+            source_path: None,
+            file_group_name: Some("251119_p814_combine".to_string()),
+            features: Vec::new(),
+            raw_data: Some(raw),
+            cold_source: None,
+            hvxgrp_cold_source: None,
+            estimated_ram_bytes: 0,
+            last_access_tick: 0,
+            bounds_aabb: Some(havex_geom::Aabb3::new(
+                Vec3::new(e0, n0, z0),
+                Vec3::new(e0 + 40.0, n0 + 60.0, z0),
+            )),
+            built_surface_id: None,
+            visible: true,
+            display_visible: true,
+            color: [1.0, 1.0, 1.0, 1.0],
+            line_width_px: 1.5,
+            linetype: havex_io::LineTypePattern::default(),
+            use_entity_styles: false,
+            elevation_z: z0,
+            show_texts: true,
+            show_annotations: true,
+            texts: Vec::new(),
+            audit_recipe: None,
+            source_origin: None,
+            source_status: havex_domain::ExternalLinkStatus::Available,
+        };
+        state.boundaries.push(layer);
+        state.project_origin = Some([e0 + 20.0, n0 + 30.0, z0]);
+        state.camera.project_origin = [e0 + 20.0, n0 + 30.0, z0];
+        state.set_top_view_north_up();
+        assert!(state.fit_camera_to_visible(800.0 / 600.0).is_ok());
+
+        let vw = 800.0;
+        let vh = 600.0;
+        let line_mid = Vec3::new(e0 + 20.0, n0, z0);
+        let poly_edge = Vec3::new(e0 + 20.0, n0 + 30.0, z0);
+        let Some((lx, ly)) = state.project_world_to_screen(line_mid, vw, vh) else {
+            panic!("line midpoint should project to screen");
+        };
+        let Some((px, py)) = state.project_world_to_screen(poly_edge, vw, vh) else {
+            panic!("polygon edge should project to screen");
+        };
+
+        // 1. Hover on line edge populates MineScape-style tooltip info in f64 UTM.
+        assert!(state
+            .update_hover_element_at_screen(f64::from(lx), f64::from(ly), vw, vh)
+            .is_ok());
+        let Some(hover) = state.element_inspect.hover_element.as_ref() else {
+            panic!("hover element should be detected");
+        };
+        assert_eq!(hover.kind, InspectedElementKind::Line);
+        assert_eq!(hover.file_group, "251119_p814_combine");
+        assert_eq!(hover.layer_name, "251119_P08_COMB");
+        assert_eq!(hover.element_id, 168_340);
+        assert!((hover.hit_point.x - line_mid.x).abs() < 1e-2);
+        assert!((hover.hit_point.y - line_mid.y).abs() < 1e-2);
+        assert!((hover.hit_point.z - z0).abs() < 1e-6);
+
+        // Moving pointer to empty corner clears hover tooltip.
+        assert!(state
+            .update_hover_element_at_screen(5.0, 5.0, vw, vh)
+            .is_ok());
+        assert!(state.element_inspect.hover_element.is_none());
+
+        // 2. Single click selects line1; Shift+click adds poly2; Ctrl+click deselects line1.
+        assert_eq!(
+            state
+                .select_element_at_screen(f64::from(lx), f64::from(ly), vw, vh, false, false)
+                .ok(),
+            Some(1)
+        );
+        assert_eq!(
+            state.element_inspect.selected_elements[0].element_id,
+            168_340
+        );
+
+        assert_eq!(
+            state
+                .select_element_at_screen(f64::from(px), f64::from(py), vw, vh, true, false)
+                .ok(),
+            Some(2)
+        );
+
+        assert_eq!(
+            state
+                .select_element_at_screen(f64::from(lx), f64::from(ly), vw, vh, false, true)
+                .ok(),
+            Some(1)
+        );
+        assert_eq!(
+            state.element_inspect.selected_elements[0].element_id,
+            168_341
+        );
+
+        // Resolving selected polygon returns all 4 vertices and closed=true for dot/highlight overlay.
+        let Some((verts, closed)) =
+            state.resolve_selected_element_vertices(&state.element_inspect.selected_elements[0])
+        else {
+            panic!("selected polygon vertices should resolve");
+        };
+        assert_eq!(verts.len(), 4);
+        assert!(closed);
+
+        // Clicking empty space clears selection.
+        assert_eq!(
+            state
+                .select_element_at_screen(5.0, 5.0, vw, vh, false, false)
+                .ok(),
+            Some(0)
+        );
+
+        // 3. Marquee box Shift+Drag adds both elements; Ctrl+Drag removes line1.
+        let added = state
+            .apply_normal_select_box_screen_f64(0.0, 0.0, vw, vh, vw, vh, PickBoxMode::Add)
+            .ok();
+        assert_eq!(added, Some(2));
+        assert_eq!(state.element_inspect.selected_elements.len(), 2);
+
+        let removed = state
+            .apply_normal_select_box_screen_f64(
+                f64::from(lx) - 10.0,
+                f64::from(ly) - 10.0,
+                f64::from(lx) + 10.0,
+                f64::from(ly) + 10.0,
+                vw,
+                vh,
+                PickBoxMode::Remove,
+            )
+            .ok();
+        assert_eq!(removed, Some(1));
+        assert_eq!(state.element_inspect.selected_elements.len(), 1);
+        assert_eq!(
+            state.element_inspect.selected_elements[0].element_id,
+            168_341
+        );
+    }
+
+    #[test]
+    fn navigate_shift_drag_draws_selection_box_without_panning() {
+        let ctx = egui::Context::default();
+        let mut state = AppState::new();
+        state.interaction_mode = InteractionMode::Navigate;
+        let initial_target = state.camera.target_world();
+
+        let step_with_mods = |state: &mut AppState,
+                              time: f64,
+                              modifiers: egui::Modifiers,
+                              events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, EguiVec2::new(800.0, 600.0))),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                ui.ctx().input_mut(|i| i.modifiers = modifiers);
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let _ = show_viewport3d(ui, state, None);
+                });
+            });
+            out.textures_delta.clear();
+        };
+
+        step_with_mods(&mut state, 0.0, egui::Modifiers::NONE, vec![]);
+        step_with_mods(
+            &mut state,
+            0.05,
+            egui::Modifiers::SHIFT,
+            vec![
+                egui::Event::PointerMoved(Pos2::new(200.0, 200.0)),
+                egui::Event::PointerButton {
+                    pos: Pos2::new(200.0, 200.0),
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::SHIFT,
+                },
+            ],
+        );
+        step_with_mods(
+            &mut state,
+            0.10,
+            egui::Modifiers::SHIFT,
+            vec![egui::Event::PointerMoved(Pos2::new(340.0, 320.0))],
+        );
+
+        let moved = state.camera.target_world().distance_3d(initial_target);
+        assert!(
+            moved < 1e-9,
+            "expected no pan during Shift+Drag marquee select in Navigate mode, moved={moved}"
+        );
+        assert!(state.pick_box_drag.is_some());
+    }
+
+    #[test]
+    fn hover_tooltip_requires_one_second_stationary_cursor() {
+        let mut state = AppState::new();
+        // Initial pointer position starts the 1.0s dwell timer.
+        assert_eq!(state.advance_hover_dwell(120.0, 240.0, 10.0), Some(1.0));
+        // Still stationary at +0.6s -> 0.4s remaining.
+        let Some(rem) = state.advance_hover_dwell(120.2, 240.1, 10.6) else {
+            panic!("expected dwell wait before 1.0s");
+        };
+        assert!((rem - 0.4).abs() < 1e-6);
+        // Stationary at +1.0s -> ready (None).
+        assert_eq!(state.advance_hover_dwell(120.0, 240.0, 11.0), None);
+        // Moving cursor resets timer immediately.
+        assert_eq!(state.advance_hover_dwell(130.0, 240.0, 11.2), Some(1.0));
+        assert!(state.element_inspect.hover_element.is_none());
     }
 }

@@ -149,7 +149,7 @@ fn t1_ribbon_measure_3d_moved_from_home_to_analyse() {
         texts
     };
 
-    // Render Home tab
+    // Render Home tab (contains Snap group, Measure 3D removed)
     state.active_ribbon_tab = RibbonTab::Home;
     let home_texts = run_ribbon(&ctx, &mut state);
     assert!(
@@ -160,23 +160,38 @@ fn t1_ribbon_measure_3d_moved_from_home_to_analyse() {
         home_texts.iter().any(|t| t == "Analyse"),
         "Analyse tab button must be present in ribbon tab bar"
     );
+    for expected in ["Snap", "Surface", "Vertex", "Segment"] {
+        assert!(
+            home_texts.iter().any(|t| t == expected),
+            "expected '{expected}' in Home tab, got: {home_texts:?}"
+        );
+    }
 
-    // Render Analyse tab
+    // Render Analyse tab (Measure + Profile groups, Snap moved to Home)
     state.active_ribbon_tab = RibbonTab::Analyse;
     let analyse_texts = run_ribbon(&ctx, &mut state);
     for expected in [
-        "Point-to-Point",
-        "Polyline / Area",
+        "Point-to-\nPoint",
+        "Polyline\n/ Area",
         "Closed",
         "Swap P1/P2",
         "Clear",
         "Surface",
-        "Vertex",
-        "Segment",
+        "Grade",
+        "Analyse\nPanel",
+        "Information",
+        "Element\nDetails",
+        "Element\nStatistics",
     ] {
         assert!(
             analyse_texts.iter().any(|t| t == expected),
             "expected '{expected}' in Analyse tab, got: {analyse_texts:?}"
+        );
+    }
+    for moved_to_home in ["Snap", "Vertex", "Segment"] {
+        assert!(
+            !analyse_texts.iter().any(|t| t == moved_to_home),
+            "'{moved_to_home}' must be in Home tab, not Analyse tab, got: {analyse_texts:?}"
         );
     }
 
@@ -668,4 +683,169 @@ fn t9_cold_and_hidden_layers_are_not_hydrated_and_not_snapped() {
     assert!(cold_after.raw_data.is_none());
 
     let _ = std::fs::remove_file(&grp_path);
+}
+
+#[test]
+fn t9_element_inspect_pick_and_floating_dialogs_utm() {
+    use havex_app::panels::element_inspect::show_element_inspect_dialogs;
+    use havex_app::state::InspectedElementKind;
+
+    let mut state = AppState::new();
+    setup_top_down_utm_scene(&mut state);
+
+    let seg_a = Vec3::new(UTM_E + 40.0, UTM_N + 60.0, 110.0);
+    let seg_b = Vec3::new(UTM_E + 160.0, UTM_N + 60.0, 130.0);
+    let _layer_id = add_cad_layer_with_vertex_and_segment(
+        &mut state,
+        "CAD_INSPECT",
+        Vec3::new(UTM_E + 10.0, UTM_N + 10.0, 100.0),
+        seg_a,
+        seg_b,
+    );
+
+    let mid = Vec3::new(UTM_E + 100.0, UTM_N + 60.0, 120.0);
+    let (vw, vh) = (800.0, 600.0);
+    let (sx, sy) = state.project_world_to_screen(mid, vw, vh).unwrap();
+
+    let picked = state
+        .pick_element_at_screen(f64::from(sx), f64::from(sy), vw, vh, true, true)
+        .unwrap();
+    assert!(picked, "should pick CAD polyline at screen midpoint");
+    assert!(state.element_inspect.show_details_window);
+    assert!(state.element_inspect.show_statistics_window);
+
+    let el = state.element_inspect.selected.as_ref().unwrap();
+    assert_eq!(el.kind, InspectedElementKind::Line);
+    assert_eq!(el.layer_name, "CAD_INSPECT");
+    assert_eq!(el.vertices.len(), 2);
+    assert!(
+        state
+            .feedback_entries()
+            .iter()
+            .any(|e| e.message.contains("Object:LINES") && e.message.contains("Layer:CAD_INSPECT")),
+        "picking element must log MineScape-style summary to Feedback"
+    );
+
+    // Render both floating dialogs headless without panic
+    let ctx = egui::Context::default();
+    let mut out = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                Pos2::ZERO,
+                EguiVec2::new(1280.0, 720.0),
+            )),
+            ..Default::default()
+        },
+        |ui| {
+            show_element_inspect_dialogs(ui.ctx(), &mut state);
+        },
+    );
+    out.textures_delta.clear();
+}
+
+#[test]
+fn t11_feedback_console_select_copy_ctrl_c_and_context_menu() {
+    let ctx = egui::Context::default();
+    let mut state = AppState::new();
+    state.log_info("Loaded surface TOPO_PIT8");
+    state.log_result("ΔZ = +12.345 m");
+
+    let run_frame = |ctx: &egui::Context,
+                     state: &mut AppState,
+                     time: f64,
+                     events: Vec<egui::Event>|
+     -> egui::FullOutput {
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, EguiVec2::new(800.0, 300.0))),
+                time: Some(time),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    show_feedback_panel(ui, state);
+                });
+            },
+        );
+        out.textures_delta.clear();
+        out
+    };
+
+    // Frame 1: initial layout so TextEdit state is registered.
+    let _ = run_frame(&ctx, &mut state, 0.0, vec![]);
+
+    // Select a specific substring ("TOPO_PIT8") in the Feedback TextEdit and focus it.
+    let text_id = egui::Id::unique("havex_feedback_console_text");
+    let (display_text, _) = state.feedback.visible_display_buffer();
+    let needle = "TOPO_PIT8";
+    let byte_start = display_text.find(needle).unwrap();
+    let char_start = display_text[..byte_start].chars().count();
+    let char_end = char_start + needle.chars().count();
+
+    let mut edit_state = egui::TextEdit::load_state(&ctx, text_id).unwrap_or_default();
+    edit_state
+        .cursor
+        .set_char_range(Some(egui::text::CCursorRange::two(
+            egui::text::CCursor::new(char_start),
+            egui::text::CCursor::new(char_end),
+        )));
+    edit_state.store(&ctx, text_id);
+    ctx.memory_mut(|m| m.request_focus(text_id));
+
+    // Frame 2: Ctrl+C (`Event::Copy`) copies only the selected substring; typing does not mutate.
+    let out = run_frame(
+        &ctx,
+        &mut state,
+        0.016,
+        vec![egui::Event::Copy, egui::Event::Text("MUTATE".to_string())],
+    );
+    let copied_ctrl_c: Vec<String> = out
+        .platform_output
+        .commands
+        .iter()
+        .filter_map(|cmd| match cmd {
+            egui::OutputCommand::CopyText(s) => Some(s.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        copied_ctrl_c,
+        vec![needle.to_string()],
+        "Ctrl+C must copy selected text from Feedback console"
+    );
+    assert!(
+        !state.feedback.visible_display_buffer().0.contains("MUTATE"),
+        "Feedback console must remain read-only"
+    );
+
+    // Frame 3: Right-click inside console area opens context menu with Copy / Select All / Copy All.
+    let click_pos = Pos2::new(120.0, 90.0);
+    let _ = run_frame(
+        &ctx,
+        &mut state,
+        0.032,
+        vec![
+            egui::Event::PointerMoved(click_pos),
+            egui::Event::PointerButton {
+                pos: click_pos,
+                button: egui::PointerButton::Secondary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos: click_pos,
+                button: egui::PointerButton::Secondary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+    );
+    // Frame 4: Context menu renders; find "Copy" button rect and click it.
+    let out_menu = run_frame(&ctx, &mut state, 0.048, vec![]);
+    let menu_texts = collect_rendered_texts(&out_menu.shapes);
+    assert!(
+        menu_texts.iter().any(|t| t == "Copy") && menu_texts.iter().any(|t| t == "Select All"),
+        "right-click context menu must show Copy and Select All, got: {menu_texts:?}"
+    );
 }

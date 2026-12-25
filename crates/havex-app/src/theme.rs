@@ -40,6 +40,18 @@ pub const COLOR_WARNING: Color32 = Color32::from_rgb(245, 185, 85);
 pub const COLOR_SUCCESS: Color32 = Color32::from_rgb(120, 215, 155);
 pub const COLOR_INFO: Color32 = Color32::from_rgb(120, 190, 255);
 
+/// Dark-mode panel, card, table, and floating tooltip surface tokens.
+pub const SURFACE_CONSOLE: Color32 = Color32::from_rgb(16, 19, 24);
+pub const SURFACE_TABLE_HEADER: Color32 = Color32::from_rgb(26, 28, 33);
+pub const SURFACE_CARD: Color32 = Color32::from_rgb(30, 33, 39);
+pub const SURFACE_ROW_STRIPE: Color32 = Color32::from_rgb(35, 38, 44);
+pub const BORDER_SUBTLE: Color32 = Color32::from_rgb(56, 60, 68);
+pub const BORDER_SWATCH: Color32 = Color32::from_rgb(90, 96, 108);
+/// High-contrast (>= 7:1 vs white) dark header & body for viewport hover element tooltips.
+pub const TOOLTIP_HEADER_BG: Color32 = Color32::from_rgb(66, 72, 82);
+pub const TOOLTIP_BODY_BG: Color32 = Color32::from_rgba_premultiplied(27, 31, 36, 244);
+pub const TOOLTIP_BORDER: Color32 = Color32::from_rgb(86, 94, 108);
+
 /// Primary action button (calm accent blue with high-contrast white text).
 pub fn primary_button(label: impl Into<String>) -> egui::Button<'static> {
     egui::Button::new(
