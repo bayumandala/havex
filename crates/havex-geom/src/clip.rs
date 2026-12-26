@@ -37,15 +37,69 @@ pub fn clip_tin_to_boundaries(
     boundaries: &[BoundaryPolygon],
     min_triangle_area: f64,
 ) -> Result<TinMesh, GeomError> {
+    if boundaries.is_empty() {
+        return Err(GeomError::InvalidBoundaryPolygon(
+            "at least one boundary polygon is required".to_string(),
+        ));
+    }
+    clip_tin_to_inclusive_exclusive(mesh, bvh, boundaries, &[], min_triangle_area)
+}
+
+/// Clip a `TinMesh` exactly against optional `inclusive` and `exclusive` 2D `BoundaryPolygon`s.
+///
+/// Semantics:
+/// - Both non-empty: keeps `Union(inclusive) \ Union(exclusive)` (`exclusive` always overrides
+///   `inclusive`, independent of polygon order).
+/// - `inclusive` empty and `exclusive` non-empty: keeps the full `mesh` minus `Union(exclusive)`.
+/// - `exclusive` empty and `inclusive` non-empty: equivalent to [`clip_tin_to_boundaries`].
+pub fn clip_tin_to_inclusive_exclusive(
+    mesh: &TinMesh,
+    bvh: &FlatBvh,
+    inclusive: &[BoundaryPolygon],
+    exclusive: &[BoundaryPolygon],
+    min_triangle_area: f64,
+) -> Result<TinMesh, GeomError> {
     if !min_triangle_area.is_finite() || min_triangle_area < 0.0 {
         return Err(GeomError::InvalidTolerance(min_triangle_area));
     }
     if mesh.triangles.is_empty() {
         return Err(GeomError::EmptyInput);
     }
-    if boundaries.is_empty() {
+    if inclusive.is_empty() && exclusive.is_empty() {
         return Err(GeomError::InvalidBoundaryPolygon(
             "at least one boundary polygon is required".to_string(),
+        ));
+    }
+
+    let synthetic_outer;
+    let effective_inclusive: &[BoundaryPolygon] = if inclusive.is_empty() {
+        let mesh_xy = mesh.aabb.xy();
+        let pad =
+            ((mesh_xy.max.x - mesh_xy.min.x).max(mesh_xy.max.y - mesh_xy.min.y) * 0.05).max(1.0);
+        synthetic_outer = [BoundaryPolygon {
+            exterior: vec![
+                Vec2::new(mesh_xy.min.x - pad, mesh_xy.min.y - pad),
+                Vec2::new(mesh_xy.max.x + pad, mesh_xy.min.y - pad),
+                Vec2::new(mesh_xy.max.x + pad, mesh_xy.max.y + pad),
+                Vec2::new(mesh_xy.min.x - pad, mesh_xy.max.y + pad),
+            ],
+            holes: Vec::new(),
+        }];
+        &synthetic_outer
+    } else {
+        inclusive
+    };
+
+    let (union, inclusive_count) = if exclusive.is_empty() {
+        let u = triangulate_boundaries_union_local(effective_inclusive)?;
+        let count = u.polygons_local.len();
+        (u, count)
+    } else {
+        triangulate_inclusive_exclusive_local(effective_inclusive, exclusive)?
+    };
+    if !union.union_aabb.intersects(mesh.aabb.xy()) {
+        return Err(GeomError::DegenerateMesh(
+            "clipping produced zero valid triangles inside boundaries".to_string(),
         ));
     }
 
@@ -64,13 +118,6 @@ pub fn clip_tin_to_boundaries(
 
     let mut cand_tris: Vec<u32> = Vec::new();
     let mut b_cands: Vec<u32> = Vec::new();
-
-    let union = triangulate_boundaries_union_local(boundaries)?;
-    if !union.union_aabb.intersects(mesh.aabb.xy()) {
-        return Err(GeomError::DegenerateMesh(
-            "clipping produced zero valid triangles inside boundaries".to_string(),
-        ));
-    }
 
     let frame = union.frame;
     let boundary_tris_local = union.triangles_local;
@@ -150,6 +197,20 @@ pub fn clip_tin_to_boundaries(
             }
         }
 
+        let (inc_polys, exc_polys) = union.polygons_local.split_at(inclusive_count);
+        let pt_strictly_in_domain = |pt: Vec2| -> bool {
+            let in_inc = inc_polys.iter().any(|(ext_l, holes_l, bb_l)| {
+                bb_l.contains_point(pt) && is_strictly_inside_polygon(pt, ext_l, holes_l)
+            });
+            if !in_inc {
+                return false;
+            }
+            !exc_polys.iter().any(|(ext_l, holes_l, bb_l)| {
+                bb_l.contains_point(pt)
+                    && point_in_ring_raycast(pt, ext_l)
+                    && !holes_l.iter().any(|h| point_in_ring_raycast(pt, h))
+            })
+        };
         let strictly_inside = !triangle_touches_boundary_indexed(
             la,
             lb,
@@ -158,14 +219,9 @@ pub fn clip_tin_to_boundaries(
             &all_boundary_edges_local,
             &boundary_edge_bvh,
             &mut edge_cands,
-        ) && union.polygons_local.iter().any(|(ext_l, holes_l, bb_l)| {
-            bb_l.contains_point(la)
-                && bb_l.contains_point(lb)
-                && bb_l.contains_point(lc)
-                && is_strictly_inside_polygon(la, ext_l, holes_l)
-                && is_strictly_inside_polygon(lb, ext_l, holes_l)
-                && is_strictly_inside_polygon(lc, ext_l, holes_l)
-        });
+        ) && pt_strictly_in_domain(la)
+            && pt_strictly_in_domain(lb)
+            && pt_strictly_in_domain(lc);
 
         if strictly_inside {
             let w0 = weld_vertex(
@@ -555,6 +611,79 @@ fn build_boundary_arrangement_cdt(
         union_aabb,
         polygons_local,
     })
+}
+
+/// Triangulate the exact 2D boolean difference `Union(inclusive) \ Union(exclusive)` into
+/// pairwise-disjoint CCW triangles in a shared `LocalFrame`.
+fn triangulate_inclusive_exclusive_local(
+    inclusive: &[BoundaryPolygon],
+    exclusive: &[BoundaryPolygon],
+) -> Result<(UnionBoundaryTriangulation, usize), GeomError> {
+    let mut refs: Vec<&BoundaryPolygon> = Vec::with_capacity(inclusive.len() + exclusive.len());
+    refs.extend(inclusive.iter());
+    refs.extend(exclusive.iter());
+    let inc_count = inclusive.len();
+
+    let arr = build_boundary_arrangement_cdt(&refs)?;
+    let (inc_polys, exc_polys) = arr.polygons_local.split_at(inc_count);
+
+    let mut triangles_local = Vec::with_capacity(arr.cdt.triangles.len());
+    let mut area_sum = 0.0;
+    let mut area_comp = 0.0;
+    for &[i0, i1, i2] in &arr.cdt.triangles {
+        let (Some(a), Some(b), Some(c)) = (
+            arr.cdt.vertex_vec3(i0),
+            arr.cdt.vertex_vec3(i1),
+            arr.cdt.vertex_vec3(i2),
+        ) else {
+            continue;
+        };
+        let a2 = a.xy();
+        let b2 = b.xy();
+        let c2 = c.xy();
+        let centroid = Vec2::new((a2.x + b2.x + c2.x) / 3.0, (a2.y + b2.y + c2.y) / 3.0);
+        let in_inc = inc_polys.iter().any(|(ext_l, holes_l, bb_l)| {
+            bb_l.contains_point(centroid)
+                && point_in_ring_raycast(centroid, ext_l)
+                && !holes_l.iter().any(|h| point_in_ring_raycast(centroid, h))
+        });
+        if !in_inc {
+            continue;
+        }
+        let in_exc = exc_polys.iter().any(|(ext_l, holes_l, bb_l)| {
+            bb_l.contains_point(centroid)
+                && point_in_ring_raycast(centroid, ext_l)
+                && !holes_l.iter().any(|h| point_in_ring_raycast(centroid, h))
+        });
+        if !in_exc {
+            let tri_area = 0.5 * orient2d_raw(a2, b2, c2).abs();
+            let t = area_sum + tri_area;
+            if area_sum.abs() >= tri_area.abs() {
+                area_comp += (area_sum - t) + tri_area;
+            } else {
+                area_comp += (tri_area - t) + area_sum;
+            }
+            area_sum = t;
+            triangles_local.push([a2, b2, c2]);
+        }
+    }
+
+    if triangles_local.is_empty() {
+        return Err(GeomError::DegenerateMesh(
+            "clipping produced zero valid triangles after excluding polygons".to_string(),
+        ));
+    }
+
+    Ok((
+        UnionBoundaryTriangulation {
+            frame: arr.frame,
+            triangles_local,
+            union_aabb: arr.union_aabb,
+            total_area_m2: area_sum + area_comp,
+            polygons_local: arr.polygons_local,
+        },
+        inc_count,
+    ))
 }
 
 /// Triangulate the exact 2D geometric union of one or more `BoundaryPolygon`s into pairwise-disjoint
@@ -1074,4 +1203,142 @@ fn weld_vertex(
     local_pts.push(lp);
     buckets.entry((cx, cy, cz)).or_default().push(id);
     id
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod inclusive_exclusive_tests {
+    use super::*;
+    use crate::raycast::pick_vertical;
+
+    const UTM_E: f64 = 520_000.0;
+    const UTM_N: f64 = 9_850_000.0;
+
+    fn rect_poly(x0: f64, y0: f64, x1: f64, y1: f64) -> BoundaryPolygon {
+        BoundaryPolygon {
+            exterior: vec![
+                Vec2::new(x0, y0),
+                Vec2::new(x1, y0),
+                Vec2::new(x1, y1),
+                Vec2::new(x0, y1),
+            ],
+            holes: Vec::new(),
+        }
+    }
+
+    fn sloped_grid_tin_utm() -> TinMesh {
+        let mut pts = Vec::new();
+        for iy in 0..=4 {
+            for ix in 0..=4 {
+                let x = UTM_E + ix as f64 * 25.0;
+                let y = UTM_N + iy as f64 * 25.0;
+                let z = 100.0 + 0.1 * (x - UTM_E) + 0.05 * (y - UTM_N);
+                pts.push(Vec3::new(x, y, z));
+            }
+        }
+        build_cdt(&pts, &[], 1e-10).unwrap()
+    }
+
+    #[test]
+    fn clip_inclusive_minus_exclusive_hole_utm() {
+        let tin = sloped_grid_tin_utm();
+        let bvh = FlatBvh::build(&tin);
+        let inc = [rect_poly(
+            UTM_E + 10.0,
+            UTM_N + 10.0,
+            UTM_E + 90.0,
+            UTM_N + 90.0,
+        )];
+        let exc = [rect_poly(
+            UTM_E + 40.0,
+            UTM_N + 40.0,
+            UTM_E + 60.0,
+            UTM_N + 60.0,
+        )];
+
+        let clipped = clip_tin_to_inclusive_exclusive(&tin, &bvh, &inc, &exc, 1e-10).unwrap();
+        assert!(
+            (clipped.area_2d() - 6000.0).abs() < 1e-6,
+            "expected 6400 - 400 = 6000 m^2, got {}",
+            clipped.area_2d()
+        );
+
+        let clipped_bvh = FlatBvh::build(&clipped);
+        assert!(
+            pick_vertical(&clipped, &clipped_bvh, UTM_E + 50.0, UTM_N + 50.0)
+                .unwrap()
+                .is_none(),
+            "center of exclusive hole must have no surface"
+        );
+        let hit = pick_vertical(&clipped, &clipped_bvh, UTM_E + 20.0, UTM_N + 20.0)
+            .unwrap()
+            .expect("point inside inclusive ring outside hole must hit");
+        let expected_z = 100.0 + 0.1 * 20.0 + 0.05 * 20.0;
+        assert!((hit.point.z - expected_z).abs() < 1e-6);
+    }
+
+    #[test]
+    fn clip_exclusive_only_punches_hole_in_full_tin_utm() {
+        let tin = sloped_grid_tin_utm();
+        let bvh = FlatBvh::build(&tin);
+        let exc = [rect_poly(
+            UTM_E + 40.0,
+            UTM_N + 40.0,
+            UTM_E + 60.0,
+            UTM_N + 60.0,
+        )];
+
+        let clipped = clip_tin_to_inclusive_exclusive(&tin, &bvh, &[], &exc, 1e-10).unwrap();
+        assert!(
+            (clipped.area_2d() - 9600.0).abs() < 1e-6,
+            "expected 10000 - 400 = 9600 m^2, got {}",
+            clipped.area_2d()
+        );
+
+        let clipped_bvh = FlatBvh::build(&clipped);
+        assert!(
+            pick_vertical(&clipped, &clipped_bvh, UTM_E + 50.0, UTM_N + 50.0)
+                .unwrap()
+                .is_none(),
+            "exclusive-only center must be empty"
+        );
+        assert!(
+            pick_vertical(&clipped, &clipped_bvh, UTM_E + 5.0, UTM_N + 5.0)
+                .unwrap()
+                .is_some(),
+            "outer corner of full TIN must remain intact"
+        );
+    }
+
+    #[test]
+    fn clip_exclusive_partial_overlap_and_total_cover() {
+        let tin = sloped_grid_tin_utm();
+        let bvh = FlatBvh::build(&tin);
+        let inc = [rect_poly(UTM_E, UTM_N, UTM_E + 80.0, UTM_N + 80.0)];
+        let exc_notch = [rect_poly(
+            UTM_E + 60.0,
+            UTM_N + 20.0,
+            UTM_E + 100.0,
+            UTM_N + 60.0,
+        )];
+
+        let clipped = clip_tin_to_inclusive_exclusive(&tin, &bvh, &inc, &exc_notch, 1e-10).unwrap();
+        assert!(
+            (clipped.area_2d() - 5600.0).abs() < 1e-6,
+            "expected 6400 - 800 = 5600 m^2, got {}",
+            clipped.area_2d()
+        );
+
+        let exc_total = [rect_poly(
+            UTM_E - 5.0,
+            UTM_N - 5.0,
+            UTM_E + 90.0,
+            UTM_N + 90.0,
+        )];
+        let err = clip_tin_to_inclusive_exclusive(&tin, &bvh, &inc, &exc_total, 1e-10);
+        assert!(
+            matches!(err, Err(GeomError::DegenerateMesh(_))),
+            "expected DegenerateMesh when exclusive covers entire inclusive domain, got {err:?}"
+        );
+    }
 }

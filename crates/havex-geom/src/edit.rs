@@ -5,11 +5,12 @@
 //! the base point or input centroid) so large UTM coordinates
 //! (`E ~ 500_000 m, N ~ 9_800_000 m`) retain sub-nanometer precision.
 
+use crate::aabb::Aabb2;
 use crate::bvh::FlatBvh;
 use crate::error::GeomError;
 use crate::math::{LocalFrame, Vec2, Vec3};
 use crate::predicates::{orient2d_raw, segment_intersects_strict_raw};
-use crate::raycast::pick_vertical;
+use crate::raycast::{pick_vertical, raycast_nearest, Ray3D};
 use crate::section::{slice_surface_with_bvh, SectionPolyline};
 use crate::tin::TinMesh;
 
@@ -140,6 +141,84 @@ pub fn rotate_xy_point(point: Vec3, base: Vec3, angle_deg: f64) -> Result<Vec3, 
     let ry = local.x * sin_a + local.y * cos_a;
     let out = Vec3::new(base.x + rx, base.y + ry, point.z);
     validate_vec3(out)?;
+    Ok(out)
+}
+
+fn rotate_local_around_unit_axis(v: Vec3, axis: Vec3, angle_rad: f64) -> Vec3 {
+    let (sin_a, cos_a) = angle_rad.sin_cos();
+    let k_cross_v = axis.cross(v);
+    let k_dot_v = axis.dot(v);
+    let c = k_dot_v * (1.0 - cos_a);
+    Vec3::new(
+        v.x * cos_a + k_cross_v.x * sin_a + axis.x * c,
+        v.y * cos_a + k_cross_v.y * sin_a + axis.y * c,
+        v.z * cos_a + k_cross_v.z * sin_a + axis.z * c,
+    )
+}
+
+fn resolve_unit_axis_3d(axis_p1: Vec3, axis_p2: Vec3) -> Result<Vec3, GeomError> {
+    let frame = LocalFrame::new(axis_p1);
+    let d = frame.to_local(axis_p2);
+    let len = d.length();
+    if !len.is_finite() || len <= 1e-12 {
+        return Err(GeomError::InvalidParameter(
+            "rotation axis points must be distinct in 3D".to_string(),
+        ));
+    }
+    Ok(Vec3::new(d.x / len, d.y / len, d.z / len))
+}
+
+/// Rotate a single 3D point around the 3D hinge line passing through `axis_p1 -> axis_p2`
+/// by `angle_deg` degrees (right-hand rule around `axis_p2 - axis_p1`) inside a [`LocalFrame`].
+pub fn rotate_around_axis_point(
+    point: Vec3,
+    axis_p1: Vec3,
+    axis_p2: Vec3,
+    angle_deg: f64,
+) -> Result<Vec3, GeomError> {
+    validate_vec3(point)?;
+    validate_vec3(axis_p1)?;
+    validate_vec3(axis_p2)?;
+    if !angle_deg.is_finite() {
+        return Err(GeomError::InvalidParameter(format!(
+            "rotation angle must be finite, got {angle_deg}"
+        )));
+    }
+    let axis = resolve_unit_axis_3d(axis_p1, axis_p2)?;
+    let frame = LocalFrame::new(axis_p1);
+    let rotated =
+        rotate_local_around_unit_axis(frame.to_local(point), axis, angle_deg.to_radians());
+    let out = frame.to_world(rotated);
+    validate_vec3(out)?;
+    Ok(out)
+}
+
+/// Rotate a slice of 3D points around the 3D hinge line passing through `axis_p1 -> axis_p2`
+/// by `angle_deg` degrees (right-hand rule around `axis_p2 - axis_p1`) inside a [`LocalFrame`].
+pub fn rotate_around_axis_points(
+    points: &[Vec3],
+    axis_p1: Vec3,
+    axis_p2: Vec3,
+    angle_deg: f64,
+) -> Result<Vec<Vec3>, GeomError> {
+    validate_points(points)?;
+    validate_vec3(axis_p1)?;
+    validate_vec3(axis_p2)?;
+    if !angle_deg.is_finite() {
+        return Err(GeomError::InvalidParameter(format!(
+            "rotation angle must be finite, got {angle_deg}"
+        )));
+    }
+    let axis = resolve_unit_axis_3d(axis_p1, axis_p2)?;
+    let frame = LocalFrame::new(axis_p1);
+    let angle_rad = angle_deg.to_radians();
+    let mut out = Vec::with_capacity(points.len());
+    for &p in points {
+        let rotated = rotate_local_around_unit_axis(frame.to_local(p), axis, angle_rad);
+        let world = frame.to_world(rotated);
+        validate_vec3(world)?;
+        out.push(world);
+    }
     Ok(out)
 }
 
@@ -936,6 +1015,84 @@ pub fn extend_polyline_to(
     Ok(Some(out))
 }
 
+/// Extend the chosen end segment of an open polyline straight along its exact 3D azimuth
+/// and grade up to the XY projection of `target_point` onto the forward ray.
+///
+/// Replaces the chosen endpoint in place (no redundant collinear vertex).
+pub fn extend_open_polyline_straight(
+    vertices: &[Vec3],
+    end: PolylineEnd,
+    target_point: Vec3,
+) -> Result<Vec<Vec3>, GeomError> {
+    validate_polyline(vertices)?;
+    validate_vec3(target_point)?;
+
+    let (p_prev, p_end, replace_idx) = match end {
+        PolylineEnd::Start => (vertices[1], vertices[0], 0usize),
+        PolylineEnd::End => {
+            let n = vertices.len();
+            (vertices[n - 2], vertices[n - 1], n - 1)
+        }
+    };
+
+    let frame = LocalFrame::new(p_end);
+    let prev_local_xy = frame.to_local_2d(p_prev.xy());
+    let ray_vec = Vec2::new(-prev_local_xy.x, -prev_local_xy.y);
+    let seg_len_sq = ray_vec.length_sq();
+    if !seg_len_sq.is_finite() || seg_len_sq <= ZERO_SEG_LEN_SQ_EPS {
+        return Err(GeomError::InvalidParameter(
+            "extend end segment has zero XY length".to_string(),
+        ));
+    }
+    let seg_len = seg_len_sq.sqrt();
+    let ray_dir = ray_vec.scale(1.0 / seg_len);
+    let target_xy = frame.to_local_2d(target_point.xy());
+    let t = target_xy.dot(ray_dir);
+    if !t.is_finite() || t <= EDIT_COINCIDENT_EPS {
+        return Err(GeomError::InvalidParameter(
+            "target point must lie forward along the end segment direction".to_string(),
+        ));
+    }
+
+    let hit_xy = frame.to_world_2d(ray_dir.scale(t));
+    let grade = (p_end.z - p_prev.z) / seg_len;
+    let new_end = Vec3::new(hit_xy.x, hit_xy.y, p_end.z + t * grade);
+    validate_vec3(new_end)?;
+
+    let mut out = vertices.to_vec();
+    out[replace_idx] = new_end;
+    Ok(out)
+}
+
+/// Extend a closed polygon by appending `new_vertices` after its last vertex (`vertices[n-1]`),
+/// expanding the polygon by replacing the closing edge `(last -> first)` with
+/// `(last -> new_vertices... -> first)`.
+pub fn extend_polygon_append(
+    vertices: &[Vec3],
+    new_vertices: &[Vec3],
+) -> Result<Vec<Vec3>, GeomError> {
+    if vertices.len() < 3 {
+        return Err(GeomError::InvalidParameter(
+            "polygon extend requires at least 3 vertices".to_string(),
+        ));
+    }
+    validate_polyline(vertices)?;
+    validate_points(new_vertices)?;
+
+    let frame = LocalFrame::from_points(vertices).ok_or(GeomError::EmptyInput)?;
+    let mut out = Vec::with_capacity(vertices.len() + new_vertices.len());
+    out.extend_from_slice(vertices);
+    for &nv in new_vertices {
+        if let Some(&last) = out.last() {
+            if dist_3d_local(frame, last, nv) <= EDIT_COINCIDENT_EPS {
+                continue;
+            }
+        }
+        out.push(nv);
+    }
+    Ok(out)
+}
+
 // ---------------------------------------------------------------------------
 // 7. Drape & Project
 // ---------------------------------------------------------------------------
@@ -1070,6 +1227,9 @@ pub fn drape_polyline(
     })
 }
 
+/// Tolerance (m) for collapsing near-coincident projected corner vertices (0.01 mm).
+const PROJECT_DEDUP_EPS: f64 = 1e-5;
+
 /// Project vertices to a constant elevation `rl` while preserving exact `(x, y)` coordinates.
 pub fn project_to_rl(vertices: &[Vec3], rl: f64) -> Result<Vec<Vec3>, GeomError> {
     validate_points(vertices)?;
@@ -1079,6 +1239,660 @@ pub fn project_to_rl(vertices: &[Vec3], rl: f64) -> Result<Vec<Vec3>, GeomError>
         )));
     }
     Ok(vertices.iter().map(|&v| Vec3::new(v.x, v.y, rl)).collect())
+}
+
+/// Shift vertices vertically by `delta_z` while preserving exact `(x, y)` coordinates.
+pub fn project_by_height(vertices: &[Vec3], delta_z: f64) -> Result<Vec<Vec3>, GeomError> {
+    validate_points(vertices)?;
+    if !delta_z.is_finite() {
+        return Err(GeomError::InvalidParameter(format!(
+            "projection height delta_z must be finite, got {delta_z}"
+        )));
+    }
+    let mut out = Vec::with_capacity(vertices.len());
+    for &v in vertices {
+        let p = Vec3::new(v.x, v.y, v.z + delta_z);
+        validate_vec3(p)?;
+        out.push(p);
+    }
+    Ok(out)
+}
+
+/// Remove consecutive duplicate XY vertices (and duplicate closing vertex when `closed`) within `eps`.
+fn dedup_polyline_vertices_xy(vertices: &[Vec3], closed: bool, eps: f64) -> Vec<Vec3> {
+    let Some(frame) = LocalFrame::from_points(vertices) else {
+        return Vec::new();
+    };
+    let eps_sq = eps * eps;
+    let mut out: Vec<Vec3> = Vec::with_capacity(vertices.len());
+    for &v in vertices {
+        let xy = frame.to_local_2d(v.xy());
+        if let Some(&last) = out.last() {
+            if frame.to_local_2d(last.xy()).distance_sq(xy) <= eps_sq {
+                continue;
+            }
+        }
+        out.push(v);
+    }
+    if closed {
+        while out.len() > 1 {
+            let first_xy = frame.to_local_2d(out[0].xy());
+            let last_xy = frame.to_local_2d(out[out.len() - 1].xy());
+            if first_xy.distance_sq(last_xy) <= eps_sq {
+                out.pop();
+            } else {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Resolve the signed vertical direction (`+1.0` = up, `-1.0` = down) at the user-picked
+/// reference point on `vertices` for projecting to constant elevation `rl`.
+fn resolve_rl_ref_dz_sign(
+    vertices: &[Vec3],
+    closed: bool,
+    rl: f64,
+    ref_point: Option<Vec3>,
+) -> f64 {
+    if let Some(rp) = ref_point {
+        if rp.is_finite() && vertices.len() >= 2 {
+            if let Some(frame) = LocalFrame::from_points(vertices) {
+                let is_closed = closed && vertices.len() >= 3;
+                let (proj, _) = project_point_onto_polyline_xy(vertices, is_closed, rp, frame);
+                let ref_dz = rl - proj.point_world.z;
+                if ref_dz.abs() > EDIT_COINCIDENT_EPS {
+                    return ref_dz.signum();
+                }
+            }
+        }
+    }
+    let mut best_dz = 0.0_f64;
+    for &v in vertices {
+        let dz = rl - v.z;
+        if dz.abs() > best_dz.abs() {
+            best_dz = dz;
+        }
+    }
+    if best_dz.abs() > EDIT_COINCIDENT_EPS {
+        best_dz.signum()
+    } else {
+        -1.0
+    }
+}
+
+/// Insert exact zero-crossing vertices (`z == rl`) along edges where `rl - z` changes sign so
+/// mixed inward/outward projection intersects the original polyline at elevation `rl`.
+fn insert_rl_zero_crossings(vertices: &[Vec3], closed: bool, rl: f64) -> Vec<Vec3> {
+    let n = vertices.len();
+    if n < 2 {
+        return vertices.to_vec();
+    }
+    let Some(frame) = LocalFrame::from_points(vertices) else {
+        return vertices.to_vec();
+    };
+    let is_closed = closed && n >= 3;
+    let edge_count = if is_closed { n } else { n - 1 };
+    let eps_sq = PROJECT_DEDUP_EPS * PROJECT_DEDUP_EPS;
+    let mut out = Vec::with_capacity(n + 4);
+    for i in 0..edge_count {
+        let a = vertices[i];
+        let b = vertices[(i + 1) % n];
+        out.push(a);
+        let dz_a = rl - a.z;
+        let dz_b = rl - b.z;
+        if (dz_a > EDIT_COINCIDENT_EPS && dz_b < -EDIT_COINCIDENT_EPS)
+            || (dz_a < -EDIT_COINCIDENT_EPS && dz_b > EDIT_COINCIDENT_EPS)
+        {
+            let denom = b.z - a.z;
+            if denom.abs() > EDIT_COINCIDENT_EPS {
+                let t = ((rl - a.z) / denom).clamp(0.0, 1.0);
+                let a_xy = frame.to_local_2d(a.xy());
+                let b_xy = frame.to_local_2d(b.xy());
+                let p_xy = a_xy + (b_xy - a_xy).scale(t);
+                if p_xy.distance_sq(a_xy) > eps_sq && p_xy.distance_sq(b_xy) > eps_sq {
+                    let w_xy = frame.to_world_2d(p_xy);
+                    out.push(Vec3::new(w_xy.x, w_xy.y, rl));
+                }
+            }
+        }
+    }
+    if !is_closed {
+        out.push(vertices[n - 1]);
+    }
+    out
+}
+
+/// Insert approximate surface daylight crossing vertices along edges where `surf_z - z` changes sign.
+fn insert_surface_zero_crossings(
+    vertices: &[Vec3],
+    closed: bool,
+    tin: &TinMesh,
+    bvh: &FlatBvh,
+) -> Result<Vec<Vec3>, GeomError> {
+    let n = vertices.len();
+    if n < 2 {
+        return Ok(vertices.to_vec());
+    }
+    let Some(frame) = LocalFrame::from_points(vertices) else {
+        return Ok(vertices.to_vec());
+    };
+    let mut dzs: Vec<Option<f64>> = Vec::with_capacity(n);
+    for &v in vertices {
+        let dz = pick_vertical(tin, bvh, v.x, v.y)?.map(|hit| hit.point.z - v.z);
+        dzs.push(dz);
+    }
+    let is_closed = closed && n >= 3;
+    let edge_count = if is_closed { n } else { n - 1 };
+    let eps_sq = PROJECT_DEDUP_EPS * PROJECT_DEDUP_EPS;
+    let mut out = Vec::with_capacity(n + 4);
+    for i in 0..edge_count {
+        let next = (i + 1) % n;
+        let a = vertices[i];
+        let b = vertices[next];
+        out.push(a);
+        if let (Some(dz_a), Some(dz_b)) = (dzs[i], dzs[next]) {
+            if (dz_a > EDIT_COINCIDENT_EPS && dz_b < -EDIT_COINCIDENT_EPS)
+                || (dz_a < -EDIT_COINCIDENT_EPS && dz_b > EDIT_COINCIDENT_EPS)
+            {
+                let a_xy = frame.to_local_2d(a.xy());
+                let b_xy = frame.to_local_2d(b.xy());
+                let mut lo = 0.0_f64;
+                let mut hi = 1.0_f64;
+                let mut dz_lo = dz_a;
+                let mut best_t = (dz_a / (dz_a - dz_b)).clamp(0.0, 1.0);
+                for _ in 0..6 {
+                    let mid = 0.5 * (lo + hi);
+                    let mid_xy = frame.to_world_2d(a_xy + (b_xy - a_xy).scale(mid));
+                    let mid_z = a.z + (b.z - a.z) * mid;
+                    if let Some(hit) = pick_vertical(tin, bvh, mid_xy.x, mid_xy.y)? {
+                        let dz_m = hit.point.z - mid_z;
+                        best_t = mid;
+                        if dz_m.abs() <= PROJECT_DEDUP_EPS {
+                            break;
+                        }
+                        if dz_lo * dz_m <= 0.0 {
+                            hi = mid;
+                        } else {
+                            lo = mid;
+                            dz_lo = dz_m;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                let p_xy = a_xy + (b_xy - a_xy).scale(best_t);
+                if p_xy.distance_sq(a_xy) > eps_sq && p_xy.distance_sq(b_xy) > eps_sq {
+                    let w_xy = frame.to_world_2d(p_xy);
+                    let w_z = a.z + (b.z - a.z) * best_t;
+                    out.push(Vec3::new(w_xy.x, w_xy.y, w_z));
+                }
+            }
+        }
+    }
+    if !is_closed {
+        out.push(vertices[n - 1]);
+    }
+    Ok(out)
+}
+
+/// Compute per-vertex unit horizontal offset directions (with miter factor clamped to
+/// [`DEFAULT_MITER_LIMIT`]) for angled projection along `side`.
+fn compute_vertex_offset_vectors_xy(
+    vertices: &[Vec3],
+    closed: bool,
+    side: OffsetSide,
+) -> Vec<(Vec2, f64)> {
+    let n = vertices.len();
+    if n < 2 {
+        return vec![(Vec2::ZERO, 1.0); n];
+    }
+    let frame = LocalFrame::from_points(vertices).unwrap_or_else(|| LocalFrame::new(vertices[0]));
+    let local_pts: Vec<LocalOffsetPt> = vertices
+        .iter()
+        .map(|&v| LocalOffsetPt {
+            xy: frame.to_local_2d(v.xy()),
+            z: v.z,
+        })
+        .collect();
+    let is_closed = closed && n >= 3;
+    let sign = if is_closed {
+        let area = signed_area_xy_local(&local_pts);
+        match side {
+            OffsetSide::Left => 1.0,
+            OffsetSide::Right => -1.0,
+            OffsetSide::Outward => {
+                if area >= 0.0 {
+                    -1.0
+                } else {
+                    1.0
+                }
+            }
+            OffsetSide::Inward => {
+                if area >= 0.0 {
+                    1.0
+                } else {
+                    -1.0
+                }
+            }
+        }
+    } else {
+        match side {
+            OffsetSide::Left | OffsetSide::Outward => 1.0,
+            OffsetSide::Right | OffsetSide::Inward => -1.0,
+        }
+    };
+
+    let seg_normal = |i_a: usize, i_b: usize| -> Option<Vec2> {
+        let d = local_pts[i_b].xy - local_pts[i_a].xy;
+        let len = d.length();
+        if !len.is_finite() || len <= EDIT_COINCIDENT_EPS {
+            return None;
+        }
+        Some(Vec2::new((-d.y / len) * sign, (d.x / len) * sign))
+    };
+
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let n_prev = if i > 0 {
+            seg_normal(i - 1, i)
+        } else if is_closed {
+            seg_normal(n - 1, 0)
+        } else {
+            None
+        };
+        let n_next = if i + 1 < n {
+            seg_normal(i, i + 1)
+        } else if is_closed {
+            seg_normal(n - 1, 0)
+        } else {
+            None
+        };
+        let (dir, miter) = match (n_prev, n_next) {
+            (Some(a), Some(b)) => {
+                let sum = a + b;
+                let sum_len = sum.length();
+                if sum_len > 1e-9 {
+                    let unit = sum.scale(1.0 / sum_len);
+                    let cos_half = unit.dot(a).abs().max(1.0 / DEFAULT_MITER_LIMIT);
+                    (unit, (1.0 / cos_half).min(DEFAULT_MITER_LIMIT))
+                } else {
+                    (a, 1.0)
+                }
+            }
+            (Some(a), None) => (a, 1.0),
+            (None, Some(b)) => (b, 1.0),
+            (None, None) => (Vec2::ZERO, 1.0),
+        };
+        out.push((dir, miter));
+    }
+    out
+}
+
+/// Remove any 2D XY self-intersecting loops created by inward/outward angled projection
+/// while preserving all non-intersecting detail vertices and interpolating Z at crossings.
+fn cleanup_projected_self_intersections(
+    orig_vertices: &[Vec3],
+    projected: Vec<Vec3>,
+    closed: bool,
+) -> Result<Vec<Vec3>, GeomError> {
+    let min_verts = if closed { 3 } else { 2 };
+    if projected.len() < min_verts {
+        return Ok(projected);
+    }
+    let Some(frame) = LocalFrame::from_points(&projected) else {
+        return Ok(projected);
+    };
+    let local_proj: Vec<LocalOffsetPt> = projected
+        .iter()
+        .map(|&v| LocalOffsetPt {
+            xy: frame.to_local_2d(v.xy()),
+            z: v.z,
+        })
+        .collect();
+    let deduped = dedup_consecutive_xy_tol(local_proj, closed, PROJECT_DEDUP_EPS);
+    if deduped.len() < min_verts {
+        return Err(GeomError::InvalidParameter(
+            "projected polyline collapsed under angled projection".to_string(),
+        ));
+    }
+
+    let resolved = if closed {
+        let orig_local: Vec<LocalOffsetPt> = orig_vertices
+            .iter()
+            .map(|&v| LocalOffsetPt {
+                xy: frame.to_local_2d(v.xy()),
+                z: v.z,
+            })
+            .collect();
+        let orig_deduped = dedup_consecutive_xy_tol(orig_local, true, PROJECT_DEDUP_EPS);
+        let orig_area = signed_area_xy_local(&orig_deduped);
+        let orig_sign = if orig_area.is_finite() && orig_area.abs() > OFFSET_MIN_AREA_EPS {
+            orig_area.signum()
+        } else {
+            1.0
+        };
+        let cleaned = dedup_consecutive_xy_tol(
+            cleanup_closed_self_intersections(deduped, orig_sign),
+            true,
+            PROJECT_DEDUP_EPS,
+        );
+        if cleaned.len() < 3 {
+            return Err(GeomError::InvalidParameter(
+                "projected closed polyline collapsed under angled projection (< 3 vertices)"
+                    .to_string(),
+            ));
+        }
+        let final_area = signed_area_xy_local(&cleaned);
+        if !final_area.is_finite() || final_area * orig_sign <= OFFSET_MIN_AREA_EPS {
+            return Err(GeomError::InvalidParameter(
+                "projected closed polyline collapsed or inverted under angled projection"
+                    .to_string(),
+            ));
+        }
+        cleaned
+    } else {
+        let cleaned = dedup_consecutive_xy_tol(
+            cleanup_open_self_intersections(deduped),
+            false,
+            PROJECT_DEDUP_EPS,
+        );
+        if cleaned.len() < 2 {
+            return Err(GeomError::InvalidParameter(
+                "projected open polyline collapsed under angled projection (< 2 vertices)"
+                    .to_string(),
+            ));
+        }
+        cleaned
+    };
+
+    let mut out = Vec::with_capacity(resolved.len());
+    for pt in resolved {
+        let w_xy = frame.to_world_2d(pt.xy);
+        let w = Vec3::new(w_xy.x, w_xy.y, pt.z);
+        validate_vec3(w)?;
+        out.push(w);
+    }
+    Ok(out)
+}
+
+/// Project vertices to a constant elevation `rl` at projection angle `angle_deg` (`(0°, 90°]`,
+/// where `90°` is vertical and `< 90°` projects horizontally along `side` at `d = Δz / tan(θ)`).
+///
+/// Uses signed batter direction relative to the dominant vertical shift; use
+/// [`project_to_rl_angled_with_ref`] to anchor the batter direction to a specific picked segment.
+pub fn project_to_rl_angled(
+    vertices: &[Vec3],
+    closed: bool,
+    rl: f64,
+    angle_deg: f64,
+    side: OffsetSide,
+) -> Result<Vec<Vec3>, GeomError> {
+    project_to_rl_angled_with_ref(vertices, closed, rl, angle_deg, side, None)
+}
+
+/// Project vertices to a constant elevation `rl` at `angle_deg` (`(0°, 90°]`), anchoring the
+/// clicked `side` direction to `ref_point`'s segment elevation.
+///
+/// Vertices whose vertical shift `rl - v.z` has the **same** sign as `ref_point` project toward
+/// `side`, while vertices with the **opposite** sign project toward the opposite side, inserting
+/// exact zero-crossing vertices at elevation `rl` where an edge transitions across `rl`.
+pub fn project_to_rl_angled_with_ref(
+    vertices: &[Vec3],
+    closed: bool,
+    rl: f64,
+    angle_deg: f64,
+    side: OffsetSide,
+    ref_point: Option<Vec3>,
+) -> Result<Vec<Vec3>, GeomError> {
+    validate_points(vertices)?;
+    if !rl.is_finite() {
+        return Err(GeomError::InvalidParameter(format!(
+            "target RL must be finite, got {rl}"
+        )));
+    }
+    if !angle_deg.is_finite() || angle_deg <= 0.0 || angle_deg > 90.0 {
+        return Err(GeomError::InvalidParameter(format!(
+            "projection angle must be in (0, 90] degrees, got {angle_deg}"
+        )));
+    }
+    if (90.0 - angle_deg).abs() <= 1e-6 || vertices.len() < 2 {
+        return project_to_rl(vertices, rl);
+    }
+
+    let clean = dedup_polyline_vertices_xy(vertices, closed, PROJECT_DEDUP_EPS);
+    let min_verts = if closed { 3 } else { 2 };
+    if clean.len() < min_verts {
+        return Err(GeomError::InvalidParameter(format!(
+            "{} polyline requires at least {min_verts} distinct XY vertices, got {}",
+            if closed { "closed" } else { "open" },
+            clean.len()
+        )));
+    }
+
+    let ref_dz_sign = resolve_rl_ref_dz_sign(&clean, closed, rl, ref_point);
+    let expanded = insert_rl_zero_crossings(&clean, closed, rl);
+    let tan_theta = angle_deg.to_radians().tan();
+    let dirs = compute_vertex_offset_vectors_xy(&expanded, closed, side);
+    let mut out = Vec::with_capacity(expanded.len());
+    for (&v, &(dir, miter)) in expanded.iter().zip(&dirs) {
+        let dz = rl - v.z;
+        let signed_horiz = ((dz * ref_dz_sign) / tan_theta) * miter;
+        let pt = Vec3::new(v.x + dir.x * signed_horiz, v.y + dir.y * signed_horiz, rl);
+        validate_vec3(pt)?;
+        out.push(pt);
+    }
+    cleanup_projected_self_intersections(&expanded, out, closed)
+}
+
+/// Project vertices by a relative height `delta_z` (positive = up, negative = down) at projection
+/// angle `angle_deg` (`(0°, 90°]`, where `90°` is vertical and `< 90°` projects horizontally along
+/// `side` at `d = |delta_z| / tan(θ)`).
+pub fn project_by_height_angled(
+    vertices: &[Vec3],
+    closed: bool,
+    delta_z: f64,
+    angle_deg: f64,
+    side: OffsetSide,
+) -> Result<Vec<Vec3>, GeomError> {
+    validate_points(vertices)?;
+    if !delta_z.is_finite() {
+        return Err(GeomError::InvalidParameter(format!(
+            "projection height delta_z must be finite, got {delta_z}"
+        )));
+    }
+    if !angle_deg.is_finite() || angle_deg <= 0.0 || angle_deg > 90.0 {
+        return Err(GeomError::InvalidParameter(format!(
+            "projection angle must be in (0, 90] degrees, got {angle_deg}"
+        )));
+    }
+    if (90.0 - angle_deg).abs() <= 1e-6
+        || vertices.len() < 2
+        || delta_z.abs() <= EDIT_COINCIDENT_EPS
+    {
+        return project_by_height(vertices, delta_z);
+    }
+
+    let clean = dedup_polyline_vertices_xy(vertices, closed, PROJECT_DEDUP_EPS);
+    let min_verts = if closed { 3 } else { 2 };
+    if clean.len() < min_verts {
+        return Err(GeomError::InvalidParameter(format!(
+            "{} polyline requires at least {min_verts} distinct XY vertices, got {}",
+            if closed { "closed" } else { "open" },
+            clean.len()
+        )));
+    }
+
+    let tan_theta = angle_deg.to_radians().tan();
+    let horiz_base = delta_z.abs() / tan_theta;
+    let dirs = compute_vertex_offset_vectors_xy(&clean, closed, side);
+    let mut out = Vec::with_capacity(clean.len());
+    for (&v, &(dir, miter)) in clean.iter().zip(&dirs) {
+        let horiz = horiz_base * miter;
+        let pt = Vec3::new(v.x + dir.x * horiz, v.y + dir.y * horiz, v.z + delta_z);
+        validate_vec3(pt)?;
+        out.push(pt);
+    }
+    cleanup_projected_self_intersections(&clean, out, closed)
+}
+
+/// Project vertices onto a TIN surface at projection angle `angle_deg` (`(0°, 90°]`, where
+/// `90°` is vertical and `< 90°` casts sloped 3D batter rays against `bvh`).
+pub fn project_to_surface_angled(
+    vertices: &[Vec3],
+    closed: bool,
+    tin: &TinMesh,
+    bvh: &FlatBvh,
+    angle_deg: f64,
+    side: OffsetSide,
+) -> Result<SurfaceElevationResult, GeomError> {
+    project_to_surface_angled_with_ref(vertices, closed, tin, bvh, angle_deg, side, None)
+}
+
+/// Project vertices onto a TIN surface at `angle_deg` (`(0°, 90°]`), anchoring the clicked `side`
+/// batter direction to `ref_point`'s vertical relation to the surface.
+///
+/// Vertices on the same vertical side of the surface as `ref_point` cast rays toward `+side`,
+/// while vertices on the opposite side cast opposite batter rays toward `-side`, inserting
+/// daylight crossing vertices where an edge crosses the surface.
+pub fn project_to_surface_angled_with_ref(
+    vertices: &[Vec3],
+    closed: bool,
+    tin: &TinMesh,
+    bvh: &FlatBvh,
+    angle_deg: f64,
+    side: OffsetSide,
+    ref_point: Option<Vec3>,
+) -> Result<SurfaceElevationResult, GeomError> {
+    validate_points(vertices)?;
+    if !angle_deg.is_finite() || angle_deg <= 0.0 || angle_deg > 90.0 {
+        return Err(GeomError::InvalidParameter(format!(
+            "projection angle must be in (0, 90] degrees, got {angle_deg}"
+        )));
+    }
+    if (90.0 - angle_deg).abs() <= 1e-6 || vertices.len() < 2 {
+        return project_to_surface(vertices, tin, bvh);
+    }
+
+    let clean = dedup_polyline_vertices_xy(vertices, closed, PROJECT_DEDUP_EPS);
+    let min_verts = if closed { 3 } else { 2 };
+    if clean.len() < min_verts {
+        return Err(GeomError::InvalidParameter(format!(
+            "{} polyline requires at least {min_verts} distinct XY vertices, got {}",
+            if closed { "closed" } else { "open" },
+            clean.len()
+        )));
+    }
+
+    // Determine batter sign at ref_point (or dominant vertex) relative to the surface.
+    let mut ref_dz_sign: Option<f64> = None;
+    if let Some(rp) = ref_point {
+        if rp.is_finite() {
+            if let Some(frame) = LocalFrame::from_points(&clean) {
+                let is_closed = closed && clean.len() >= 3;
+                let (proj, _) = project_point_onto_polyline_xy(&clean, is_closed, rp, frame);
+                if let Some(hit) = pick_vertical(tin, bvh, proj.point_world.x, proj.point_world.y)?
+                {
+                    let dz = hit.point.z - proj.point_world.z;
+                    if dz.abs() > EDIT_COINCIDENT_EPS {
+                        ref_dz_sign = Some(dz.signum());
+                    }
+                }
+            }
+        }
+    }
+    let ref_dz_sign = match ref_dz_sign {
+        Some(s) => s,
+        None => {
+            let mut best_dz = 0.0_f64;
+            for &v in &clean {
+                if let Some(hit) = pick_vertical(tin, bvh, v.x, v.y)? {
+                    let dz = hit.point.z - v.z;
+                    if dz.abs() > best_dz.abs() {
+                        best_dz = dz;
+                    }
+                }
+            }
+            if best_dz.abs() > EDIT_COINCIDENT_EPS {
+                best_dz.signum()
+            } else {
+                -1.0
+            }
+        }
+    };
+
+    let expanded = insert_surface_zero_crossings(&clean, closed, tin, bvh)?;
+    let (sin_t, cos_t) = angle_deg.to_radians().sin_cos();
+    let dirs = compute_vertex_offset_vectors_xy(&expanded, closed, side);
+    let mut out = Vec::with_capacity(expanded.len());
+    let mut outside_vertex_count = 0usize;
+
+    for (&v, &(dir, miter)) in expanded.iter().zip(&dirs) {
+        if dir.length_sq() <= ZERO_SEG_LEN_SQ_EPS {
+            if let Some(hit) = pick_vertical(tin, bvh, v.x, v.y)? {
+                out.push(Vec3::new(v.x, v.y, hit.point.z));
+            } else {
+                out.push(v);
+                outside_vertex_count += 1;
+            }
+            continue;
+        }
+        let h_scale = miter * cos_t;
+        let ray_same = Ray3D::new(
+            v,
+            Vec3::new(dir.x * h_scale, dir.y * h_scale, ref_dz_sign * sin_t),
+        )?;
+        let ray_opp = Ray3D::new(
+            v,
+            Vec3::new(-dir.x * h_scale, -dir.y * h_scale, -ref_dz_sign * sin_t),
+        )?;
+        let hit_same = raycast_nearest(tin, bvh, ray_same)?;
+        let hit_opp = raycast_nearest(tin, bvh, ray_opp)?;
+        let best = match (hit_same, hit_opp) {
+            (Some(a), Some(b)) => Some(if a.t <= b.t { a } else { b }),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        if let Some(hit) = best {
+            out.push(hit.point);
+        } else {
+            out.push(v);
+            outside_vertex_count += 1;
+        }
+    }
+
+    let cleaned = cleanup_projected_self_intersections(&expanded, out, closed)?;
+    Ok(SurfaceElevationResult {
+        vertices: cleaned,
+        outside_vertex_count,
+        inserted_vertex_count: 0,
+    })
+}
+
+/// Determine which [`OffsetSide`] (`Left` / `Right`) `pick_point` lies on relative to the nearest
+/// XY segment of `vertices` inside a [`LocalFrame`].
+#[must_use]
+pub fn offset_side_from_point_xy(vertices: &[Vec3], closed: bool, pick_point: Vec3) -> OffsetSide {
+    if vertices.len() < 2 || !pick_point.is_finite() {
+        return OffsetSide::Left;
+    }
+    let Some(frame) = LocalFrame::from_points(vertices) else {
+        return OffsetSide::Left;
+    };
+    let is_closed = closed && vertices.len() >= 3;
+    let (proj, _) = project_point_onto_polyline_xy(vertices, is_closed, pick_point, frame);
+    let n = vertices.len();
+    let a = frame.to_local_2d(vertices[proj.seg_idx].xy());
+    let b = frame.to_local_2d(vertices[(proj.seg_idx + 1) % n].xy());
+    let p = frame.to_local_2d(pick_point.xy());
+    let cross = orient2d_raw(a, b, p);
+    if cross >= 0.0 {
+        OffsetSide::Left
+    } else {
+        OffsetSide::Right
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1166,7 +1980,11 @@ fn signed_area_xy_local(pts: &[LocalOffsetPt]) -> f64 {
 }
 
 fn dedup_consecutive_xy(pts: Vec<LocalOffsetPt>, closed: bool) -> Vec<LocalOffsetPt> {
-    let eps_sq = EDIT_COINCIDENT_EPS * EDIT_COINCIDENT_EPS;
+    dedup_consecutive_xy_tol(pts, closed, EDIT_COINCIDENT_EPS)
+}
+
+fn dedup_consecutive_xy_tol(pts: Vec<LocalOffsetPt>, closed: bool, eps: f64) -> Vec<LocalOffsetPt> {
+    let eps_sq = eps * eps;
     let mut out: Vec<LocalOffsetPt> = Vec::with_capacity(pts.len());
     for p in pts {
         if let Some(last) = out.last() {
@@ -1693,4 +2511,919 @@ pub fn offset_polyline(
         out.push(w);
     }
     Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// 7. Convert helpers: spatial ordering of scattered points to Polygon / Line
+// ---------------------------------------------------------------------------
+
+/// Order `>= 3` scattered 3D points into a non-self-intersecting closed polygon ring in XY
+/// based on their spatial distribution (radial angle around the centroid inside a [`LocalFrame`]).
+///
+/// Preserves every input point and its original `f64` coordinates (including `Z`).
+// shortcut: radial angular sort around centroid; upgrade to concave hull / TSP if non-star point clouds need it.
+pub fn order_points_to_polygon(points: &[Vec3]) -> Result<Vec<Vec3>, GeomError> {
+    validate_points(points)?;
+    if points.len() < 3 {
+        return Err(GeomError::InvalidParameter(format!(
+            "polygon requires at least 3 points, got {}",
+            points.len()
+        )));
+    }
+    let frame = LocalFrame::from_points(points).ok_or(GeomError::EmptyInput)?;
+    let mut indexed: Vec<(f64, f64, usize)> = points
+        .iter()
+        .enumerate()
+        .map(|(i, &p)| {
+            let loc = frame.to_local(p);
+            let angle = loc.y.atan2(loc.x);
+            let r2 = loc.x * loc.x + loc.y * loc.y;
+            (angle, r2, i)
+        })
+        .collect();
+
+    indexed.sort_by(|a, b| {
+        a.0.total_cmp(&b.0)
+            .then_with(|| a.1.total_cmp(&b.1))
+            .then_with(|| points[a.2].x.total_cmp(&points[b.2].x))
+            .then_with(|| points[a.2].y.total_cmp(&points[b.2].y))
+            .then_with(|| points[a.2].z.total_cmp(&points[b.2].z))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+
+    Ok(indexed.into_iter().map(|(_, _, i)| points[i]).collect())
+}
+
+/// Order `>= 2` scattered 3D points into a continuous open polyline in XY based on their
+/// spatial distribution (greedy nearest-neighbor chain starting from the point farthest from
+/// the centroid inside a [`LocalFrame`]).
+///
+/// Preserves every input point and its original `f64` coordinates (including `Z`).
+pub fn order_points_to_line(points: &[Vec3]) -> Result<Vec<Vec3>, GeomError> {
+    validate_points(points)?;
+    if points.len() < 2 {
+        return Err(GeomError::InvalidParameter(format!(
+            "line requires at least 2 points, got {}",
+            points.len()
+        )));
+    }
+    if points.len() == 2 {
+        return Ok(points.to_vec());
+    }
+
+    let frame = LocalFrame::from_points(points).ok_or(GeomError::EmptyInput)?;
+    let locals: Vec<Vec2> = points.iter().map(|&p| frame.to_local_2d(p.xy())).collect();
+
+    // Start from the point farthest from the centroid (deterministic tie-break by X, Y, index).
+    let mut start_idx = 0usize;
+    let mut best_r2 = -1.0_f64;
+    for (i, &loc) in locals.iter().enumerate() {
+        let r2 = loc.x * loc.x + loc.y * loc.y;
+        let is_better = r2 > best_r2 + ZERO_SEG_LEN_SQ_EPS
+            || ((r2 - best_r2).abs() <= ZERO_SEG_LEN_SQ_EPS
+                && (points[i].x, points[i].y, i)
+                    < (points[start_idx].x, points[start_idx].y, start_idx));
+        if is_better {
+            best_r2 = r2;
+            start_idx = i;
+        }
+    }
+
+    let n = points.len();
+    let mut visited = vec![false; n];
+    let mut ordered = Vec::with_capacity(n);
+    let mut curr = start_idx;
+    visited[curr] = true;
+    ordered.push(points[curr]);
+
+    for _ in 1..n {
+        let curr_xy = locals[curr];
+        let mut next_idx: Option<usize> = None;
+        let mut best_d2 = f64::INFINITY;
+        for (i, &cand_xy) in locals.iter().enumerate() {
+            if visited[i] {
+                continue;
+            }
+            let dx = cand_xy.x - curr_xy.x;
+            let dy = cand_xy.y - curr_xy.y;
+            let d2 = dx * dx + dy * dy;
+            let is_better = match next_idx {
+                None => true,
+                Some(prev) => {
+                    d2 < best_d2 - ZERO_SEG_LEN_SQ_EPS
+                        || ((d2 - best_d2).abs() <= ZERO_SEG_LEN_SQ_EPS
+                            && (points[i].x, points[i].y, i)
+                                < (points[prev].x, points[prev].y, prev))
+                }
+            };
+            if is_better {
+                best_d2 = d2;
+                next_idx = Some(i);
+            }
+        }
+        if let Some(ni) = next_idx {
+            visited[ni] = true;
+            ordered.push(points[ni]);
+            curr = ni;
+        }
+    }
+
+    Ok(ordered)
+}
+
+// ---------------------------------------------------------------------------
+// 10. Angle-Preserving Sampling Density Resampling
+// ---------------------------------------------------------------------------
+
+/// Default target horizontal (XY) vertex spacing in meters for density resampling.
+pub const DEFAULT_SAMPLING_DENSITY_M: f64 = 20.0;
+
+/// Default local 2D XY deflection angle (degrees) above which a corner vertex is preserved.
+pub const DEFAULT_CORNER_XY_ANGLE_DEG: f64 = 10.0;
+
+/// Default local 3D vertical slope/grade change (degrees) above which a grade-break vertex is preserved.
+pub const DEFAULT_CORNER_SLOPE_ANGLE_DEG: f64 = 5.0;
+
+/// Default cumulative 2D XY turn angle (degrees) from the last kept vertex before forcing a vertex on smooth curves.
+pub const DEFAULT_CUMULATIVE_TURN_DEG: f64 = 15.0;
+
+/// Configuration for angle-preserving polyline vertex density resampling.
+///
+/// Setting `spacing_m == 0.0` disables resampling so output vertices remain untouched.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SamplingDensityOptions {
+    /// Target horizontal (XY) point spacing in meters (`0.0` = disabled, must be finite and `>= 0.0`).
+    pub spacing_m: f64,
+    /// Minimum local 2D XY deflection angle (degrees) to preserve a horizontal corner.
+    pub corner_xy_angle_deg: f64,
+    /// Minimum local 3D vertical slope angle change (degrees) to preserve a crest/toe grade break.
+    pub corner_slope_angle_deg: f64,
+    /// Maximum cumulative 2D XY turning angle (degrees) since the last kept vertex before preserving a curve vertex.
+    pub cumulative_turn_deg: f64,
+}
+
+impl Default for SamplingDensityOptions {
+    fn default() -> Self {
+        Self::with_spacing(DEFAULT_SAMPLING_DENSITY_M)
+    }
+}
+
+impl SamplingDensityOptions {
+    /// Disabled resampling (`spacing_m = 0.0`), leaving geometry untouched.
+    #[must_use]
+    pub const fn off() -> Self {
+        Self {
+            spacing_m: 0.0,
+            corner_xy_angle_deg: DEFAULT_CORNER_XY_ANGLE_DEG,
+            corner_slope_angle_deg: DEFAULT_CORNER_SLOPE_ANGLE_DEG,
+            cumulative_turn_deg: DEFAULT_CUMULATIVE_TURN_DEG,
+        }
+    }
+
+    /// Create resampling options with mining-design corner thresholds and target XY spacing `spacing_m`.
+    #[must_use]
+    pub const fn with_spacing(spacing_m: f64) -> Self {
+        Self {
+            spacing_m,
+            corner_xy_angle_deg: DEFAULT_CORNER_XY_ANGLE_DEG,
+            corner_slope_angle_deg: DEFAULT_CORNER_SLOPE_ANGLE_DEG,
+            cumulative_turn_deg: DEFAULT_CUMULATIVE_TURN_DEG,
+        }
+    }
+
+    /// Returns `true` when resampling is active (`spacing_m > 0.0`).
+    #[must_use]
+    pub fn is_enabled(&self) -> bool {
+        self.spacing_m.is_finite() && self.spacing_m > 0.0
+    }
+}
+
+/// Compute `(xy_deflection_deg, slope_break_deg)` at `curr` between `prev -> curr` and `curr -> next`
+/// in a [`LocalFrame`].
+fn vertex_corner_angles_deg(prev: Vec3, curr: Vec3, next: Vec3) -> (f64, f64) {
+    let v_in = curr - prev;
+    let v_out = next - curr;
+    let xy_in = v_in.x.hypot(v_in.y);
+    let xy_out = v_out.x.hypot(v_out.y);
+
+    let xy_deflect = if xy_in > EDIT_COINCIDENT_EPS && xy_out > EDIT_COINCIDENT_EPS {
+        let dot = ((v_in.x * v_out.x + v_in.y * v_out.y) / (xy_in * xy_out)).clamp(-1.0, 1.0);
+        dot.acos().to_degrees()
+    } else {
+        0.0
+    };
+
+    let slope_break = if (xy_in > EDIT_COINCIDENT_EPS || v_in.z.abs() > EDIT_COINCIDENT_EPS)
+        && (xy_out > EDIT_COINCIDENT_EPS || v_out.z.abs() > EDIT_COINCIDENT_EPS)
+    {
+        let pitch_in = v_in.z.atan2(xy_in).to_degrees();
+        let pitch_out = v_out.z.atan2(xy_out).to_degrees();
+        (pitch_out - pitch_in).abs()
+    } else {
+        0.0
+    };
+
+    (xy_deflect, slope_break)
+}
+
+/// Resample a 3D polyline (open or closed) to approximate horizontal (XY) vertex spacing
+/// `options.spacing_m` while preserving significant horizontal corners, 3D slope breaks,
+/// and smooth curves inside a [`LocalFrame`] (`f64`).
+///
+/// - When `options.spacing_m == 0.0` (disabled) or `vertices.len() < 2`, returns `vertices` unchanged.
+/// - Pass 1 simplifies dense collinear/gentle segments while keeping endpoints, sharp XY corners,
+///   3D vertical grade breaks, and cumulative curve turns.
+/// - Pass 2 subdivides any resulting edge whose XY length exceeds `options.spacing_m` into equal
+///   sub-segments (`ceil(len_xy / spacing_m)`), linearly interpolating `(x, y, z)`.
+pub fn resample_polyline_density(
+    vertices: &[Vec3],
+    closed: bool,
+    options: SamplingDensityOptions,
+) -> Result<Vec<Vec3>, GeomError> {
+    validate_points(vertices)?;
+    if !options.spacing_m.is_finite() || options.spacing_m < 0.0 {
+        return Err(GeomError::InvalidParameter(format!(
+            "sampling density spacing must be finite and >= 0, got {}",
+            options.spacing_m
+        )));
+    }
+    if !options.corner_xy_angle_deg.is_finite()
+        || options.corner_xy_angle_deg < 0.0
+        || !options.corner_slope_angle_deg.is_finite()
+        || options.corner_slope_angle_deg < 0.0
+        || !options.cumulative_turn_deg.is_finite()
+        || options.cumulative_turn_deg < 0.0
+    {
+        return Err(GeomError::InvalidParameter(
+            "sampling density angle thresholds must be finite and >= 0".to_string(),
+        ));
+    }
+    if options.spacing_m == 0.0 || vertices.len() < 2 {
+        return Ok(vertices.to_vec());
+    }
+
+    let frame = LocalFrame::from_points(vertices).ok_or(GeomError::EmptyInput)?;
+    let is_closed = closed && vertices.len() >= 3;
+
+    // Remove consecutive 3D duplicate vertices to avoid zero-length segment artifacts.
+    let mut ring: Vec<Vec3> = Vec::with_capacity(vertices.len());
+    for &v in vertices {
+        let loc = frame.to_local(v);
+        if let Some(&prev) = ring.last() {
+            if (loc - prev).length() <= EDIT_COINCIDENT_EPS {
+                continue;
+            }
+        }
+        ring.push(loc);
+    }
+    if is_closed {
+        while ring.len() > 1 && (ring[0] - ring[ring.len() - 1]).length() <= EDIT_COINCIDENT_EPS {
+            ring.pop();
+        }
+    }
+
+    let min_verts = if is_closed { 3 } else { 2 };
+    if ring.len() < min_verts {
+        return Ok(vertices.to_vec());
+    }
+
+    // For closed polygons, rotate so the sharpest corner is the anchor at index 0.
+    if is_closed {
+        let n = ring.len();
+        let mut best_idx = 0usize;
+        let mut best_score = -1.0_f64;
+        for i in 0..n {
+            let prev = ring[(i + n - 1) % n];
+            let curr = ring[i];
+            let next = ring[(i + 1) % n];
+            let (xy_ang, slope_ang) = vertex_corner_angles_deg(prev, curr, next);
+            let score = xy_ang + slope_ang;
+            if score > best_score + 1e-9 {
+                best_score = score;
+                best_idx = i;
+            }
+        }
+        ring.rotate_left(best_idx);
+    }
+
+    // Pass 1: Angle-preserving simplification.
+    let n = ring.len();
+    let cum_slope_limit = options.corner_slope_angle_deg * 2.0;
+    let mut kept: Vec<Vec3> = Vec::with_capacity(n);
+    kept.push(ring[0]);
+
+    let mut accum_xy_turn = 0.0_f64;
+    let mut accum_slope_turn = 0.0_f64;
+    let end_i = if is_closed { n } else { n - 1 };
+
+    for i in 1..end_i {
+        let prev = ring[i - 1];
+        let curr = ring[i];
+        let next = ring[(i + 1) % n];
+        let (xy_deflect, slope_break) = vertex_corner_angles_deg(prev, curr, next);
+        accum_xy_turn += xy_deflect;
+        accum_slope_turn += slope_break;
+
+        let is_significant = xy_deflect >= options.corner_xy_angle_deg
+            || slope_break >= options.corner_slope_angle_deg
+            || (options.cumulative_turn_deg > 0.0 && accum_xy_turn >= options.cumulative_turn_deg)
+            || (cum_slope_limit > 0.0 && accum_slope_turn >= cum_slope_limit);
+
+        if is_significant {
+            kept.push(curr);
+            accum_xy_turn = 0.0;
+            accum_slope_turn = 0.0;
+        }
+    }
+
+    if !is_closed {
+        let last = ring[n - 1];
+        if kept
+            .last()
+            .is_none_or(|&p| (p - last).length() > EDIT_COINCIDENT_EPS)
+        {
+            kept.push(last);
+        }
+    } else if kept.len() < 3 {
+        kept = ring;
+    }
+
+    // Pass 2: Equal-subdivision densification for edges whose XY length exceeds spacing_m.
+    let k_len = kept.len();
+    let edge_count = if is_closed { k_len } else { k_len - 1 };
+    let mut out: Vec<Vec3> = Vec::with_capacity(k_len);
+    out.push(frame.to_world(kept[0]));
+
+    for i in 0..edge_count {
+        let a = kept[i];
+        let b = kept[(i + 1) % k_len];
+        let delta = b - a;
+        let len_xy = delta.x.hypot(delta.y);
+
+        if len_xy > options.spacing_m + EDIT_COINCIDENT_EPS {
+            let mut n_sub = ((len_xy / options.spacing_m).ceil() as usize).max(1);
+            while len_xy / (n_sub as f64) > options.spacing_m + EDIT_COINCIDENT_EPS {
+                n_sub = n_sub.saturating_add(1);
+            }
+            for step in 1..n_sub {
+                let t = (step as f64) / (n_sub as f64);
+                let pt = frame.to_world(a + delta.scale(t));
+                validate_vec3(pt)?;
+                out.push(pt);
+            }
+        }
+
+        if !(is_closed && i + 1 == edge_count) {
+            let bw = frame.to_world(b);
+            validate_vec3(bw)?;
+            out.push(bw);
+        }
+    }
+
+    Ok(out)
+}
+
+/// Snap every vertex's Z onto `tin` via [`pick_vertical`] when inside the TIN footprint,
+/// leaving vertices outside the TIN unchanged.
+fn snap_vertices_z_to_surface(
+    vertices: Vec<Vec3>,
+    tin: &TinMesh,
+    bvh: &FlatBvh,
+) -> Result<Vec<Vec3>, GeomError> {
+    let mut out = Vec::with_capacity(vertices.len());
+    for v in vertices {
+        if let Some(hit) = pick_vertical(tin, bvh, v.x, v.y)? {
+            out.push(Vec3::new(v.x, v.y, hit.point.z));
+        } else {
+            out.push(v);
+        }
+    }
+    Ok(out)
+}
+
+/// Drape a polyline onto a TIN surface with optional angle-preserving vertex density resampling.
+///
+/// - When `!density.is_enabled()`, delegates directly to [`drape_polyline`].
+/// - When `density.is_enabled()`, drapes onto TIN edges first (`insert_edge_intersections = true`),
+///   resamples via [`resample_polyline_density`], and snaps subdivided points onto the TIN surface.
+pub fn drape_polyline_with_density(
+    vertices: &[Vec3],
+    closed: bool,
+    tin: &TinMesh,
+    bvh: &FlatBvh,
+    insert_edge_intersections: bool,
+    density: SamplingDensityOptions,
+) -> Result<SurfaceElevationResult, GeomError> {
+    if !density.is_enabled() || vertices.len() < 2 {
+        return drape_polyline(vertices, closed, tin, bvh, insert_edge_intersections);
+    }
+
+    let draped = drape_polyline(vertices, closed, tin, bvh, true)?;
+    let resampled = resample_polyline_density(&draped.vertices, closed, density)?;
+    let snapped = snap_vertices_z_to_surface(resampled, tin, bvh)?;
+    let inserted_vertex_count = snapped.len().saturating_sub(vertices.len());
+
+    Ok(SurfaceElevationResult {
+        vertices: snapped,
+        outside_vertex_count: draped.outside_vertex_count,
+        inserted_vertex_count,
+    })
+}
+
+/// Clipped 1D intersection segment of a TIN triangle with a batter plane in `(u, lambda)` coordinates.
+#[derive(Debug, Clone, Copy)]
+struct BatterTriSeg {
+    u0: f64,
+    u1: f64,
+    lam0: f64,
+    lam1: f64,
+}
+
+impl BatterTriSeg {
+    #[inline]
+    fn abs_lam_at(&self, u: f64) -> f64 {
+        let du = self.u1 - self.u0;
+        if du.abs() <= 1e-12 {
+            self.lam0.abs().min(self.lam1.abs())
+        } else {
+            let t = ((u - self.u0) / du).clamp(0.0, 1.0);
+            (self.lam0 + t * (self.lam1 - self.lam0)).abs()
+        }
+    }
+}
+
+/// Resolve the 2D normal sign (`+1.0` = left of directed edge, `-1.0` = right) matching [`OffsetSide`].
+fn resolve_offset_normal_sign(vertices: &[Vec3], closed: bool, side: OffsetSide) -> f64 {
+    let is_closed = closed && vertices.len() >= 3;
+    if is_closed {
+        let frame =
+            LocalFrame::from_points(vertices).unwrap_or_else(|| LocalFrame::new(vertices[0]));
+        let local_pts: Vec<LocalOffsetPt> = vertices
+            .iter()
+            .map(|&v| LocalOffsetPt {
+                xy: frame.to_local_2d(v.xy()),
+                z: v.z,
+            })
+            .collect();
+        let area = signed_area_xy_local(&local_pts);
+        match side {
+            OffsetSide::Left => 1.0,
+            OffsetSide::Right => -1.0,
+            OffsetSide::Outward => {
+                if area >= 0.0 {
+                    -1.0
+                } else {
+                    1.0
+                }
+            }
+            OffsetSide::Inward => {
+                if area >= 0.0 {
+                    1.0
+                } else {
+                    -1.0
+                }
+            }
+        }
+    } else {
+        match side {
+            OffsetSide::Left | OffsetSide::Outward => 1.0,
+            OffsetSide::Right | OffsetSide::Inward => -1.0,
+        }
+    }
+}
+
+/// Compute exact interior TIN triangle edge intersections along the sloped batter plane
+/// swept from segment `a -> b` at `angle_deg` (`(0, 90)`) toward `n_hat` (`ref_dz_sign`).
+///
+/// Only returns interior crossing points strictly inside `(u_lo, u_hi)` ordered by `u`.
+#[allow(clippy::too_many_arguments)]
+fn slice_batter_segment_on_tin(
+    a: Vec3,
+    b: Vec3,
+    normal_sign: f64,
+    angle_deg: f64,
+    ref_dz_sign: f64,
+    u_lo: f64,
+    u_hi: f64,
+    tin: &TinMesh,
+    bvh: &FlatBvh,
+    candidates: &mut Vec<u32>,
+) -> Vec<Vec3> {
+    if u_hi <= u_lo + 1e-6
+        || tin.triangles.is_empty()
+        || !tin.aabb.min.is_finite()
+        || !tin.aabb.max.is_finite()
+    {
+        return Vec::new();
+    }
+
+    let frame = LocalFrame::new(a);
+    let b_loc = frame.to_local(b);
+    let seg_xy = Vec2::new(b_loc.x, b_loc.y);
+    let seg_len = seg_xy.length();
+    if !seg_len.is_finite() || seg_len <= EDIT_COINCIDENT_EPS {
+        return Vec::new();
+    }
+
+    let t_hat = seg_xy.scale(1.0 / seg_len);
+    let n_hat = Vec2::new(-t_hat.y * normal_sign, t_hat.x * normal_sign);
+    let (sin_t, cos_t) = angle_deg.to_radians().sin_cos();
+    let tan_t = sin_t / cos_t;
+    if !tan_t.is_finite() || tan_t.abs() <= 1e-12 {
+        return Vec::new();
+    }
+
+    let r_dir = Vec3::new(n_hat.x * cos_t, n_hat.y * cos_t, ref_dz_sign * sin_t);
+    let plane_n_raw = b_loc.cross(r_dir);
+    let plane_n_len = plane_n_raw.length();
+    if !plane_n_len.is_finite() || plane_n_len <= 1e-12 {
+        return Vec::new();
+    }
+    let plane_n = plane_n_raw.scale(1.0 / plane_n_len);
+
+    // 2D XY bounding box covering the maximum possible batter reach against the TIN Z-range.
+    let z_lo = a.z.min(b.z);
+    let z_hi = a.z.max(b.z);
+    let max_dz = (tin.aabb.max.z - z_lo)
+        .abs()
+        .max((tin.aabb.min.z - z_hi).abs());
+    let max_h = (max_dz / tan_t) + 1e-3;
+
+    let a_xy = a.xy();
+    let b_xy = b.xy();
+    let offset_vec = n_hat.scale(max_h);
+    let Some(query_bb) = Aabb2::from_points(&[
+        a_xy + offset_vec,
+        a_xy - offset_vec,
+        b_xy + offset_vec,
+        b_xy - offset_vec,
+    ]) else {
+        return Vec::new();
+    };
+
+    candidates.clear();
+    bvh.query_aabb_2d(query_bb, candidates);
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+
+    const PLANE_EPS: f64 = 1e-9;
+    let u_eps = (EDIT_COINCIDENT_EPS / seg_len).max(1e-7);
+
+    let mut tri_segs: Vec<BatterTriSeg> = Vec::new();
+    let mut raw_hits: Vec<(f64, f64, Vec3)> = Vec::new();
+
+    for &tri_idx in candidates.iter() {
+        let Some(&[i0, i1, i2]) = tin.triangles.get(tri_idx as usize) else {
+            continue;
+        };
+        let (Some(w0), Some(w1), Some(w2)) = (
+            tin.vertex_vec3(i0),
+            tin.vertex_vec3(i1),
+            tin.vertex_vec3(i2),
+        ) else {
+            continue;
+        };
+        let v = [frame.to_local(w0), frame.to_local(w1), frame.to_local(w2)];
+        let d = [plane_n.dot(v[0]), plane_n.dot(v[1]), plane_n.dot(v[2])];
+
+        if (d[0] > PLANE_EPS && d[1] > PLANE_EPS && d[2] > PLANE_EPS)
+            || (d[0] < -PLANE_EPS && d[1] < -PLANE_EPS && d[2] < -PLANE_EPS)
+        {
+            continue;
+        }
+
+        // Collect unique intersection points between the triangle's 3 edges and the batter plane.
+        let mut pts: [Vec3; 3] = [Vec3::ZERO; 3];
+        let mut pt_count = 0usize;
+        let mut push_unique = |p: Vec3| {
+            for existing in &pts[..pt_count] {
+                if (*existing - p).length() <= EDIT_COINCIDENT_EPS {
+                    return;
+                }
+            }
+            if pt_count < 3 {
+                pts[pt_count] = p;
+                pt_count += 1;
+            }
+        };
+
+        for e in 0..3 {
+            let j = (e + 1) % 3;
+            let di = d[e];
+            let dj = d[j];
+            if di.abs() <= PLANE_EPS {
+                push_unique(v[e]);
+            }
+            if (di > PLANE_EPS && dj < -PLANE_EPS) || (di < -PLANE_EPS && dj > PLANE_EPS) {
+                let alpha = di / (di - dj);
+                push_unique(v[e] + (v[j] - v[e]).scale(alpha));
+            }
+        }
+
+        if pt_count < 2 {
+            continue;
+        }
+
+        // Pick the two farthest points if triangle was coplanar (pt_count == 3).
+        let (p0, p1) = if pt_count == 2 {
+            (pts[0], pts[1])
+        } else {
+            let d01 = (pts[1] - pts[0]).length_sq();
+            let d12 = (pts[2] - pts[1]).length_sq();
+            let d20 = (pts[0] - pts[2]).length_sq();
+            if d01 >= d12 && d01 >= d20 {
+                (pts[0], pts[1])
+            } else if d12 >= d20 {
+                (pts[1], pts[2])
+            } else {
+                (pts[2], pts[0])
+            }
+        };
+
+        let mut u0 = (p0.x * t_hat.x + p0.y * t_hat.y) / seg_len;
+        let mut u1 = (p1.x * t_hat.x + p1.y * t_hat.y) / seg_len;
+        let mut lam0 = (p0.x * n_hat.x + p0.y * n_hat.y) / cos_t;
+        let mut lam1 = (p1.x * n_hat.x + p1.y * n_hat.y) / cos_t;
+        let mut q0 = p0;
+        let mut q1 = p1;
+
+        if u0 > u1 {
+            std::mem::swap(&mut u0, &mut u1);
+            std::mem::swap(&mut lam0, &mut lam1);
+            std::mem::swap(&mut q0, &mut q1);
+        }
+
+        if u1 <= u_lo + u_eps || u0 >= u_hi - u_eps {
+            continue;
+        }
+
+        let du = u1 - u0;
+        if u0 < u_lo && du > 1e-12 {
+            let frac = (u_lo - u0) / du;
+            q0 = q0 + (q1 - q0).scale(frac);
+            lam0 += (lam1 - lam0) * frac;
+            u0 = u_lo;
+        }
+        let du2 = u1 - u0;
+        if u1 > u_hi && du2 > 1e-12 {
+            let frac = (u_hi - u0) / du2;
+            q1 = q0 + (q1 - q0).scale(frac);
+            lam1 = lam0 + (lam1 - lam0) * frac;
+            u1 = u_hi;
+        }
+
+        tri_segs.push(BatterTriSeg { u0, u1, lam0, lam1 });
+
+        if u0 > u_lo + u_eps && u0 < u_hi - u_eps {
+            raw_hits.push((u0, lam0.abs(), frame.to_world(q0)));
+        }
+        if u1 > u_lo + u_eps && u1 < u_hi - u_eps {
+            raw_hits.push((u1, lam1.abs(), frame.to_world(q1)));
+        }
+    }
+
+    if raw_hits.is_empty() {
+        return Vec::new();
+    }
+
+    // Filter out any crossing occluded behind a closer ridge along the batter ray.
+    let mut visible: Vec<(f64, f64, Vec3)> = raw_hits
+        .into_iter()
+        .filter(|&(u, abs_lam, _)| {
+            !tri_segs
+                .iter()
+                .any(|s| s.u0 + u_eps < u && u + u_eps < s.u1 && s.abs_lam_at(u) + 1e-4 < abs_lam)
+        })
+        .collect();
+
+    visible.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+
+    let mut out = Vec::with_capacity(visible.len());
+    let mut last_u: Option<f64> = None;
+    for (u, _, pt) in visible {
+        if last_u.is_some_and(|lu| (u - lu).abs() <= u_eps) {
+            continue;
+        }
+        last_u = Some(u);
+        out.push(pt);
+    }
+    out
+}
+
+/// Project a polyline onto a TIN surface at `angle_deg` (`(0°, 90°)`) inserting exact
+/// vertices at every TIN triangle edge crossed by the sloped batter plane.
+#[allow(clippy::too_many_arguments)]
+fn project_to_surface_angled_exact_tin_edges(
+    vertices: &[Vec3],
+    closed: bool,
+    tin: &TinMesh,
+    bvh: &FlatBvh,
+    angle_deg: f64,
+    side: OffsetSide,
+    ref_point: Option<Vec3>,
+) -> Result<SurfaceElevationResult, GeomError> {
+    let clean = dedup_polyline_vertices_xy(vertices, closed, PROJECT_DEDUP_EPS);
+    let min_verts = if closed { 3 } else { 2 };
+    if clean.len() < min_verts {
+        return Err(GeomError::InvalidParameter(format!(
+            "{} polyline requires at least {min_verts} distinct XY vertices, got {}",
+            if closed { "closed" } else { "open" },
+            clean.len()
+        )));
+    }
+
+    // Determine batter sign at ref_point (or dominant vertex) relative to the surface.
+    let mut ref_dz_sign: Option<f64> = None;
+    if let Some(rp) = ref_point {
+        if rp.is_finite() {
+            if let Some(frame) = LocalFrame::from_points(&clean) {
+                let is_closed = closed && clean.len() >= 3;
+                let (proj, _) = project_point_onto_polyline_xy(&clean, is_closed, rp, frame);
+                if let Some(hit) = pick_vertical(tin, bvh, proj.point_world.x, proj.point_world.y)?
+                {
+                    let dz = hit.point.z - proj.point_world.z;
+                    if dz.abs() > EDIT_COINCIDENT_EPS {
+                        ref_dz_sign = Some(dz.signum());
+                    }
+                }
+            }
+        }
+    }
+    let ref_dz_sign = match ref_dz_sign {
+        Some(s) => s,
+        None => {
+            let mut best_dz = 0.0_f64;
+            for &v in &clean {
+                if let Some(hit) = pick_vertical(tin, bvh, v.x, v.y)? {
+                    let dz = hit.point.z - v.z;
+                    if dz.abs() > best_dz.abs() {
+                        best_dz = dz;
+                    }
+                }
+            }
+            if best_dz.abs() > EDIT_COINCIDENT_EPS {
+                best_dz.signum()
+            } else {
+                -1.0
+            }
+        }
+    };
+
+    let expanded = insert_surface_zero_crossings(&clean, closed, tin, bvh)?;
+    let (sin_t, cos_t) = angle_deg.to_radians().sin_cos();
+    let dirs = compute_vertex_offset_vectors_xy(&expanded, closed, side);
+    let normal_sign = resolve_offset_normal_sign(&expanded, closed, side);
+
+    let mut corner_hits: Vec<(Vec3, bool)> = Vec::with_capacity(expanded.len());
+    let mut outside_vertex_count = 0usize;
+
+    for (&v, &(dir, miter)) in expanded.iter().zip(&dirs) {
+        if dir.length_sq() <= ZERO_SEG_LEN_SQ_EPS {
+            if let Some(hit) = pick_vertical(tin, bvh, v.x, v.y)? {
+                corner_hits.push((Vec3::new(v.x, v.y, hit.point.z), true));
+            } else {
+                corner_hits.push((v, false));
+                outside_vertex_count += 1;
+            }
+            continue;
+        }
+        let h_scale = miter * cos_t;
+        let ray_same = Ray3D::new(
+            v,
+            Vec3::new(dir.x * h_scale, dir.y * h_scale, ref_dz_sign * sin_t),
+        )?;
+        let ray_opp = Ray3D::new(
+            v,
+            Vec3::new(-dir.x * h_scale, -dir.y * h_scale, -ref_dz_sign * sin_t),
+        )?;
+        let hit_same = raycast_nearest(tin, bvh, ray_same)?;
+        let hit_opp = raycast_nearest(tin, bvh, ray_opp)?;
+        let best = match (hit_same, hit_opp) {
+            (Some(a), Some(b)) => Some(if a.t <= b.t { a } else { b }),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        if let Some(hit) = best {
+            corner_hits.push((hit.point, true));
+        } else {
+            corner_hits.push((v, false));
+            outside_vertex_count += 1;
+        }
+    }
+
+    let n = expanded.len();
+    let is_closed = closed && n >= 3;
+    let edge_count = if is_closed { n } else { n - 1 };
+    let mut out = Vec::with_capacity(n * 2);
+    let mut candidates: Vec<u32> = Vec::with_capacity(64);
+
+    for i in 0..edge_count {
+        let next = (i + 1) % n;
+        let (h_a, hit_a) = corner_hits[i];
+        let (h_b, hit_b) = corner_hits[next];
+        out.push(h_a);
+
+        // Compute interior u bounds relative to mitered corner hits so inward corners don't overshoot.
+        let a = expanded[i];
+        let b = expanded[next];
+        let frame = LocalFrame::new(a);
+        let b_xy = frame.to_local_2d(b.xy());
+        let seg_len = b_xy.length();
+        if seg_len > EDIT_COINCIDENT_EPS {
+            let t_hat = b_xy.scale(1.0 / seg_len);
+            let u_lo = if hit_a {
+                (frame.to_local_2d(h_a.xy()).dot(t_hat) / seg_len).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let u_hi = if hit_b {
+                (frame.to_local_2d(h_b.xy()).dot(t_hat) / seg_len).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+
+            let crossings = slice_batter_segment_on_tin(
+                a,
+                b,
+                normal_sign,
+                angle_deg,
+                ref_dz_sign,
+                u_lo,
+                u_hi,
+                tin,
+                bvh,
+                &mut candidates,
+            );
+            out.extend(crossings);
+        }
+    }
+    if !is_closed {
+        out.push(corner_hits[n - 1].0);
+    }
+
+    let cleaned = cleanup_projected_self_intersections(&expanded, out, closed)?;
+    let inserted_vertex_count = cleaned.len().saturating_sub(vertices.len());
+    Ok(SurfaceElevationResult {
+        vertices: cleaned,
+        outside_vertex_count,
+        inserted_vertex_count,
+    })
+}
+
+/// Project a polyline onto a TIN surface (vertical or angled/batter) with optional
+/// exact TIN edge intersection insertion and angle-preserving vertex density resampling.
+///
+/// - When `!insert_edge_intersections && !density.is_enabled()`, delegates directly to
+///   [`project_to_surface_angled_with_ref`].
+/// - For vertical projection (`90°`) with `insert_edge_intersections` or `density` enabled,
+///   drapes onto TIN edges first and optionally resamples via [`drape_polyline_with_density`].
+/// - For angled/batter projection (`< 90°`) with `insert_edge_intersections` or `density` enabled,
+///   intersects each sloped batter plane directly with the TIN triangles via BVH, then optionally
+///   resamples via [`resample_polyline_density`] and snaps subdivided points onto the TIN surface.
+#[allow(clippy::too_many_arguments)]
+pub fn project_to_surface_with_density(
+    vertices: &[Vec3],
+    closed: bool,
+    tin: &TinMesh,
+    bvh: &FlatBvh,
+    angle_deg: f64,
+    side: OffsetSide,
+    ref_point: Option<Vec3>,
+    insert_edge_intersections: bool,
+    density: SamplingDensityOptions,
+) -> Result<SurfaceElevationResult, GeomError> {
+    if (!insert_edge_intersections && !density.is_enabled()) || vertices.len() < 2 {
+        return project_to_surface_angled_with_ref(
+            vertices, closed, tin, bvh, angle_deg, side, ref_point,
+        );
+    }
+
+    if !angle_deg.is_finite() || angle_deg <= 0.0 || angle_deg > 90.0 {
+        return Err(GeomError::InvalidParameter(format!(
+            "projection angle must be in (0, 90] degrees, got {angle_deg}"
+        )));
+    }
+
+    if (90.0 - angle_deg).abs() <= 1e-6 {
+        return drape_polyline_with_density(vertices, closed, tin, bvh, true, density);
+    }
+
+    let projected = project_to_surface_angled_exact_tin_edges(
+        vertices, closed, tin, bvh, angle_deg, side, ref_point,
+    )?;
+    if !density.is_enabled() {
+        return Ok(projected);
+    }
+
+    let resampled = resample_polyline_density(&projected.vertices, closed, density)?;
+    let snapped = snap_vertices_z_to_surface(resampled, tin, bvh)?;
+    let inserted_vertex_count = snapped.len().saturating_sub(vertices.len());
+
+    Ok(SurfaceElevationResult {
+        vertices: snapped,
+        outside_vertex_count: projected.outside_vertex_count,
+        inserted_vertex_count,
+    })
 }

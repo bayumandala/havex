@@ -65,4 +65,14 @@ pub enum GeomError {
         min_z: f64,
         max_z: f64,
     },
+
+    #[error(
+        "insufficient vertices remaining: {remaining} (minimum {minimum} required for {})",
+        if *closed { "closed polygon" } else { "open polyline" }
+    )]
+    InsufficientVertices {
+        remaining: usize,
+        minimum: usize,
+        closed: bool,
+    },
 }
