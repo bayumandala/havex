@@ -17,6 +17,18 @@ pub const SPEC_FORM_MULTI_SEAM_SR: &str = "multi_seam_sr";
 /// Form identifier for Overdig/Underdig calculation (`specs/calculate/overdig/`).
 pub const SPEC_FORM_OVERDIG: &str = "overdig";
 
+/// Ribbon subcategory identifier for CAD selection forms (`specs/selection/`).
+pub const SPEC_SUBCATEGORY_SELECTION: &str = "selection";
+/// Form identifier for saved CAD selection filter criteria (`specs/selection/selection_filter/`).
+pub const SPEC_FORM_SELECTION_FILTER: &str = "selection_filter";
+/// Form identifier for saved CAD selection sets (`specs/selection/selection_set/`).
+pub const SPEC_FORM_SELECTION_SET: &str = "selection_set";
+
+/// Ribbon subcategory identifier for graphics forms (`specs/graphics/`).
+pub const SPEC_SUBCATEGORY_GRAPHICS: &str = "graphics";
+/// Form identifier for Home › Graphics › Contour (`specs/graphics/contour/`).
+pub const SPEC_FORM_CONTOUR: &str = "contour";
+
 /// Upper bound on generated bench slices to guard against pathological inputs.
 const MAX_POPULATE_BENCHES: usize = 10_000;
 /// Tolerance for floating-point elevation comparisons and zero detection.
@@ -193,12 +205,286 @@ impl Default for OverdigSpec {
     }
 }
 
+/// Criterion match polarity (`+` Add = match, `-` Remove = invert/exclude) in [`SelectionFilterSpec`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FilterCriterionOp {
+    #[default]
+    Add,
+    Remove,
+}
+
+/// Form specification payload for saved CAD selection filter criteria
+/// (`specs/selection/selection_filter/`).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct SelectionFilterSpec {
+    #[serde(default)]
+    pub object_enabled: bool,
+    #[serde(default)]
+    pub object_op: FilterCriterionOp,
+    #[serde(default)]
+    pub object_kinds: Vec<String>,
+
+    #[serde(default)]
+    pub color_enabled: bool,
+    #[serde(default)]
+    pub color_op: FilterCriterionOp,
+    #[serde(default)]
+    pub color_rgba: Option<[f32; 4]>,
+
+    #[serde(default)]
+    pub linetype_enabled: bool,
+    #[serde(default)]
+    pub linetype_op: FilterCriterionOp,
+    #[serde(default)]
+    pub linetype_name: Option<String>,
+
+    #[serde(default)]
+    pub lineweight_enabled: bool,
+    #[serde(default)]
+    pub lineweight_op: FilterCriterionOp,
+    #[serde(default)]
+    pub lineweight_mm: Option<f32>,
+
+    #[serde(default)]
+    pub marker_enabled: bool,
+    #[serde(default)]
+    pub marker_op: FilterCriterionOp,
+    #[serde(default)]
+    pub marker_style: Option<String>,
+
+    #[serde(default)]
+    pub layer_enabled: bool,
+    #[serde(default)]
+    pub layer_op: FilterCriterionOp,
+    #[serde(default)]
+    pub layer_wildcard: String,
+
+    #[serde(default)]
+    pub name_enabled: bool,
+    #[serde(default)]
+    pub name_op: FilterCriterionOp,
+    #[serde(default)]
+    pub name_pattern: String,
+
+    #[serde(default)]
+    pub group_enabled: bool,
+    #[serde(default)]
+    pub group_op: FilterCriterionOp,
+    #[serde(default)]
+    pub group_pattern: String,
+
+    #[serde(default)]
+    pub metadata_enabled: bool,
+    #[serde(default)]
+    pub metadata_op: FilterCriterionOp,
+    #[serde(default)]
+    pub metadata_key: String,
+    #[serde(default)]
+    pub metadata_pattern: String,
+}
+
+/// Single element reference stored inside [`SelectionSetSpec`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SelectionSetEntry {
+    pub layer_name: String,
+    pub kind: String,
+    pub entity_id: u64,
+}
+
+/// Form specification payload for a saved CAD selection set (`specs/selection/selection_set/`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SelectionSetSpec {
+    #[serde(default)]
+    pub entries: Vec<SelectionSetEntry>,
+}
+
+/// Data source kind for the `Home › Graphics › Contour` form.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContourDataSourceKind {
+    #[default]
+    Surface,
+    Layer,
+}
+
+/// Single polygon domain row in [`ContourSpec`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ContourDomainEntrySpec {
+    #[serde(default)]
+    pub layer_name: String,
+    #[serde(default)]
+    pub polygon_label: String,
+    #[serde(default = "default_spec_true")]
+    pub inclusive: bool,
+}
+
+/// Line styling preset for Major, Minor, or Value contour lines in [`ContourSpec`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ContourLineStyleSpec {
+    #[serde(default = "default_contour_line_color")]
+    pub color: [f32; 4],
+    #[serde(default = "default_contour_lineweight")]
+    pub lineweight_mm: f32,
+    #[serde(default = "default_contour_linetype")]
+    pub linetype_name: String,
+}
+
+fn default_spec_true() -> bool {
+    true
+}
+
+fn default_contour_line_color() -> [f32; 4] {
+    [0.95, 0.78, 0.28, 1.0]
+}
+
+fn default_contour_lineweight() -> f32 {
+    0.25
+}
+
+fn default_contour_linetype() -> String {
+    "CONTINUOUS".to_string()
+}
+
+fn default_annotation_frequency() -> usize {
+    5
+}
+
+fn default_contour_ann_spacing() -> f64 {
+    100.0
+}
+
+fn default_contour_ann_font() -> f32 {
+    11.0
+}
+
+impl Default for ContourLineStyleSpec {
+    fn default() -> Self {
+        Self {
+            color: default_contour_line_color(),
+            lineweight_mm: default_contour_lineweight(),
+            linetype_name: default_contour_linetype(),
+        }
+    }
+}
+
+/// Serializable form specification for `Home › Graphics › Contour` (`.hvxspec`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ContourSpec {
+    #[serde(default)]
+    pub source_kind: ContourDataSourceKind,
+    #[serde(default)]
+    pub surface_name: Option<String>,
+    #[serde(default)]
+    pub source_layer_names: Vec<String>,
+    #[serde(default)]
+    pub trim_max_edge_enabled: bool,
+    #[serde(default)]
+    pub trim_max_edge_length: f64,
+    #[serde(default)]
+    pub trim_edge_3d: bool,
+    #[serde(default = "default_spec_true")]
+    pub trim_preserve_breaklines: bool,
+    #[serde(default)]
+    pub output_group_name: Option<String>,
+    #[serde(default)]
+    pub output_layer_name: String,
+    #[serde(default)]
+    pub append: bool,
+    #[serde(default = "default_spec_true")]
+    pub use_intervals: bool,
+    #[serde(default)]
+    pub interval: Option<f64>,
+    #[serde(default = "default_annotation_frequency")]
+    pub annotation_frequency: usize,
+    #[serde(default)]
+    pub custom_levels: Vec<havex_geom::ContourLevelSpec>,
+    #[serde(default)]
+    pub use_colour_palette: bool,
+    #[serde(default)]
+    pub major_style: ContourLineStyleSpec,
+    #[serde(default)]
+    pub minor_style: ContourLineStyleSpec,
+    #[serde(default)]
+    pub value_style: ContourLineStyleSpec,
+    #[serde(default)]
+    pub smoothing: havex_geom::ContourSmoothing,
+    #[serde(default = "default_spec_true")]
+    pub annotate_contours: bool,
+    #[serde(default)]
+    pub annotation_placement: crate::AnnotationPlacement,
+    #[serde(default)]
+    pub annotation_offset: f32,
+    #[serde(default = "default_contour_ann_spacing")]
+    pub annotation_spacing_m: f64,
+    #[serde(default = "default_contour_ann_font")]
+    pub annotation_font_size: f32,
+    #[serde(default = "default_spec_true")]
+    pub annotation_orient_along_line: bool,
+    #[serde(default)]
+    pub domain_entries: Vec<ContourDomainEntrySpec>,
+    #[serde(default)]
+    pub z_min: Option<f64>,
+    #[serde(default)]
+    pub z_max: Option<f64>,
+}
+
+impl Default for ContourSpec {
+    fn default() -> Self {
+        Self {
+            source_kind: ContourDataSourceKind::Surface,
+            surface_name: None,
+            source_layer_names: Vec::new(),
+            trim_max_edge_enabled: false,
+            trim_max_edge_length: 100.0,
+            trim_edge_3d: false,
+            trim_preserve_breaklines: true,
+            output_group_name: None,
+            output_layer_name: "CONTOUR".to_string(),
+            append: false,
+            use_intervals: true,
+            interval: Some(5.0),
+            annotation_frequency: 5,
+            custom_levels: Vec::new(),
+            use_colour_palette: false,
+            major_style: ContourLineStyleSpec {
+                color: [1.0, 0.72, 0.22, 1.0],
+                lineweight_mm: 0.40,
+                linetype_name: "CONTINUOUS".to_string(),
+            },
+            minor_style: ContourLineStyleSpec {
+                color: [0.68, 0.68, 0.72, 1.0],
+                lineweight_mm: 0.18,
+                linetype_name: "CONTINUOUS".to_string(),
+            },
+            value_style: ContourLineStyleSpec {
+                color: [0.28, 0.85, 0.95, 1.0],
+                lineweight_mm: 0.35,
+                linetype_name: "CONTINUOUS".to_string(),
+            },
+            smoothing: havex_geom::ContourSmoothing::None,
+            annotate_contours: true,
+            annotation_placement: crate::AnnotationPlacement::OnLine,
+            annotation_offset: 0.0,
+            annotation_spacing_m: 100.0,
+            annotation_font_size: 11.0,
+            annotation_orient_along_line: true,
+            domain_entries: Vec::new(),
+            z_min: None,
+            z_max: None,
+        }
+    }
+}
+
 /// Typed payload carried by a [`FormSpecEnvelope`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum FormSpecPayload {
     CutFill(CutFillSpec),
     MultiSeamSr(MultiSeamSrSpec),
     Overdig(OverdigSpec),
+    SelectionFilter(SelectionFilterSpec),
+    SelectionSet(SelectionSetSpec),
+    Contour(ContourSpec),
 }
 
 impl FormSpecPayload {
@@ -208,6 +494,8 @@ impl FormSpecPayload {
             Self::CutFill(_) | Self::MultiSeamSr(_) | Self::Overdig(_) => {
                 SPEC_SUBCATEGORY_CALCULATE
             }
+            Self::SelectionFilter(_) | Self::SelectionSet(_) => SPEC_SUBCATEGORY_SELECTION,
+            Self::Contour(_) => SPEC_SUBCATEGORY_GRAPHICS,
         }
     }
 
@@ -217,6 +505,9 @@ impl FormSpecPayload {
             Self::CutFill(_) => SPEC_FORM_VOLUME_CUT_FILL,
             Self::MultiSeamSr(_) => SPEC_FORM_MULTI_SEAM_SR,
             Self::Overdig(_) => SPEC_FORM_OVERDIG,
+            Self::SelectionFilter(_) => SPEC_FORM_SELECTION_FILTER,
+            Self::SelectionSet(_) => SPEC_FORM_SELECTION_SET,
+            Self::Contour(_) => SPEC_FORM_CONTOUR,
         }
     }
 
@@ -225,7 +516,10 @@ impl FormSpecPayload {
         match self {
             Self::CutFill(s) => Some(&s.elevation_slices),
             Self::MultiSeamSr(s) => Some(&s.elevation_slices),
-            Self::Overdig(_) => None,
+            Self::Overdig(_)
+            | Self::SelectionFilter(_)
+            | Self::SelectionSet(_)
+            | Self::Contour(_) => None,
         }
     }
 }
@@ -276,6 +570,9 @@ impl Serialize for FormSpecEnvelope {
             FormSpecPayload::CutFill(p) => state.serialize_field("payload", p)?,
             FormSpecPayload::MultiSeamSr(p) => state.serialize_field("payload", p)?,
             FormSpecPayload::Overdig(p) => state.serialize_field("payload", p)?,
+            FormSpecPayload::SelectionFilter(p) => state.serialize_field("payload", p)?,
+            FormSpecPayload::SelectionSet(p) => state.serialize_field("payload", p)?,
+            FormSpecPayload::Contour(p) => state.serialize_field("payload", p)?,
         }
         state.end()
     }

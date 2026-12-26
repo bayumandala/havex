@@ -19,10 +19,13 @@ pub use benchmark::{
 };
 pub use form_spec::{
     check_elevation_slices_warnings, format_bench_label, populate_elevation_slices, BenchDirection,
-    BenchNameReference, CutFillSpec, ElevationSliceWarning, FormSpecEnvelope, FormSpecError,
-    FormSpecPayload, MultiSeamSrSpec, OverdigSpec, PopulateBenchPreset, SeamSpecEntry,
-    SpecBoundaryMode, FORM_SPEC_SCHEMA_VERSION, SPEC_FORM_MULTI_SEAM_SR, SPEC_FORM_OVERDIG,
-    SPEC_FORM_VOLUME_CUT_FILL, SPEC_SUBCATEGORY_CALCULATE,
+    BenchNameReference, ContourDataSourceKind, ContourDomainEntrySpec, ContourLineStyleSpec,
+    ContourSpec, CutFillSpec, ElevationSliceWarning, FilterCriterionOp, FormSpecEnvelope,
+    FormSpecError, FormSpecPayload, MultiSeamSrSpec, OverdigSpec, PopulateBenchPreset,
+    SeamSpecEntry, SelectionFilterSpec, SelectionSetEntry, SelectionSetSpec, SpecBoundaryMode,
+    FORM_SPEC_SCHEMA_VERSION, SPEC_FORM_CONTOUR, SPEC_FORM_MULTI_SEAM_SR, SPEC_FORM_OVERDIG,
+    SPEC_FORM_SELECTION_FILTER, SPEC_FORM_SELECTION_SET, SPEC_FORM_VOLUME_CUT_FILL,
+    SPEC_SUBCATEGORY_CALCULATE, SPEC_SUBCATEGORY_GRAPHICS, SPEC_SUBCATEGORY_SELECTION,
 };
 pub use gps_calibration::{
     GeoRefCalibration, GpsPresetEntry, GpsPresetStore, GPS_PRESET_STORE_SCHEMA_VERSION,
@@ -48,10 +51,11 @@ pub use reports::{
     VolumeRowReport,
 };
 pub use settings::{
-    AreaUnit, AxisLabelConvention, CameraBookmark, CsvDelimiter, DefaultContourDxfMode,
-    DefaultSectionDxfMode, ExportConventions, LengthUnit, MassUnit, MiningDefaults,
+    AnnotationPlacement, AreaUnit, AxisLabelConvention, CadDesignAttributes, CadFillPattern,
+    CadMarkerStyle, CameraBookmark, CsvDelimiter, DefaultContourDxfMode, DefaultSectionDxfMode,
+    ElementAnnotation, ExportConventions, LengthUnit, MassUnit, MiningDefaults,
     ProjectInfoSettings, ProjectSettings, SlopeFormat, UnitSettings, ViewBookmarkFile,
     ViewportBackground, ViewportProjection, VolumeUnit, COMMON_UTM_PRESETS,
-    CUBIC_METERS_PER_CUBIC_YARD, HVXVIEW_SCHEMA_VERSION, METERS_PER_FOOT,
+    CUBIC_METERS_PER_CUBIC_YARD, HVXVIEW_SCHEMA_VERSION, MAX_CUSTOM_COLORS, METERS_PER_FOOT,
     METRIC_TONS_PER_SHORT_TON, SQ_METERS_PER_ACRE, SQ_METERS_PER_HECTARE, SQ_METERS_PER_SQ_FOOT,
 };

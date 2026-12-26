@@ -34,7 +34,8 @@ pub use benchmark_io::{
 };
 pub use cad_style::{
     aci_to_rgba, dxf_lineweight_to_mm, lineweight_mm_to_px, mincom_dgn_color_to_rgba,
-    truecolor_to_rgba, CadEntityStyle, CadLayerStyle, LineTypePattern,
+    truecolor_to_rgba, AnnotationPlacement, CadEntityStyle, CadFillPattern, CadLayerStyle,
+    CadMarkerStyle, ElementAnnotation, LineTypePattern,
 };
 pub use csv_writer::{
     write_analyse_csv, write_analyse_csv_with_delimiter, write_analyse_csv_writer,
@@ -62,7 +63,7 @@ pub use diagnostics::{
 };
 pub use dxf_reader::{
     read_dxf_file, read_dxf_reader, tessellate_polyline_bulges, DxfReadOptions, EntityIdTable,
-    RawImportData,
+    EntityMetadata, RawImportData,
 };
 pub use dxf_writer::{
     exclude_boundary_polylines_from_raw, extract_boundary_features,

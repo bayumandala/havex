@@ -411,6 +411,76 @@ impl Camera64 {
         }
     }
 
+    /// Multiplicative zoom anchored at viewport-local pixel `(screen_x, screen_y)` so the
+    /// world point under the cursor stays at the same screen position.
+    ///
+    /// In `Perspective` mode, an optional `anchor_world` (e.g. a raycast surface hit under the
+    /// cursor) is used as the 3D zoom center when it lies in front of the eye; otherwise the
+    /// anchor falls back to the target depth plane. In `Orthographic` mode, target-plane shift
+    /// preserves screen position for every depth along the cursor ray.
+    pub fn zoom_at_screen(
+        &mut self,
+        factor: f64,
+        screen_x: f64,
+        screen_y: f64,
+        viewport_width: f64,
+        viewport_height: f64,
+        anchor_world: Option<Vec3>,
+    ) {
+        if !factor.is_finite() || factor <= 0.0 {
+            return;
+        }
+        if !screen_x.is_finite()
+            || !screen_y.is_finite()
+            || !viewport_width.is_finite()
+            || !viewport_height.is_finite()
+            || viewport_width <= 0.0
+            || viewport_height <= 0.0
+        {
+            self.zoom(factor);
+            return;
+        }
+
+        let old_distance = self.distance;
+        let new_distance = (old_distance * factor).clamp(MIN_CAMERA_DISTANCE, 1_000_000.0);
+        if !old_distance.is_finite()
+            || old_distance <= 0.0
+            || (new_distance - old_distance).abs() <= f64::EPSILON
+        {
+            self.distance = new_distance;
+            return;
+        }
+
+        let (forward, right, up) = self.basis_rtc();
+
+        if self.projection == ProjectionMode::Perspective {
+            if let Some(anchor) = anchor_world.filter(|p| p.is_finite()) {
+                let anchor_rtc = DVec3::new(
+                    anchor.x - self.project_origin[0],
+                    anchor.y - self.project_origin[1],
+                    anchor.z - self.project_origin[2],
+                );
+                if (anchor_rtc - self.eye_rtc()).dot(forward) > 0.0 {
+                    let effective_factor = new_distance / old_distance;
+                    self.target_rtc =
+                        anchor_rtc + (self.target_rtc - anchor_rtc) * effective_factor;
+                    self.distance = new_distance;
+                    return;
+                }
+            }
+        }
+
+        let ndc_x = (2.0 * screen_x / viewport_width) - 1.0;
+        let ndc_y = 1.0 - (2.0 * screen_y / viewport_height);
+        let aspect = viewport_width / viewport_height;
+        let half_h0 = self.ortho_half_height();
+        self.distance = new_distance;
+        let half_h1 = self.ortho_half_height();
+        let delta_h = half_h0 - half_h1;
+        let delta_w = delta_h * aspect;
+        self.target_rtc += right * (ndc_x * delta_w) + up * (ndc_y * delta_h);
+    }
+
     /// Orient camera to perpendicular top-down plan view with North (`+Y`) up and East (`+X`) right.
     pub fn set_top_view_north_up(&mut self) {
         self.set_orientation(ViewOrientation::Top);
@@ -807,6 +877,91 @@ mod tests {
         assert!((rt.x - utm[0]).abs() < 1e-9);
         assert!((rt.y - utm[1]).abs() < 1e-9);
         assert!((rt.z - utm[2]).abs() < 1e-9);
+        Ok(())
+    }
+
+    #[test]
+    fn zoom_at_screen_keeps_cursor_point_fixed_in_perspective_and_ortho() -> Result<(), RenderError>
+    {
+        let origin = [542_100.0, 9_876_500.0, 120.0];
+        let vw = 1280.0;
+        let vh = 720.0;
+        let aspect = vw / vh;
+        let sx = 940.0;
+        let sy = 210.0;
+        let ndc_x = (2.0 * sx / vw) - 1.0;
+        let ndc_y = 1.0 - (2.0 * sy / vh);
+
+        // 1. Perspective without surface hit (target-plane anchor).
+        let mut cam = Camera64::new(origin)?;
+        cam.projection = ProjectionMode::Perspective;
+        let (_, right, up) = cam.basis_rtc();
+        let half_h = cam.ortho_half_height();
+        let p_plane_rtc =
+            cam.target_rtc + right * (ndc_x * half_h * aspect) + up * (ndc_y * half_h);
+
+        cam.zoom_at_screen(0.65, sx, sy, vw, vh, None);
+        let vp = cam.view_proj_reverse_z_f64(aspect)?;
+        let clip = vp * DVec4::new(p_plane_rtc.x, p_plane_rtc.y, p_plane_rtc.z, 1.0);
+        let proj = clip.truncate() / clip.w;
+        assert!((proj.x - ndc_x).abs() < 1e-11);
+        assert!((proj.y - ndc_y).abs() < 1e-11);
+
+        // 2. Perspective with 3D surface anchor at a different depth than target_rtc.
+        let mut cam_anchor = Camera64::new(origin)?;
+        cam_anchor.projection = ProjectionMode::Perspective;
+        let ray = cam_anchor.screen_to_world_ray(sx, sy, vw, vh)?;
+        let anchor_world = Vec3::new(
+            ray.origin.x + ray.direction.x * 730.0,
+            ray.origin.y + ray.direction.y * 730.0,
+            ray.origin.z + ray.direction.z * 730.0,
+        );
+        let anchor_rtc = DVec3::new(
+            anchor_world.x - origin[0],
+            anchor_world.y - origin[1],
+            anchor_world.z - origin[2],
+        );
+        let orig_target = cam_anchor.target_rtc;
+        let orig_dist = cam_anchor.distance;
+
+        cam_anchor.zoom_at_screen(0.6, sx, sy, vw, vh, Some(anchor_world));
+        let vp_a = cam_anchor.view_proj_reverse_z_f64(aspect)?;
+        let clip_a = vp_a * DVec4::new(anchor_rtc.x, anchor_rtc.y, anchor_rtc.z, 1.0);
+        let proj_a = clip_a.truncate() / clip_a.w;
+        assert!((proj_a.x - ndc_x).abs() < 1e-11);
+        assert!((proj_a.y - ndc_y).abs() < 1e-11);
+
+        // Symmetric zoom-out restores original camera state.
+        cam_anchor.zoom_at_screen(1.0 / 0.6, sx, sy, vw, vh, Some(anchor_world));
+        assert!((cam_anchor.distance - orig_dist).abs() < 1e-9);
+        assert!((cam_anchor.target_rtc - orig_target).length() < 1e-9);
+
+        // 3. Orthographic preserves screen position for arbitrary depth along cursor ray.
+        let mut cam_ortho = Camera64::new(origin)?;
+        cam_ortho.projection = ProjectionMode::Orthographic;
+        let ray_o = cam_ortho.screen_to_world_ray(sx, sy, vw, vh)?;
+        let pt_o_world = Vec3::new(
+            ray_o.origin.x + ray_o.direction.x * 4_200.0,
+            ray_o.origin.y + ray_o.direction.y * 4_200.0,
+            ray_o.origin.z + ray_o.direction.z * 4_200.0,
+        );
+        let pt_o_rtc = DVec3::new(
+            pt_o_world.x - origin[0],
+            pt_o_world.y - origin[1],
+            pt_o_world.z - origin[2],
+        );
+        cam_ortho.zoom_at_screen(0.5, sx, sy, vw, vh, None);
+        let vp_o = cam_ortho.view_proj_reverse_z_f64(aspect)?;
+        let clip_o = vp_o * DVec4::new(pt_o_rtc.x, pt_o_rtc.y, pt_o_rtc.z, 1.0);
+        assert!((clip_o.x - ndc_x).abs() < 1e-11);
+        assert!((clip_o.y - ndc_y).abs() < 1e-11);
+
+        // 4. Clamped minimum distance does not drift target_rtc.
+        let mut cam_min = Camera64::new(origin)?;
+        cam_min.distance = MIN_CAMERA_DISTANCE;
+        let t0 = cam_min.target_rtc;
+        cam_min.zoom_at_screen(0.5, sx, sy, vw, vh, None);
+        assert!((cam_min.target_rtc - t0).length() < 1e-12);
         Ok(())
     }
 }

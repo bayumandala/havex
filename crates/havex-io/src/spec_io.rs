@@ -7,9 +7,10 @@ use crate::error::IoError;
 use crate::project_io::PROJECT_SPECS_DIR;
 use crate::safe_write::write_bytes_atomic_sibling;
 use havex_domain::{
-    CutFillSpec, FormSpecEnvelope, FormSpecPayload, MultiSeamSrSpec, OverdigSpec,
-    FORM_SPEC_SCHEMA_VERSION, SPEC_FORM_MULTI_SEAM_SR, SPEC_FORM_OVERDIG,
-    SPEC_FORM_VOLUME_CUT_FILL,
+    ContourSpec, CutFillSpec, FormSpecEnvelope, FormSpecPayload, MultiSeamSrSpec, OverdigSpec,
+    SelectionFilterSpec, SelectionSetSpec, FORM_SPEC_SCHEMA_VERSION, SPEC_FORM_CONTOUR,
+    SPEC_FORM_MULTI_SEAM_SR, SPEC_FORM_OVERDIG, SPEC_FORM_SELECTION_FILTER,
+    SPEC_FORM_SELECTION_SET, SPEC_FORM_VOLUME_CUT_FILL,
 };
 use serde::Deserialize;
 use std::fs;
@@ -224,6 +225,23 @@ pub fn load_form_spec_from_path(path: &Path) -> Result<FormSpecEnvelope, IoError
             let spec: OverdigSpec = serde_json::from_value(raw.payload)
                 .map_err(|e| IoError::InvalidConfig(format!("invalid overdig payload: {e}")))?;
             FormSpecPayload::Overdig(spec)
+        }
+        SPEC_FORM_SELECTION_FILTER => {
+            let spec: SelectionFilterSpec = serde_json::from_value(raw.payload).map_err(|e| {
+                IoError::InvalidConfig(format!("invalid selection_filter payload: {e}"))
+            })?;
+            FormSpecPayload::SelectionFilter(spec)
+        }
+        SPEC_FORM_SELECTION_SET => {
+            let spec: SelectionSetSpec = serde_json::from_value(raw.payload).map_err(|e| {
+                IoError::InvalidConfig(format!("invalid selection_set payload: {e}"))
+            })?;
+            FormSpecPayload::SelectionSet(spec)
+        }
+        SPEC_FORM_CONTOUR => {
+            let spec: ContourSpec = serde_json::from_value(raw.payload)
+                .map_err(|e| IoError::InvalidConfig(format!("invalid contour payload: {e}")))?;
+            FormSpecPayload::Contour(spec)
         }
         other => {
             return Err(IoError::InvalidConfig(format!(

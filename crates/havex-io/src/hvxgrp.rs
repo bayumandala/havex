@@ -23,10 +23,12 @@
 //!     - `mesh_triangle_count: u64` + `mesh_triangle_count * [u32; 3]`
 //! - Compressed TOC (`zstd` JSON of `HvxGrpToc`) at `toc_offset..toc_offset + toc_len`.
 
-use crate::cad_style::{CadEntityStyle, CadLayerStyle};
+use crate::cad_style::{CadEntityStyle, CadLayerStyle, CadMarkerStyle};
 use crate::dgn_reader::{index_dgn_file, read_dgn_layer_from_index};
 use crate::diagnostics::DiagnosticReport;
-use crate::dxf_reader::{read_dxf_file, DxfReadOptions, EntityIdTable, RawImportData};
+use crate::dxf_reader::{
+    read_dxf_file, DxfReadOptions, EntityIdTable, EntityMetadata, RawImportData,
+};
 use crate::error::IoError;
 use crate::hvxbin::DEFAULT_ZSTD_LEVEL;
 use crate::project_io::{compute_bytes_sha256, compute_file_sha256};
@@ -162,6 +164,8 @@ struct HvxGrpLayerMeta {
     #[serde(default)]
     point_colors: Vec<Option<[f32; 4]>>,
     #[serde(default)]
+    point_markers: Vec<Option<CadMarkerStyle>>,
+    #[serde(default)]
     polylines: Vec<HvxGrpPolylineMeta>,
     #[serde(default)]
     mesh_layers: Vec<String>,
@@ -169,6 +173,8 @@ struct HvxGrpLayerMeta {
     mesh_triangle_colors: Vec<Option<[f32; 4]>>,
     #[serde(default)]
     texts: Vec<TextAnnotation>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    entity_metadata: BTreeMap<u64, EntityMetadata>,
 }
 
 fn current_unix_seconds() -> u64 {
@@ -391,14 +397,23 @@ fn encode_layer_payload(data: &RawImportData, origin: [f64; 3]) -> Result<(Vec<u
         });
     }
 
+    let entity_metadata: BTreeMap<u64, EntityMetadata> = data
+        .entity_metadata
+        .iter()
+        .filter(|(&id, meta)| id != 0 && !meta.is_empty())
+        .map(|(&id, meta)| (id, meta.clone()))
+        .collect();
+
     let meta = HvxGrpLayerMeta {
         layer_styles: data.layer_styles.clone(),
         point_layers: data.points.layers.clone(),
         point_colors: data.point_colors.clone(),
+        point_markers: data.point_markers.clone(),
         polylines: polylines_meta,
         mesh_layers: data.mesh.layers.clone(),
         mesh_triangle_colors: data.mesh_triangle_colors.clone(),
         texts: rel_texts,
+        entity_metadata,
     };
 
     let meta_json = serde_json::to_vec(&meta)
@@ -614,6 +629,8 @@ fn decode_layer_payload(raw: &[u8], origin: [f64; 3]) -> Result<RawImportData, I
     point_layers.resize(point_count, String::new());
     let mut point_colors = meta.point_colors;
     point_colors.resize(point_count, None);
+    let mut point_markers = meta.point_markers;
+    point_markers.resize(point_count, None);
 
     let mut mesh_layers = meta.mesh_layers;
     mesh_layers.resize(mesh_tri_count, String::new());
@@ -666,6 +683,9 @@ fn decode_layer_payload(raw: &[u8], origin: [f64; 3]) -> Result<RawImportData, I
         ids
     };
 
+    let mut entity_metadata = meta.entity_metadata;
+    entity_metadata.retain(|&id, m| id != 0 && !m.is_empty());
+
     Ok(RawImportData {
         points: PointCloud {
             points,
@@ -681,8 +701,10 @@ fn decode_layer_payload(raw: &[u8], origin: [f64; 3]) -> Result<RawImportData, I
         layer_styles: meta.layer_styles,
         polyline_styles,
         point_colors,
+        point_markers,
         mesh_triangle_colors,
         entity_ids,
+        entity_metadata,
     })
 }
 
@@ -965,10 +987,17 @@ fn verify_layer_chunk_integrity(
 fn append_raw_import_data(dst: &mut RawImportData, src: &RawImportData) {
     dst.ensure_entity_ids();
 
+    let prev_points = dst.points.points.len();
+    let prev_polys = dst.strings.polylines.len();
+    let prev_tris = dst.mesh.triangles.len();
+    let prev_texts = dst.texts.len();
+
     dst.points.points.extend_from_slice(&src.points.points);
     dst.points.layers.extend(src.points.layers.iter().cloned());
     dst.point_colors.extend_from_slice(&src.point_colors);
     dst.point_colors.resize(dst.points.points.len(), None);
+    dst.point_markers.extend_from_slice(&src.point_markers);
+    dst.point_markers.resize(dst.points.points.len(), None);
 
     dst.strings
         .polylines
@@ -1002,6 +1031,36 @@ fn append_raw_import_data(dst: &mut RawImportData, src: &RawImportData) {
 
     // Assign fresh monotonic IDs for newly appended entities without colliding with existing IDs.
     dst.ensure_entity_ids();
+
+    if !src.entity_metadata.is_empty() {
+        let mut copy_meta = |src_ids: &[u64], dst_ids: &[u64]| {
+            for (&old_id, &new_id) in src_ids.iter().zip(dst_ids.iter()) {
+                if old_id != 0 && new_id != 0 {
+                    if let Some(meta) = src.entity_metadata.get(&old_id) {
+                        if !meta.is_empty() {
+                            dst.entity_metadata.insert(new_id, meta.clone());
+                        }
+                    }
+                }
+            }
+        };
+        copy_meta(
+            &src.entity_ids.point_ids,
+            &dst.entity_ids.point_ids[prev_points..],
+        );
+        copy_meta(
+            &src.entity_ids.polyline_ids,
+            &dst.entity_ids.polyline_ids[prev_polys..],
+        );
+        copy_meta(
+            &src.entity_ids.mesh_triangle_ids,
+            &dst.entity_ids.mesh_triangle_ids[prev_tris..],
+        );
+        copy_meta(
+            &src.entity_ids.text_ids,
+            &dst.entity_ids.text_ids[prev_texts..],
+        );
+    }
 }
 
 fn unique_layer_name(desired: &str, used: &HashSet<String>) -> String {
@@ -1438,6 +1497,8 @@ fn filter_raw_import_by_layer_set(
             out.points.push(pt, layer);
             out.point_colors
                 .push(raw.point_colors.get(idx).copied().flatten());
+            out.point_markers
+                .push(raw.point_markers.get(idx).copied().flatten());
             out.entity_ids
                 .point_ids
                 .push(raw.entity_ids.point_ids.get(idx).copied().unwrap_or(0));
@@ -1501,6 +1562,25 @@ fn filter_raw_import_by_layer_set(
     }
 
     out.entity_ids.next_entity_id = raw.entity_ids.next_entity_id;
+
+    if !raw.entity_metadata.is_empty() {
+        for &eid in out
+            .entity_ids
+            .point_ids
+            .iter()
+            .chain(out.entity_ids.polyline_ids.iter())
+            .chain(out.entity_ids.mesh_triangle_ids.iter())
+            .chain(out.entity_ids.text_ids.iter())
+        {
+            if eid != 0 {
+                if let Some(meta) = raw.entity_metadata.get(&eid) {
+                    if !meta.is_empty() {
+                        out.entity_metadata.insert(eid, meta.clone());
+                    }
+                }
+            }
+        }
+    }
 
     for (k, v) in &raw.layer_styles {
         if matches(k) {

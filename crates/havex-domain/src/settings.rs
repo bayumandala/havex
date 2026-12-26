@@ -890,6 +890,222 @@ impl ViewBookmarkFile {
     }
 }
 
+/// Maximum number of custom CAD palette colors persisted per project (MineScape convention).
+pub const MAX_CUSTOM_COLORS: usize = 50;
+
+/// Polygon fill / hatch pattern for CAD elements (`Home › Edit › Fill Pattern`).
+/// Placement of an element-attached annotation relative to its host polyline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnnotationPlacement {
+    /// Positioned above the line (`offset > 0`).
+    Above,
+    /// Centered directly on the line with a subtle background mask (`offset == 0`).
+    #[default]
+    OnLine,
+    /// Positioned below the line (`offset < 0`).
+    Below,
+}
+
+impl AnnotationPlacement {
+    pub const ALL: [Self; 3] = [Self::Above, Self::OnLine, Self::Below];
+
+    pub fn display_label(self) -> &'static str {
+        match self {
+            Self::Above => "Above",
+            Self::OnLine => "On Line",
+            Self::Below => "Below",
+        }
+    }
+
+    /// Default relative font-height offset matching MineScape's convention.
+    pub fn default_offset(self) -> f32 {
+        match self {
+            Self::Above => 1.0,
+            Self::OnLine => 0.0,
+            Self::Below => -1.0,
+        }
+    }
+}
+
+/// Element-attached annotation attribute stored directly inside `CadEntityStyle`.
+///
+/// Rendered when `Home › Graphics › Annotations` (and layer `show_annotations`) is ON,
+/// and travels with the element across Move, Delete, Hide, and Undo/Redo.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ElementAnnotation {
+    /// Annotation text (e.g. `"120"`, `"120.5"`, or a custom contour level label).
+    pub text: String,
+    /// Preset placement relative to the polyline (`Above`, `OnLine`, `Below`).
+    #[serde(default)]
+    pub placement: AnnotationPlacement,
+    /// Relative offset in font-height units (`> 0` above, `0` centered, `< 0` below).
+    #[serde(default)]
+    pub offset: f32,
+    /// Repeat spacing along the polyline in meters (`0.0` = single label at midpoint).
+    #[serde(default = "default_annotation_spacing_m")]
+    pub spacing_m: f64,
+    /// Screen/plotter font size in points.
+    #[serde(default = "default_annotation_font_size")]
+    pub font_size: f32,
+    /// Align text angle to the host segment slope (auto-flipped upright so it never renders upside-down).
+    #[serde(default = "default_true_bool")]
+    pub orient_along_line: bool,
+}
+
+fn default_annotation_spacing_m() -> f64 {
+    100.0
+}
+
+fn default_annotation_font_size() -> f32 {
+    11.0
+}
+
+fn default_true_bool() -> bool {
+    true
+}
+
+impl Default for ElementAnnotation {
+    fn default() -> Self {
+        Self {
+            text: String::new(),
+            placement: AnnotationPlacement::OnLine,
+            offset: 0.0,
+            spacing_m: default_annotation_spacing_m(),
+            font_size: default_annotation_font_size(),
+            orient_along_line: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CadFillPattern {
+    #[default]
+    None,
+    Solid,
+    Hatch45,
+    Hatch135,
+    CrossHatch,
+    Horizontal,
+    Vertical,
+}
+
+impl CadFillPattern {
+    pub const ALL: [Self; 7] = [
+        Self::None,
+        Self::Solid,
+        Self::Hatch45,
+        Self::Hatch135,
+        Self::CrossHatch,
+        Self::Horizontal,
+        Self::Vertical,
+    ];
+
+    pub fn display_label(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::Solid => "Solid",
+            Self::Hatch45 => "Hatch 45°",
+            Self::Hatch135 => "Hatch 135°",
+            Self::CrossHatch => "Cross-Hatch",
+            Self::Horizontal => "Horizontal",
+            Self::Vertical => "Vertical",
+        }
+    }
+}
+
+/// Point marker symbol style for CAD point elements (`Home › Edit › Marker`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CadMarkerStyle {
+    #[default]
+    Dot,
+    Plus,
+    Cross,
+    Square,
+    Diamond,
+    Triangle,
+    Circle,
+}
+
+impl CadMarkerStyle {
+    pub const ALL: [Self; 7] = [
+        Self::Dot,
+        Self::Plus,
+        Self::Cross,
+        Self::Square,
+        Self::Diamond,
+        Self::Triangle,
+        Self::Circle,
+    ];
+
+    pub fn display_label(self) -> &'static str {
+        match self {
+            Self::Dot => "Dot",
+            Self::Plus => "Plus (+)",
+            Self::Cross => "Cross (×)",
+            Self::Square => "Square",
+            Self::Diamond => "Diamond",
+            Self::Triangle => "Triangle",
+            Self::Circle => "Circle",
+        }
+    }
+}
+
+/// Default CAD design attributes for `Home › Edit` & `Home › Draw` persisted per project.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct CadDesignAttributes {
+    /// Active/default RGBA color (`None` = ByLayer).
+    #[serde(default)]
+    pub color: Option<[f32; 4]>,
+    /// Active/default polygon fill pattern (`None` = ByLayer / No fill).
+    #[serde(default)]
+    pub fill_pattern: Option<CadFillPattern>,
+    /// Active/default linetype name (`None` = ByLayer; e.g. `"Solid"`, `"Dashed"`).
+    #[serde(default)]
+    pub linetype_name: Option<String>,
+    /// Active/default line weight in mm (`None` = ByLayer).
+    #[serde(default)]
+    pub lineweight_mm: Option<f32>,
+    /// Active/default point marker style (`None` = default Dot).
+    #[serde(default)]
+    pub marker: Option<CadMarkerStyle>,
+}
+
+impl CadDesignAttributes {
+    pub fn sanitized(&self) -> Self {
+        let color = self.color.and_then(|c| {
+            if c.iter().all(|v| v.is_finite()) {
+                Some([
+                    c[0].clamp(0.0, 1.0),
+                    c[1].clamp(0.0, 1.0),
+                    c[2].clamp(0.0, 1.0),
+                    c[3].clamp(0.0, 1.0),
+                ])
+            } else {
+                None
+            }
+        });
+        let lineweight_mm = self
+            .lineweight_mm
+            .filter(|w| w.is_finite() && *w > 0.0)
+            .map(|w| w.clamp(0.05, 5.0));
+        let linetype_name = self
+            .linetype_name
+            .as_ref()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        Self {
+            color,
+            fill_pattern: self.fill_pattern,
+            linetype_name,
+            lineweight_mm,
+            marker: self.marker,
+        }
+    }
+}
+
 /// Persisted project-level settings stored inside `project.json`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProjectSettings {
@@ -913,6 +1129,12 @@ pub struct ProjectSettings {
     /// Saved 3D viewport camera bookmarks persisted per project.
     #[serde(default)]
     pub camera_bookmarks: Vec<CameraBookmark>,
+    /// Default CAD design attributes used by `Home › Edit` and `Home › Draw`.
+    #[serde(default)]
+    pub default_design_attributes: CadDesignAttributes,
+    /// User-defined custom CAD colors persisted per project (up to `MAX_CUSTOM_COLORS = 50`).
+    #[serde(default)]
+    pub custom_colors: Vec<[f32; 4]>,
 }
 
 impl Default for ProjectSettings {
@@ -926,12 +1148,28 @@ impl Default for ProjectSettings {
             viewport_projection: ViewportProjection::default(),
             viewport_background: ViewportBackground::default(),
             camera_bookmarks: Vec::new(),
+            default_design_attributes: CadDesignAttributes::default(),
+            custom_colors: Vec::new(),
         }
     }
 }
 
 impl ProjectSettings {
     pub fn sanitized(&self) -> Self {
+        let custom_colors = self
+            .custom_colors
+            .iter()
+            .filter(|c| c.iter().all(|v| v.is_finite()))
+            .take(MAX_CUSTOM_COLORS)
+            .map(|c| {
+                [
+                    c[0].clamp(0.0, 1.0),
+                    c[1].clamp(0.0, 1.0),
+                    c[2].clamp(0.0, 1.0),
+                    c[3].clamp(0.0, 1.0),
+                ]
+            })
+            .collect();
         Self {
             info: self.info.clone(),
             units: self.units.sanitized(),
@@ -945,6 +1183,8 @@ impl ProjectSettings {
                 .iter()
                 .filter_map(CameraBookmark::sanitized)
                 .collect(),
+            default_design_attributes: self.default_design_attributes.sanitized(),
+            custom_colors,
         }
     }
 }

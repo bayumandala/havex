@@ -86,8 +86,10 @@ fn sample_utm_raw_layer(offset_e: f64, offset_n: f64, layer_name: &str) -> RawIm
         layer_styles: Default::default(),
         polyline_styles: vec![None],
         point_colors: vec![None, None],
+        point_markers: vec![None, None],
         mesh_triangle_colors: vec![None],
         entity_ids: Default::default(),
+        entity_metadata: Default::default(),
     }
 }
 

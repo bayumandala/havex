@@ -78,6 +78,28 @@ impl EntityIdTable {
     }
 }
 
+/// Per-entity user metadata (`Name`, `Group`, and free-form custom key-value pairs)
+/// persisted sparsely by `entity_id` in `.hvxgrp` v2 layers.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct EntityMetadata {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub custom: BTreeMap<String, String>,
+}
+
+impl EntityMetadata {
+    /// Returns `true` when `name`, `group`, and `custom` carry no non-empty values.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.name.as_deref().is_none_or(str::is_empty)
+            && self.group.as_deref().is_none_or(str::is_empty)
+            && self.custom.is_empty()
+    }
+}
+
 /// Raw spatial geometry extracted from DXF, CSV, or `.dat` prior to sanitization.
 #[derive(Debug, Clone, Default)]
 pub struct RawImportData {
@@ -92,10 +114,14 @@ pub struct RawImportData {
     pub polyline_styles: Vec<Option<CadEntityStyle>>,
     /// Optional per-entity colors synchronized 1:1 with `points.points` (`None` = ByLayer).
     pub point_colors: Vec<Option<[f32; 4]>>,
+    /// Optional per-entity point marker styles synchronized 1:1 with `points.points` (`None` = default Dot).
+    pub point_markers: Vec<Option<crate::cad_style::CadMarkerStyle>>,
     /// Optional per-entity colors synchronized 1:1 with `mesh.triangles` (`None` = ByLayer).
     pub mesh_triangle_colors: Vec<Option<[f32; 4]>>,
     /// Stable monotonic per-entity IDs persisted in `.hvxgrp` v2 containers.
     pub entity_ids: EntityIdTable,
+    /// Sparse per-entity metadata keyed by stable `entity_id` (`u64`); empty entries are omitted.
+    pub entity_metadata: BTreeMap<u64, EntityMetadata>,
 }
 
 impl RawImportData {
@@ -108,6 +134,49 @@ impl RawImportData {
             self.mesh.triangles.len(),
             self.texts.len(),
         )
+    }
+
+    /// Look up sparse metadata for `entity_id`, returning `None` if absent or empty.
+    #[must_use]
+    pub fn entity_metadata(&self, entity_id: u64) -> Option<&EntityMetadata> {
+        if entity_id == 0 {
+            return None;
+        }
+        self.entity_metadata
+            .get(&entity_id)
+            .filter(|m| !m.is_empty())
+    }
+
+    /// Set or clear sparse metadata for `entity_id`. Automatically removes the map entry
+    /// when `metadata` is `None` or [`EntityMetadata::is_empty()`].
+    pub fn set_entity_metadata(&mut self, entity_id: u64, metadata: Option<EntityMetadata>) {
+        if entity_id == 0 {
+            return;
+        }
+        match metadata {
+            Some(mut meta) => {
+                if meta.name.as_deref().is_some_and(str::is_empty) {
+                    meta.name = None;
+                }
+                if meta.group.as_deref().is_some_and(str::is_empty) {
+                    meta.group = None;
+                }
+                if meta.is_empty() {
+                    self.entity_metadata.remove(&entity_id);
+                } else {
+                    self.entity_metadata.insert(entity_id, meta);
+                }
+            }
+            None => {
+                self.entity_metadata.remove(&entity_id);
+            }
+        }
+    }
+
+    /// Remove any empty or zero-key entries from `entity_metadata`.
+    pub fn prune_empty_entity_metadata(&mut self) {
+        self.entity_metadata
+            .retain(|&id, meta| id != 0 && !meta.is_empty());
     }
 
     /// Delete a point by its stable `entity_id`, keeping remaining IDs and `next_entity_id` intact.
@@ -127,7 +196,11 @@ impl RawImportData {
         if pos < self.point_colors.len() {
             self.point_colors.remove(pos);
         }
+        if pos < self.point_markers.len() {
+            self.point_markers.remove(pos);
+        }
         self.entity_ids.point_ids.remove(pos);
+        self.entity_metadata.remove(&id);
         true
     }
 
@@ -151,6 +224,7 @@ impl RawImportData {
             self.polyline_styles.remove(pos);
         }
         self.entity_ids.polyline_ids.remove(pos);
+        self.entity_metadata.remove(&id);
         true
     }
 
@@ -177,6 +251,7 @@ impl RawImportData {
             self.mesh_triangle_colors.remove(pos);
         }
         self.entity_ids.mesh_triangle_ids.remove(pos);
+        self.entity_metadata.remove(&id);
         true
     }
 
@@ -192,6 +267,7 @@ impl RawImportData {
             self.texts.remove(pos);
         }
         self.entity_ids.text_ids.remove(pos);
+        self.entity_metadata.remove(&id);
         true
     }
 }
@@ -878,6 +954,8 @@ impl EntityBuilder {
             linetype_name,
             linetype,
             linetype_scale,
+            fill_pattern: None,
+            annotation: None,
         };
         if style.is_empty() {
             None

@@ -442,6 +442,7 @@ pub(crate) fn filter_raw_by_layers(raw: &RawImportData, layers: &[String]) -> Ra
 
     let mut points = PointCloud::new();
     let mut point_colors = Vec::new();
+    let mut point_markers = Vec::new();
     for (idx, (pt, layer)) in raw
         .points
         .points
@@ -452,6 +453,7 @@ pub(crate) fn filter_raw_by_layers(raw: &RawImportData, layers: &[String]) -> Ra
         if allowed.contains(layer.as_str()) {
             points.push(*pt, layer.clone());
             point_colors.push(raw.point_colors.get(idx).copied().flatten());
+            point_markers.push(raw.point_markers.get(idx).copied().flatten());
         }
     }
 
@@ -507,8 +509,10 @@ pub(crate) fn filter_raw_by_layers(raw: &RawImportData, layers: &[String]) -> Ra
         layer_styles,
         polyline_styles,
         point_colors,
+        point_markers,
         mesh_triangle_colors,
         entity_ids: Default::default(),
+        entity_metadata: Default::default(),
     }
 }
 

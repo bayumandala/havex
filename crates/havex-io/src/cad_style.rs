@@ -1,3 +1,4 @@
+pub use havex_domain::{AnnotationPlacement, CadFillPattern, CadMarkerStyle, ElementAnnotation};
 use serde::{Deserialize, Serialize};
 
 /// Line dash pattern preserved from CAD (`DXF` `TABLES -> LTYPE` or standard CAD linetype names).
@@ -162,6 +163,12 @@ pub struct CadEntityStyle {
     pub linetype: Option<LineTypePattern>,
     /// DXF group code `48` (linetype scale multiplier).
     pub linetype_scale: Option<f32>,
+    /// Optional polygon fill / hatch pattern (`Home › Edit › Fill Pattern`).
+    #[serde(default)]
+    pub fill_pattern: Option<CadFillPattern>,
+    /// Optional element-attached annotation (e.g. contour elevation label).
+    #[serde(default)]
+    pub annotation: Option<ElementAnnotation>,
 }
 
 impl CadEntityStyle {
@@ -172,6 +179,8 @@ impl CadEntityStyle {
             && self.linetype_name.is_none()
             && self.linetype.is_none()
             && self.linetype_scale.is_none()
+            && self.fill_pattern.is_none()
+            && self.annotation.is_none()
     }
 }
 
