@@ -5,7 +5,7 @@
 //! [`RawImportData`].
 
 use havex_geom::{Polyline3D, TextAnnotation, Vec3};
-use havex_io::{CadEntityStyle, LineTypePattern, RawImportData};
+use havex_io::{CadEntityStyle, CadMarkerStyle, EntityMetadata, LineTypePattern, RawImportData};
 use std::collections::{HashSet, VecDeque};
 use std::mem::size_of;
 use thiserror::Error;
@@ -31,13 +31,17 @@ pub enum EntitySnapshot {
         position: Vec3,
         layer: String,
         color: Option<[f32; 4]>,
+        marker: Option<CadMarkerStyle>,
+        metadata: Option<EntityMetadata>,
     },
     Polyline {
         polyline: Polyline3D,
         style: Option<CadEntityStyle>,
+        metadata: Option<EntityMetadata>,
     },
     Text {
         annotation: TextAnnotation,
+        metadata: Option<EntityMetadata>,
     },
 }
 
@@ -52,23 +56,59 @@ impl EntitySnapshot {
         }
     }
 
+    /// Returns the optional metadata stored on this snapshot.
+    #[inline]
+    pub fn metadata(&self) -> Option<&EntityMetadata> {
+        match self {
+            Self::Point { metadata, .. }
+            | Self::Polyline { metadata, .. }
+            | Self::Text { metadata, .. } => metadata.as_ref(),
+        }
+    }
+
+    /// Returns a cloned snapshot with its `metadata` replaced (normalizing empty metadata to `None`).
+    #[must_use]
+    pub fn with_metadata(mut self, metadata: Option<EntityMetadata>) -> Self {
+        let normalized = normalize_metadata_opt(metadata);
+        match &mut self {
+            Self::Point { metadata: m, .. }
+            | Self::Polyline { metadata: m, .. }
+            | Self::Text { metadata: m, .. } => *m = normalized,
+        }
+        self
+    }
+
     /// Deterministic estimated memory footprint of this snapshot in bytes.
     pub fn estimated_bytes(&self) -> usize {
         let base = size_of::<Self>();
         match self {
-            Self::Point { layer, .. } => base.saturating_add(layer.len()),
-            Self::Polyline { polyline, style } => {
+            Self::Point {
+                layer, metadata, ..
+            } => base
+                .saturating_add(layer.len())
+                .saturating_add(metadata.as_ref().map_or(0, estimated_metadata_bytes)),
+            Self::Polyline {
+                polyline,
+                style,
+                metadata,
+            } => {
                 let verts = polyline.vertices.len().saturating_mul(size_of::<Vec3>());
                 let sid = polyline.string_id.as_ref().map_or(0, String::len);
                 let style_bytes = style.as_ref().map_or(0, estimated_style_bytes);
+                let meta_bytes = metadata.as_ref().map_or(0, estimated_metadata_bytes);
                 base.saturating_add(verts)
                     .saturating_add(polyline.layer.len())
                     .saturating_add(sid)
                     .saturating_add(style_bytes)
+                    .saturating_add(meta_bytes)
             }
-            Self::Text { annotation } => base
+            Self::Text {
+                annotation,
+                metadata,
+            } => base
                 .saturating_add(annotation.text.len())
-                .saturating_add(annotation.layer.len()),
+                .saturating_add(annotation.layer.len())
+                .saturating_add(metadata.as_ref().map_or(0, estimated_metadata_bytes)),
         }
     }
 
@@ -84,6 +124,7 @@ impl EntitySnapshot {
         if entity_id == 0 {
             return None;
         }
+        let metadata = raw.entity_metadata(entity_id).cloned();
         match kind {
             EditEntityKind::Point => {
                 let index = raw
@@ -94,12 +135,15 @@ impl EntitySnapshot {
                 let position = *raw.points.points.get(index)?;
                 let layer = raw.points.layers.get(index)?.clone();
                 let color = *raw.point_colors.get(index)?;
+                let marker = raw.point_markers.get(index).copied().flatten();
                 Some((
                     index,
                     Self::Point {
                         position,
                         layer,
                         color,
+                        marker,
+                        metadata,
                     },
                 ))
             }
@@ -111,7 +155,14 @@ impl EntitySnapshot {
                     .position(|&id| id == entity_id)?;
                 let polyline = raw.strings.polylines.get(index)?.clone();
                 let style = raw.polyline_styles.get(index)?.clone();
-                Some((index, Self::Polyline { polyline, style }))
+                Some((
+                    index,
+                    Self::Polyline {
+                        polyline,
+                        style,
+                        metadata,
+                    },
+                ))
             }
             EditEntityKind::Text => {
                 let index = raw
@@ -120,10 +171,45 @@ impl EntitySnapshot {
                     .iter()
                     .position(|&id| id == entity_id)?;
                 let annotation = raw.texts.get(index)?.clone();
-                Some((index, Self::Text { annotation }))
+                Some((
+                    index,
+                    Self::Text {
+                        annotation,
+                        metadata,
+                    },
+                ))
             }
         }
     }
+}
+
+fn normalize_metadata_opt(metadata: Option<EntityMetadata>) -> Option<EntityMetadata> {
+    let mut meta = metadata?;
+    if meta.name.as_deref().is_some_and(str::is_empty) {
+        meta.name = None;
+    }
+    if meta.group.as_deref().is_some_and(str::is_empty) {
+        meta.group = None;
+    }
+    if meta.is_empty() {
+        None
+    } else {
+        Some(meta)
+    }
+}
+
+fn estimated_metadata_bytes(meta: &EntityMetadata) -> usize {
+    let name_bytes = meta.name.as_ref().map_or(0, String::len);
+    let group_bytes = meta.group.as_ref().map_or(0, String::len);
+    let custom_bytes = meta.custom.iter().fold(0usize, |acc, (k, v)| {
+        acc.saturating_add(k.len())
+            .saturating_add(v.len())
+            .saturating_add(size_of::<(String, String)>())
+    });
+    size_of::<EntityMetadata>()
+        .saturating_add(name_bytes)
+        .saturating_add(group_bytes)
+        .saturating_add(custom_bytes)
 }
 
 fn estimated_style_bytes(style: &CadEntityStyle) -> usize {
@@ -293,14 +379,16 @@ pub fn verify_raw_import_invariants(raw: &RawImportData) -> Result<(), EditStack
     let pt_len = raw.points.points.len();
     if raw.points.layers.len() != pt_len
         || raw.point_colors.len() != pt_len
+        || (!raw.point_markers.is_empty() && raw.point_markers.len() != pt_len)
         || raw.entity_ids.point_ids.len() != pt_len
     {
         return Err(EditStackError::InvariantViolation {
             reason: format!(
-                "point arrays desynchronized: points={}, layers={}, colors={}, ids={}",
+                "point arrays desynchronized: points={}, layers={}, colors={}, markers={}, ids={}",
                 pt_len,
                 raw.points.layers.len(),
                 raw.point_colors.len(),
+                raw.point_markers.len(),
                 raw.entity_ids.point_ids.len()
             ),
         });
@@ -811,6 +899,8 @@ fn insert_snapshot(
             position,
             layer,
             color,
+            marker,
+            metadata,
         } => {
             let len = raw.points.points.len();
             if index > len {
@@ -820,12 +910,21 @@ fn insert_snapshot(
                     len,
                 });
             }
+            if raw.point_markers.len() < len {
+                raw.point_markers.resize(len, None);
+            }
             raw.points.points.insert(index, *position);
             raw.points.layers.insert(index, layer.clone());
             raw.point_colors.insert(index, *color);
+            raw.point_markers.insert(index, *marker);
             raw.entity_ids.point_ids.insert(index, entity_id);
+            raw.set_entity_metadata(entity_id, metadata.clone());
         }
-        EntitySnapshot::Polyline { polyline, style } => {
+        EntitySnapshot::Polyline {
+            polyline,
+            style,
+            metadata,
+        } => {
             let len = raw.strings.polylines.len();
             if index > len {
                 return Err(EditStackError::IndexOutOfBounds {
@@ -837,8 +936,12 @@ fn insert_snapshot(
             raw.strings.polylines.insert(index, polyline.clone());
             raw.polyline_styles.insert(index, style.clone());
             raw.entity_ids.polyline_ids.insert(index, entity_id);
+            raw.set_entity_metadata(entity_id, metadata.clone());
         }
-        EntitySnapshot::Text { annotation } => {
+        EntitySnapshot::Text {
+            annotation,
+            metadata,
+        } => {
             let len = raw.texts.len();
             if index > len {
                 return Err(EditStackError::IndexOutOfBounds {
@@ -849,6 +952,7 @@ fn insert_snapshot(
             }
             raw.texts.insert(index, annotation.clone());
             raw.entity_ids.text_ids.insert(index, entity_id);
+            raw.set_entity_metadata(entity_id, metadata.clone());
         }
     }
     // Keep next_entity_id strictly greater than any inserted entity_id and never decrement it.
@@ -870,6 +974,8 @@ fn replace_snapshot(
             position,
             layer,
             color,
+            marker,
+            metadata,
         } => {
             let len = raw.entity_ids.point_ids.len();
             let Some(&actual_id) = raw.entity_ids.point_ids.get(index) else {
@@ -885,6 +991,9 @@ fn replace_snapshot(
                     entity_id,
                 });
             }
+            if raw.point_markers.len() < len {
+                raw.point_markers.resize(len, None);
+            }
             if let Some(slot) = raw.points.points.get_mut(index) {
                 *slot = *position;
             }
@@ -894,8 +1003,16 @@ fn replace_snapshot(
             if let Some(slot) = raw.point_colors.get_mut(index) {
                 *slot = *color;
             }
+            if let Some(slot) = raw.point_markers.get_mut(index) {
+                *slot = *marker;
+            }
+            raw.set_entity_metadata(entity_id, metadata.clone());
         }
-        EntitySnapshot::Polyline { polyline, style } => {
+        EntitySnapshot::Polyline {
+            polyline,
+            style,
+            metadata,
+        } => {
             let len = raw.entity_ids.polyline_ids.len();
             let Some(&actual_id) = raw.entity_ids.polyline_ids.get(index) else {
                 return Err(EditStackError::IndexOutOfBounds {
@@ -916,8 +1033,12 @@ fn replace_snapshot(
             if let Some(slot) = raw.polyline_styles.get_mut(index) {
                 *slot = style.clone();
             }
+            raw.set_entity_metadata(entity_id, metadata.clone());
         }
-        EntitySnapshot::Text { annotation } => {
+        EntitySnapshot::Text {
+            annotation,
+            metadata,
+        } => {
             let len = raw.entity_ids.text_ids.len();
             let Some(&actual_id) = raw.entity_ids.text_ids.get(index) else {
                 return Err(EditStackError::IndexOutOfBounds {
@@ -935,6 +1056,7 @@ fn replace_snapshot(
             if let Some(slot) = raw.texts.get_mut(index) {
                 *slot = annotation.clone();
             }
+            raw.set_entity_metadata(entity_id, metadata.clone());
         }
     }
     Ok(())
@@ -958,7 +1080,11 @@ fn remove_entity(
             raw.points.points.remove(index);
             raw.points.layers.remove(index);
             raw.point_colors.remove(index);
+            if index < raw.point_markers.len() {
+                raw.point_markers.remove(index);
+            }
             raw.entity_ids.point_ids.remove(index);
+            raw.entity_metadata.remove(&entity_id);
         }
         EditEntityKind::Polyline => {
             let len = raw.entity_ids.polyline_ids.len();
@@ -971,6 +1097,7 @@ fn remove_entity(
             raw.strings.polylines.remove(index);
             raw.polyline_styles.remove(index);
             raw.entity_ids.polyline_ids.remove(index);
+            raw.entity_metadata.remove(&entity_id);
         }
         EditEntityKind::Text => {
             let len = raw.entity_ids.text_ids.len();
@@ -982,6 +1109,7 @@ fn remove_entity(
             }
             raw.texts.remove(index);
             raw.entity_ids.text_ids.remove(index);
+            raw.entity_metadata.remove(&entity_id);
         }
     }
     Ok(())

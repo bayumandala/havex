@@ -17,6 +17,7 @@ egui-wgpu.workspace = true
 egui_dock.workspace = true
 rfd.workspace = true
 glam.workspace = true
+png.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true

@@ -1,7 +1,9 @@
 use crate::panels::analyse::{show_analyse_panel, AnalysePanelAction};
 use crate::panels::batch_section::show_batch_section_panel;
+use crate::panels::contour_dialog::show_contour_dialog;
 use crate::panels::cross_section::show_cross_section_panel;
 use crate::panels::diagnostics::show_diagnostics_panel;
+use crate::panels::draw_dialog::show_draw_and_home_edit_dialogs;
 use crate::panels::edit_dialogs::show_edit_dialogs;
 use crate::panels::element_inspect::show_element_inspect_dialogs;
 use crate::panels::export_havvr::show_export_havvr_panel;
@@ -10,13 +12,14 @@ use crate::panels::layer_tree::{show_layer_tree, LayerTreeAction};
 use crate::panels::project_explorer::{show_project_explorer, ProjectExplorerAction};
 use crate::panels::project_settings::show_project_settings_modal;
 use crate::panels::ribbon::{resolve_build_tin_cad_layer_id, show_ribbon, RibbonAction};
-use crate::panels::viewport3d::{show_viewport3d, ViewportFrameOutput};
+use crate::panels::selection_dialogs::show_selection_dialogs;
+use crate::panels::viewport3d::{show_inactive_viewport3d, show_viewport3d, ViewportFrameOutput};
 use crate::panels::volume_dialog::show_volume_setup_dialog;
 use crate::panels::volume_panel::show_volume_panel;
 use crate::state::{
-    AppState, BuildSurfaceCropMode, BuildSurfaceDialogSource, DeleteConfirmTarget,
+    AppState, BuildSurfaceCropMode, BuildSurfaceDialogSource, CadViewportId, DeleteConfirmTarget,
     DgnGroupConflictMode, GroupDialogMode, GroupDomain, InteractionMode, LayerTransferMode,
-    LayerTransferTargetKind, TrashConfirmAction,
+    LayerTransferTargetKind, TrashConfirmAction, DEFAULT_CAD_VIEWPORT_ID,
 };
 use crate::worker::ExternalTargetRef;
 use egui::{Color32, RichText, TextureId};
@@ -26,6 +29,7 @@ use havex_io::{
     SurfaceConflictPolicy, PROJECT_GROUP_DIR, PROJECT_IMPORTS_DIR, PROJECT_SURFACE_DIR,
 };
 use havex_render::{OffscreenRenderTarget, RenderPipelines};
+use std::collections::BTreeMap;
 use std::time::Instant;
 
 /// Dockable panel tab identifiers for Havex.
@@ -34,7 +38,7 @@ pub enum PanelTab {
     ProjectExplorer,
     LayerTree,
     Analyse,
-    Viewport3D,
+    Viewport3D(CadViewportId),
     CrossSection,
     Feedback,
     BatchSection,
@@ -43,12 +47,16 @@ pub enum PanelTab {
     Diagnostics,
 }
 
+struct ViewportGpuTarget {
+    target: OffscreenRenderTarget,
+    texture_id: TextureId,
+}
+
 /// GPU resources owned by the desktop app, bound to `eframe`'s `egui_wgpu::RenderState`.
 struct GpuViewportBridge {
     render_state: egui_wgpu::RenderState,
     pipelines: RenderPipelines,
-    target: Option<OffscreenRenderTarget>,
-    texture_id: Option<TextureId>,
+    targets: BTreeMap<CadViewportId, ViewportGpuTarget>,
 }
 
 impl GpuViewportBridge {
@@ -58,18 +66,36 @@ impl GpuViewportBridge {
         Self {
             render_state,
             pipelines,
-            target: None,
-            texture_id: None,
+            targets: BTreeMap::new(),
         }
     }
 
-    fn ensure_target(&mut self, width: u32, height: u32) -> Result<TextureId, String> {
+    fn texture_ids(&self) -> BTreeMap<CadViewportId, TextureId> {
+        self.targets
+            .iter()
+            .map(|(&id, entry)| (id, entry.texture_id))
+            .collect()
+    }
+
+    fn remove_target(&mut self, id: CadViewportId) {
+        if let Some(removed) = self.targets.remove(&id) {
+            let mut renderer = self.render_state.renderer.write();
+            renderer.free_texture(&removed.texture_id);
+        }
+    }
+
+    fn ensure_target(
+        &mut self,
+        id: CadViewportId,
+        width: u32,
+        height: u32,
+    ) -> Result<TextureId, String> {
         let w = width.max(1);
         let h = height.max(1);
         let needs_resize = self
-            .target
-            .as_ref()
-            .is_none_or(|t| t.width != w || t.height != h);
+            .targets
+            .get(&id)
+            .is_none_or(|t| t.target.width != w || t.target.height != h);
 
         if needs_resize {
             let new_target = OffscreenRenderTarget::new(
@@ -81,14 +107,14 @@ impl GpuViewportBridge {
             .map_err(|e| e.to_string())?;
 
             let mut renderer = self.render_state.renderer.write();
-            let tex_id = if let Some(existing_id) = self.texture_id {
+            let tex_id = if let Some(existing) = self.targets.get(&id) {
                 renderer.update_egui_texture_from_wgpu_texture(
                     &self.render_state.device,
                     &new_target.color_view,
                     wgpu::FilterMode::Linear,
-                    existing_id,
+                    existing.texture_id,
                 );
-                existing_id
+                existing.texture_id
             } else {
                 renderer.register_native_texture(
                     &self.render_state.device,
@@ -96,24 +122,29 @@ impl GpuViewportBridge {
                     wgpu::FilterMode::Linear,
                 )
             };
-            self.texture_id = Some(tex_id);
-            self.target = Some(new_target);
+            self.targets.insert(
+                id,
+                ViewportGpuTarget {
+                    target: new_target,
+                    texture_id: tex_id,
+                },
+            );
         }
 
-        self.texture_id
+        self.targets
+            .get(&id)
+            .map(|t| t.texture_id)
             .ok_or_else(|| "offscreen viewport texture unavailable".to_string())
     }
 
-    fn render_frame(
+    fn render_viewports(
         &mut self,
         state: &mut AppState,
-        width: u32,
-        height: u32,
+        visible_outputs: &BTreeMap<CadViewportId, ViewportFrameOutput>,
     ) -> Result<(), String> {
-        self.ensure_target(width, height)?;
-        let Some(target) = self.target.as_ref() else {
+        if visible_outputs.is_empty() {
             return Ok(());
-        };
+        }
 
         state.mesh_manager.sync_gpu(
             &self.render_state.device,
@@ -122,47 +153,78 @@ impl GpuViewportBridge {
         );
         state.line_manager.sync_gpu(&self.render_state.device);
         state.point_manager.sync_gpu(&self.render_state.device);
-        if state.show_vertices {
+        if state.show_vertices || state.viewports.iter().any(|v| v.show_vertices) {
             state.ensure_visible_vertices_synced();
             state.vertex_manager.sync_gpu(&self.render_state.device);
         }
-
-        let mut encoder =
-            self.render_state
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("havex-app-viewport-encoder"),
-                });
 
         let [r, g, b, a] = state
             .project_settings
             .viewport_background
             .clear_color_linear();
         let clear_color = wgpu::Color { r, g, b, a };
+        let active_id = state.active_viewport_id;
+        let mut rendered_inactive = false;
 
-        let stats = self
-            .pipelines
-            .render_scene_with_points_and_vertices(
-                &self.render_state.queue,
-                &mut encoder,
-                &target.color_view,
-                &target.depth_view,
-                &state.camera,
-                target.width,
-                target.height,
-                clear_color,
-                &state.mesh_manager,
-                &state.line_manager,
-                Some(&state.point_manager),
-                state.show_vertices.then_some(&state.vertex_manager),
-                state.show_vertices,
-            )
-            .map_err(|e| e.to_string())?;
+        for (&vp_id, output) in visible_outputs {
+            if !state.viewports.iter().any(|v| v.id == vp_id) {
+                continue;
+            }
+            self.ensure_target(vp_id, output.physical_width, output.physical_height)?;
 
-        self.render_state
-            .queue
-            .submit(std::iter::once(encoder.finish()));
-        state.frame_stats = stats;
+            let (camera, show_verts) = if Some(vp_id) == active_id {
+                if rendered_inactive {
+                    state.sync_all_gpu_layer_visibility();
+                    rendered_inactive = false;
+                }
+                (state.camera.clone(), state.show_vertices)
+            } else if let Some((cam, sv)) = state.prepare_inactive_viewport_for_render(vp_id) {
+                rendered_inactive = true;
+                (cam, sv)
+            } else {
+                continue;
+            };
+
+            let Some(entry) = self.targets.get(&vp_id) else {
+                continue;
+            };
+            let mut encoder =
+                self.render_state
+                    .device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("havex-app-viewport-encoder"),
+                    });
+
+            let stats = self
+                .pipelines
+                .render_scene_with_points_and_vertices(
+                    &self.render_state.queue,
+                    &mut encoder,
+                    &entry.target.color_view,
+                    &entry.target.depth_view,
+                    &camera,
+                    entry.target.width,
+                    entry.target.height,
+                    clear_color,
+                    &state.mesh_manager,
+                    &state.line_manager,
+                    Some(&state.point_manager),
+                    show_verts.then_some(&state.vertex_manager),
+                    show_verts,
+                )
+                .map_err(|e| e.to_string())?;
+
+            self.render_state
+                .queue
+                .submit(std::iter::once(encoder.finish()));
+            if Some(vp_id) == active_id {
+                state.frame_stats = stats;
+            }
+        }
+
+        if rendered_inactive {
+            state.sync_all_gpu_layer_visibility();
+        }
         Ok(())
     }
 }
@@ -184,7 +246,7 @@ pub struct HavexApp {
     dock_state: DockState<PanelTab>,
     gpu: Option<GpuViewportBridge>,
     last_frame_instant: Instant,
-    viewport_output: ViewportFrameOutput,
+    viewport_outputs: BTreeMap<CadViewportId, ViewportFrameOutput>,
     pending_import_dialog: Option<PendingImportDialog>,
 }
 
@@ -199,7 +261,7 @@ impl HavexApp {
     ) -> Self {
         crate::theme::configure_typography(&cc.egui_ctx);
 
-        let mut dock_state = DockState::new(vec![PanelTab::Viewport3D]);
+        let mut dock_state = DockState::new(vec![PanelTab::Viewport3D(DEFAULT_CAD_VIEWPORT_ID)]);
         let [viewport_node, _left_node] = dock_state.main_surface_mut().split_left(
             NodeIndex::root(),
             0.25,
@@ -228,17 +290,66 @@ impl HavexApp {
             state.open_startup_path(path);
         }
 
+        let mut viewport_outputs = BTreeMap::new();
+        viewport_outputs.insert(
+            DEFAULT_CAD_VIEWPORT_ID,
+            ViewportFrameOutput {
+                physical_width: 1280,
+                physical_height: 720,
+                aspect: 16.0 / 9.0,
+            },
+        );
+
         Self {
             state,
             dock_state,
             gpu,
             last_frame_instant: Instant::now(),
-            viewport_output: ViewportFrameOutput {
+            viewport_outputs,
+            pending_import_dialog: None,
+        }
+    }
+
+    fn active_viewport_aspect(&self) -> f64 {
+        self.state
+            .active_viewport_id
+            .and_then(|id| self.viewport_outputs.get(&id))
+            .or_else(|| self.viewport_outputs.values().next())
+            .map_or(16.0 / 9.0, |o| o.aspect)
+    }
+
+    fn open_new_cad_viewport(&mut self) {
+        let new_id = self.state.new_cad_viewport();
+        let new_tab = PanelTab::Viewport3D(new_id);
+        self.viewport_outputs.insert(
+            new_id,
+            ViewportFrameOutput {
                 physical_width: 1280,
                 physical_height: 720,
-                aspect: 16.0 / 9.0,
+                aspect: self.active_viewport_aspect(),
             },
-            pending_import_dialog: None,
+        );
+
+        // Prefer inserting alongside an existing CAD viewport tab in the same dock leaf.
+        let existing_cad_loc = self
+            .state
+            .viewports
+            .iter()
+            .filter(|v| v.id != new_id)
+            .find_map(|v| self.dock_state.find_tab(&PanelTab::Viewport3D(v.id)));
+
+        if let Some(tab_path) = existing_cad_loc {
+            self.dock_state
+                .set_focused_node_and_surface(egui_dock::NodePath {
+                    surface: tab_path.surface,
+                    node: tab_path.node,
+                });
+            self.dock_state.push_to_focused_leaf(new_tab);
+        } else {
+            self.dock_state.push_to_focused_leaf(new_tab);
+        }
+        if let Some(loc) = self.dock_state.find_tab(&new_tab) {
+            let _ = self.dock_state.set_active_tab(loc);
         }
     }
 
@@ -285,6 +396,9 @@ impl HavexApp {
     }
 
     fn focus_or_open_panel(&mut self, tab: PanelTab) {
+        if let PanelTab::Viewport3D(id) = tab {
+            self.state.switch_active_viewport(id);
+        }
         if let Some(loc) = self.dock_state.find_tab(&tab) {
             let _ = self.dock_state.set_active_tab(loc);
         } else {
@@ -293,6 +407,9 @@ impl HavexApp {
     }
 
     fn handle_ribbon_action(&mut self, action: RibbonAction) {
+        if action.new_cad_viewport {
+            self.open_new_cad_viewport();
+        }
         if action.open_project {
             self.trigger_open_project();
         }
@@ -324,7 +441,7 @@ impl HavexApp {
         if action.fit_extents {
             if let Err(err) = self
                 .state
-                .fit_camera_to_visible(self.viewport_output.aspect)
+                .fit_camera_to_visible(self.active_viewport_aspect())
             {
                 self.state.last_error = Some(err.to_string());
             }
@@ -332,7 +449,7 @@ impl HavexApp {
         if action.fit_selected {
             if let Err(err) = self
                 .state
-                .fit_camera_to_selected(self.viewport_output.aspect)
+                .fit_camera_to_selected(self.active_viewport_aspect())
             {
                 self.state.last_error = Some(err.to_string());
             }
@@ -369,6 +486,9 @@ impl HavexApp {
         }
         if action.open_volume_setup {
             self.state.volume.setup_dialog_open = true;
+        }
+        if action.open_contour_dialog {
+            self.state.open_contour_dialog();
         }
         if let Some(panel) = action.focus_panel {
             self.focus_or_open_panel(panel);
@@ -660,7 +780,15 @@ impl HavexApp {
         if let Some((cad_id, feat_id)) = action.zoom_to_polygon {
             if let Err(err) =
                 self.state
-                    .zoom_to_boundary_feature(&cad_id, feat_id, self.viewport_output.aspect)
+                    .zoom_to_boundary_feature(&cad_id, feat_id, self.active_viewport_aspect())
+            {
+                self.state.last_error = Some(err.to_string());
+            }
+        }
+        if let Some(items) = action.zoom_to_items {
+            if let Err(err) = self
+                .state
+                .fit_camera_to_tree_items(&items, self.active_viewport_aspect())
             {
                 self.state.last_error = Some(err.to_string());
             }
@@ -751,16 +879,24 @@ impl HavexApp {
         if action.empty_trash {
             self.state.open_empty_trash_modal();
         }
+        if let Some(layer_id) = action.manage_metadata_layer_id {
+            if let Err(err) = self.state.open_manage_metadata_dialog(&layer_id) {
+                self.state.last_error = Some(err.to_string());
+            }
+        }
     }
 }
 
 struct HavexTabViewer<'a> {
     state: &'a mut AppState,
-    texture_id: Option<TextureId>,
+    textures: BTreeMap<CadViewportId, TextureId>,
     layer_action: LayerTreeAction,
     project_explorer_action: ProjectExplorerAction,
     analyse_action: AnalysePanelAction,
-    viewport_output: ViewportFrameOutput,
+    viewport_outputs: BTreeMap<CadViewportId, ViewportFrameOutput>,
+    visible_cad_tabs: Vec<CadViewportId>,
+    requested_activate_viewport: Option<CadViewportId>,
+    closed_viewports: Vec<CadViewportId>,
 }
 
 impl TabViewer for HavexTabViewer<'_> {
@@ -771,7 +907,7 @@ impl TabViewer for HavexTabViewer<'_> {
             PanelTab::ProjectExplorer => egui::Id::unique("havex_tab_project_explorer"),
             PanelTab::LayerTree => egui::Id::unique("havex_tab_layer_tree"),
             PanelTab::Analyse => egui::Id::unique("havex_tab_analyse"),
-            PanelTab::Viewport3D => egui::Id::unique("havex_tab_viewport_3d"),
+            PanelTab::Viewport3D(id) => egui::Id::unique(("havex_tab_viewport_3d", *id)),
             PanelTab::CrossSection => egui::Id::unique("havex_tab_cross_section"),
             PanelTab::Feedback => egui::Id::unique("havex_tab_feedback"),
             PanelTab::BatchSection => egui::Id::unique("havex_tab_batch_section"),
@@ -786,7 +922,7 @@ impl TabViewer for HavexTabViewer<'_> {
             PanelTab::ProjectExplorer => "Project Explorer".to_owned(),
             PanelTab::LayerTree => "Layer Tree".to_owned(),
             PanelTab::Analyse => "Analyse".to_owned(),
-            PanelTab::Viewport3D => "Viewport 3D".to_owned(),
+            PanelTab::Viewport3D(id) => self.state.cad_viewport_title(*id),
             PanelTab::CrossSection => "Cross-Section 2D".to_owned(),
             PanelTab::Feedback => {
                 if self.state.feedback.has_unread_error {
@@ -825,8 +961,21 @@ impl TabViewer for HavexTabViewer<'_> {
             PanelTab::Analyse => {
                 self.analyse_action = show_analyse_panel(ui, self.state);
             }
-            PanelTab::Viewport3D => {
-                self.viewport_output = show_viewport3d(ui, self.state, self.texture_id);
+            PanelTab::Viewport3D(id) => {
+                let vp_id = *id;
+                self.visible_cad_tabs.push(vp_id);
+                let tex_id = self.textures.get(&vp_id).copied();
+                if self.state.active_viewport_id == Some(vp_id) {
+                    let out = show_viewport3d(ui, self.state, tex_id);
+                    self.viewport_outputs.insert(vp_id, out);
+                } else {
+                    let title = self.state.cad_viewport_title(vp_id);
+                    let (out, activated) = show_inactive_viewport3d(ui, self.state, &title, tex_id);
+                    self.viewport_outputs.insert(vp_id, out);
+                    if activated {
+                        self.requested_activate_viewport = Some(vp_id);
+                    }
+                }
             }
             PanelTab::CrossSection => {
                 show_cross_section_panel(ui, self.state);
@@ -849,8 +998,19 @@ impl TabViewer for HavexTabViewer<'_> {
         }
     }
 
-    fn is_closeable(&self, _tab: &Self::Tab) -> bool {
-        false
+    fn is_closeable(&self, tab: &Self::Tab) -> bool {
+        matches!(tab, PanelTab::Viewport3D(_))
+    }
+
+    fn on_close(&mut self, tab: &mut Self::Tab) -> egui_dock::tab_viewer::OnCloseResponse {
+        if let PanelTab::Viewport3D(id) = *tab {
+            if self.state.close_cad_viewport(id) {
+                self.closed_viewports.push(id);
+                return egui_dock::tab_viewer::OnCloseResponse::Close;
+            }
+            return egui_dock::tab_viewer::OnCloseResponse::Ignore;
+        }
+        egui_dock::tab_viewer::OnCloseResponse::Ignore
     }
 }
 
@@ -870,10 +1030,10 @@ impl eframe::App for HavexApp {
         }
 
         // Poll background worker channels non-blockingly every frame.
-        self.state.poll_worker(self.viewport_output.aspect);
+        let active_aspect = self.active_viewport_aspect();
+        self.state.poll_worker(active_aspect);
         // Poll & synchronize Build TIN dialog live 3D preview (non-blocking).
-        self.state
-            .poll_build_tin_preview(self.viewport_output.aspect);
+        self.state.poll_build_tin_preview(active_aspect);
 
         // Intercept OS window close when any edit layer has unsaved edits.
         if ctx.input(|i| i.viewport().close_requested())
@@ -892,6 +1052,33 @@ impl eframe::App for HavexApp {
             })
         {
             self.trigger_save_project();
+        }
+
+        // Global Ribbon tab number shortcuts (`1` = Home, `2` = Edit, `3` = Analyse, ...).
+        // Inactive when any text/numeric widget has keyboard focus.
+        if !ctx.egui_wants_keyboard_input() {
+            const RIBBON_KEYS: [egui::Key; 9] = [
+                egui::Key::Num1,
+                egui::Key::Num2,
+                egui::Key::Num3,
+                egui::Key::Num4,
+                egui::Key::Num5,
+                egui::Key::Num6,
+                egui::Key::Num7,
+                egui::Key::Num8,
+                egui::Key::Num9,
+            ];
+            for (idx, tab) in crate::state::RibbonTab::ALL.iter().copied().enumerate() {
+                if let Some(&key) = RIBBON_KEYS.get(idx) {
+                    if ctx.input_mut(|i| {
+                        i.modifiers.is_none() && i.consume_key(egui::Modifiers::NONE, key)
+                    }) {
+                        self.state.active_ribbon_tab = tab;
+                        self.state.ribbon_collapsed = false;
+                        break;
+                    }
+                }
+            }
         }
 
         // Edit Session keyboard shortcuts (`DEC-018`): active ONLY when an edit session is active
@@ -919,9 +1106,39 @@ impl eframe::App for HavexApp {
             }) {
                 self.state.handle_edit_undo_shortcut();
             } else if ctx.input_mut(|i| {
+                i.consume_shortcut(&egui::KeyboardShortcut::new(
+                    egui::Modifiers::COMMAND,
+                    egui::Key::O,
+                ))
+            }) {
+                if let Err(err) = self.state.trigger_smooth_string_shortcut() {
+                    self.state.last_error = Some(err.to_string());
+                }
+            } else if ctx.input_mut(|i| {
                 i.modifiers.is_none() && i.consume_key(egui::Modifiers::NONE, egui::Key::Delete)
             }) {
                 self.state.handle_edit_delete_shortcut();
+            } else if ctx.input_mut(|i| {
+                i.modifiers.is_none() && i.consume_key(egui::Modifiers::NONE, egui::Key::L)
+            }) {
+                if let Err(err) = self.state.activate_draw_tool(crate::state::DrawTool::Line) {
+                    self.state.last_error = Some(err.to_string());
+                }
+            } else if ctx.input_mut(|i| {
+                i.modifiers.is_none() && i.consume_key(egui::Modifiers::NONE, egui::Key::P)
+            }) {
+                if let Err(err) = self
+                    .state
+                    .activate_draw_tool(crate::state::DrawTool::Polygon)
+                {
+                    self.state.last_error = Some(err.to_string());
+                }
+            } else if ctx.input_mut(|i| {
+                i.modifiers.is_none() && i.consume_key(egui::Modifiers::NONE, egui::Key::X)
+            }) {
+                if let Err(err) = self.state.activate_draw_tool(crate::state::DrawTool::Point) {
+                    self.state.last_error = Some(err.to_string());
+                }
             } else if (self.state.edit.active_tool != crate::state::EditTool::None
                 || self.state.edit.properties_window_open
                 || self.state.edit.edit_points.dragging.is_some())
@@ -1026,29 +1243,32 @@ impl eframe::App for HavexApp {
             });
         });
 
-        // Render current 3D scene into offscreen wgpu texture before displaying dock panels.
+        // Render all currently visible 3D CAD viewports into their offscreen wgpu textures.
         if let Some(gpu) = self.gpu.as_mut() {
-            if let Err(err) = gpu.render_frame(
-                &mut self.state,
-                self.viewport_output.physical_width,
-                self.viewport_output.physical_height,
-            ) {
+            if let Err(err) = gpu.render_viewports(&mut self.state, &self.viewport_outputs) {
                 self.state.last_error = Some(err);
             }
         }
-        let tex_id = self.gpu.as_ref().and_then(|g| g.texture_id);
+        let textures = self
+            .gpu
+            .as_ref()
+            .map(GpuViewportBridge::texture_ids)
+            .unwrap_or_default();
 
         // Reset active flag before DockArea renders; Feedback sets it true if visible this frame.
         self.state.feedback.is_tab_active = false;
 
-        // Central Dockable Area (Layer Tree + Project Explorer + Viewport 3D)
+        // Central Dockable Area (Layer Tree + Project Explorer + CAD Viewport(s))
         let mut viewer = HavexTabViewer {
             state: &mut self.state,
-            texture_id: tex_id,
+            textures,
             layer_action: LayerTreeAction::default(),
             project_explorer_action: ProjectExplorerAction::default(),
             analyse_action: AnalysePanelAction::default(),
-            viewport_output: self.viewport_output,
+            viewport_outputs: BTreeMap::new(),
+            visible_cad_tabs: Vec::new(),
+            requested_activate_viewport: None,
+            closed_viewports: Vec::new(),
         };
 
         egui::CentralPanel::default()
@@ -1062,7 +1282,33 @@ impl eframe::App for HavexApp {
         let layer_action = viewer.layer_action;
         let project_explorer_action = viewer.project_explorer_action;
         let analyse_action = viewer.analyse_action;
-        self.viewport_output = viewer.viewport_output;
+        let visible_cad_tabs = viewer.visible_cad_tabs;
+        let requested_activate = viewer.requested_activate_viewport;
+        let closed_viewports = viewer.closed_viewports;
+        self.viewport_outputs = viewer.viewport_outputs;
+
+        for closed_id in closed_viewports {
+            self.viewport_outputs.remove(&closed_id);
+            if let Some(gpu) = self.gpu.as_mut() {
+                gpu.remove_target(closed_id);
+            }
+        }
+
+        // Sync active CAD viewport when user clicks an inactive split tab or switches tabs in a leaf.
+        let mut switched_viewport = false;
+        if let Some(req_id) = requested_activate {
+            switched_viewport = self.state.switch_active_viewport(req_id);
+        } else if !visible_cad_tabs.is_empty()
+            && !self
+                .state
+                .active_viewport_id
+                .is_some_and(|aid| visible_cad_tabs.contains(&aid))
+        {
+            switched_viewport = self.state.switch_active_viewport(visible_cad_tabs[0]);
+        }
+        if switched_viewport {
+            ctx.request_repaint();
+        }
         self.handle_layer_action(layer_action);
         self.handle_project_explorer_action(project_explorer_action);
         if analyse_action.open_cross_section {
@@ -1085,6 +1331,9 @@ impl eframe::App for HavexApp {
         show_project_settings_modal(&ctx, &mut self.state);
         show_element_inspect_dialogs(&ctx, &mut self.state);
         show_volume_setup_dialog(&ctx, &mut self.state, &mut self.dock_state);
+        show_contour_dialog(&ctx, &mut self.state);
+        show_draw_and_home_edit_dialogs(&ctx, &mut self.state);
+        show_selection_dialogs(&ctx, &mut self.state);
         if show_edit_dialogs(&ctx, &mut self.state) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
@@ -1696,21 +1945,22 @@ impl HavexApp {
         let mut close_modal = false;
 
         if let Some(dialog) = self.state.group_dialog.as_mut() {
-            let (title, action_label) = match &dialog.mode {
+            let (title, field_label, action_label) = match &dialog.mode {
                 GroupDialogMode::Create {
                     domain: GroupDomain::Cad,
-                } => ("Group CAD Baru", "Buat"),
+                } => ("Group CAD Baru", "Nama group:", "Buat"),
                 GroupDialogMode::Create {
                     domain: GroupDomain::Surface,
-                } => ("Group Surface Baru", "Buat"),
+                } => ("Group Surface Baru", "Nama group:", "Buat"),
                 GroupDialogMode::Rename {
                     domain: GroupDomain::Cad,
                     ..
-                } => ("Ubah Nama Group CAD", "Simpan"),
+                } => ("Ubah Nama Group CAD", "Nama group:", "Simpan"),
                 GroupDialogMode::Rename {
                     domain: GroupDomain::Surface,
                     ..
-                } => ("Ubah Nama Group Surface", "Simpan"),
+                } => ("Ubah Nama Group Surface", "Nama group:", "Simpan"),
+                GroupDialogMode::CreateLayer { .. } => ("Layer CAD Baru", "Nama layer:", "Buat"),
             };
 
             let mut open = true;
@@ -1721,7 +1971,11 @@ impl HavexApp {
                 &mut open,
             );
             window.default_width(340.0).show(ctx, |ui| {
-                ui.label("Nama group:");
+                if let GroupDialogMode::CreateLayer { ref group_name } = dialog.mode {
+                    ui.small(format!("Group: {group_name}"));
+                    ui.add_space(2.0);
+                }
+                ui.label(field_label);
                 let edit = ui.add(
                     egui::TextEdit::singleline(&mut dialog.input_name).desired_width(f32::INFINITY),
                 );
@@ -1779,6 +2033,10 @@ impl HavexApp {
                     domain: GroupDomain::Surface,
                     old_name,
                 } => self.state.rename_surface_group(&old_name, &name),
+                GroupDialogMode::CreateLayer { group_name } => self
+                    .state
+                    .create_empty_cad_layer(&group_name, &name)
+                    .map(|_| String::new()),
             };
             match res {
                 Ok(_) => {
@@ -2519,10 +2777,21 @@ impl HavexApp {
                                         }
                                         BuildSurfaceCropMode::PickedInViewport => {
                                             let picked_count = dialog.crop_picked_polygons.len();
+                                            let inc_count = dialog
+                                                .crop_picked_polygons
+                                                .iter()
+                                                .filter(|p| {
+                                                    p.role
+                                                        == crate::state::CropPolygonRole::Inclusive
+                                                })
+                                                .count();
+                                            let exc_count = picked_count.saturating_sub(inc_count);
                                             ui.small(if picked_count == 0 {
                                                 "Belum ada poligon dipilih. Klik tombol di bawah untuk memilih di viewport 3D (Esc untuk kembali ke dialog ini).".to_string()
                                             } else {
-                                                format!("{picked_count} poligon dipilih di viewport 3D.")
+                                                format!(
+                                                    "{picked_count} poligon dipilih ({inc_count} Inclusive, {exc_count} Exclusive)."
+                                                )
                                             });
                                             ui.horizontal(|ui| {
                                                 if ui.button("Pilih di Viewport 3D...").clicked() {
@@ -2532,6 +2801,133 @@ impl HavexApp {
                                                     dialog.crop_picked_polygons.clear();
                                                 }
                                             });
+                                            if !dialog.crop_picked_polygons.is_empty() {
+                                                ui.add_space(4.0);
+                                                let mut remove_idx: Option<usize> = None;
+                                                egui::ScrollArea::vertical()
+                                                    .id_salt("build_tin_picked_polys_scroll")
+                                                    .max_height(130.0)
+                                                    .show(ui, |ui| {
+                                                        for (idx, picked) in dialog
+                                                            .crop_picked_polygons
+                                                            .iter_mut()
+                                                            .enumerate()
+                                                        {
+                                                            let label = polygon_layers
+                                                                .iter()
+                                                                .find(|(bid, _, _)| {
+                                                                    *bid == picked.layer_id
+                                                                })
+                                                                .map(|(_, bname, feats)| {
+                                                                    feats
+                                                                        .iter()
+                                                                        .find(|(fid, _)| {
+                                                                            *fid == picked
+                                                                                .feature_id
+                                                                        })
+                                                                        .map(|(_, flbl)| {
+                                                                            format!(
+                                                                                "{}. {} #{} {}",
+                                                                                idx + 1,
+                                                                                bname,
+                                                                                picked.feature_id,
+                                                                                flbl
+                                                                            )
+                                                                        })
+                                                                        .unwrap_or_else(|| {
+                                                                            format!(
+                                                                                "{}. {} #{}",
+                                                                                idx + 1,
+                                                                                bname,
+                                                                                picked.feature_id
+                                                                            )
+                                                                        })
+                                                                })
+                                                                .unwrap_or_else(|| {
+                                                                    format!(
+                                                                        "{}. Poligon #{}",
+                                                                        idx + 1,
+                                                                        picked.feature_id
+                                                                    )
+                                                                });
+                                                            ui.horizontal(|ui| {
+                                                                let is_exc = picked.role
+                                                                    == crate::state::CropPolygonRole::Exclusive;
+                                                                let dot_color = if is_exc {
+                                                                    egui::Color32::from_rgb(
+                                                                        255, 92, 92,
+                                                                    )
+                                                                } else {
+                                                                    egui::Color32::from_rgb(
+                                                                        0, 224, 198,
+                                                                    )
+                                                                };
+                                                                ui.label(
+                                                                    RichText::new("●")
+                                                                        .small()
+                                                                        .color(dot_color),
+                                                                );
+                                                                ui.add(
+                                                                    egui::Label::new(
+                                                                        RichText::new(label).small(),
+                                                                    )
+                                                                    .truncate(),
+                                                                );
+                                                                ui.with_layout(
+                                                                    egui::Layout::right_to_left(
+                                                                        egui::Align::Center,
+                                                                    ),
+                                                                    |ui| {
+                                                                        if ui
+                                                                            .small_button("×")
+                                                                            .on_hover_text(
+                                                                                "Hapus poligon ini",
+                                                                            )
+                                                                            .clicked()
+                                                                        {
+                                                                            remove_idx = Some(idx);
+                                                                        }
+                                                                        ui.selectable_value(
+                                                                            &mut picked.role,
+                                                                            crate::state::CropPolygonRole::Exclusive,
+                                                                            RichText::new("Excl")
+                                                                                .small()
+                                                                                .color(
+                                                                                    if is_exc {
+                                                                                        crate::theme::COLOR_ERROR
+                                                                                    } else {
+                                                                                        crate::theme::TEXT_SECONDARY
+                                                                                    },
+                                                                                ),
+                                                                        )
+                                                                        .on_hover_text(
+                                                                            "Exclusive: melubangi surface pada area poligon ini",
+                                                                        );
+                                                                        ui.selectable_value(
+                                                                            &mut picked.role,
+                                                                            crate::state::CropPolygonRole::Inclusive,
+                                                                            RichText::new("Incl")
+                                                                                .small()
+                                                                                .color(
+                                                                                    if !is_exc {
+                                                                                        crate::theme::COLOR_SUCCESS
+                                                                                    } else {
+                                                                                        crate::theme::TEXT_SECONDARY
+                                                                                    },
+                                                                                ),
+                                                                        )
+                                                                        .on_hover_text(
+                                                                            "Inclusive: mempertahankan surface di dalam poligon ini",
+                                                                        );
+                                                                    },
+                                                                );
+                                                            });
+                                                        }
+                                                    });
+                                                if let Some(rm) = remove_idx {
+                                                    dialog.crop_picked_polygons.remove(rm);
+                                                }
+                                            }
                                         }
                                     }
                                 });
@@ -3406,6 +3802,34 @@ impl HavexApp {
     }
 }
 
+const APP_ICON_PNG: &[u8] = include_bytes!("../assets/icons/havex_256.png");
+
+/// Decode the embedded Havex desktop icon PNG into RGBA `IconData` for the native window & taskbar.
+fn load_app_icon() -> Option<egui::IconData> {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(APP_ICON_PNG));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().ok()?;
+    let mut buf = vec![0u8; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut buf).ok()?;
+    let bytes = &buf[..info.buffer_size()];
+    let rgba = match info.color_type {
+        png::ColorType::Rgba => bytes.to_vec(),
+        png::ColorType::Rgb => {
+            let mut out = Vec::with_capacity((info.width * info.height * 4) as usize);
+            for &[r, g, b] in bytes.as_chunks::<3>().0 {
+                out.extend_from_slice(&[r, g, b, 255]);
+            }
+            out
+        }
+        _ => return None,
+    };
+    Some(egui::IconData {
+        rgba,
+        width: info.width,
+        height: info.height,
+    })
+}
+
 /// Launch the native Havex desktop window using `eframe` with `wgpu` (DX12 / Vulkan).
 pub fn run_desktop_app() -> Result<(), eframe::Error> {
     run_desktop_app_with_startup_path(None)
@@ -3416,12 +3840,16 @@ pub fn run_desktop_app() -> Result<(), eframe::Error> {
 pub fn run_desktop_app_with_startup_path(
     startup_path: Option<std::path::PathBuf>,
 ) -> Result<(), eframe::Error> {
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("Havex — 3D Mining Spatial Engine (v0.1)")
+        .with_inner_size([1440.0, 900.0])
+        .with_min_inner_size([960.0, 600.0])
+        .with_drag_and_drop(true);
+    if let Some(icon) = load_app_icon() {
+        viewport = viewport.with_icon(std::sync::Arc::new(icon));
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("Havex — 3D Mining Spatial Engine (v0.1)")
-            .with_inner_size([1440.0, 900.0])
-            .with_min_inner_size([960.0, 600.0])
-            .with_drag_and_drop(true),
+        viewport,
         renderer: eframe::Renderer::Wgpu,
         wgpu_options: egui_wgpu::WgpuConfiguration::default(),
         ..Default::default()
@@ -3432,4 +3860,23 @@ pub fn run_desktop_app_with_startup_path(
         options,
         Box::new(move |cc| Ok(Box::new(HavexApp::new_with_startup_path(cc, startup_path)))),
     )
+}
+
+#[cfg(test)]
+mod icon_tests {
+    use super::load_app_icon;
+
+    #[test]
+    fn embedded_app_icon_decodes_as_256px_rounded_rgba() {
+        let Some(icon) = load_app_icon() else {
+            panic!("embedded havex_256.png must decode");
+        };
+        assert_eq!(icon.width, 256);
+        assert_eq!(icon.height, 256);
+        assert_eq!(icon.rgba.len(), 256 * 256 * 4);
+        // Outer corner is transparent (rounded square), center pixel is opaque.
+        assert_eq!(icon.rgba[3], 0);
+        let center_alpha = icon.rgba[(128 * 256 + 128) * 4 + 3];
+        assert_eq!(center_alpha, 255);
+    }
 }

@@ -99,6 +99,7 @@ fn bake_tin_with_trim_and_crop_into_project_surface_hvxsfc() {
                 trim_preserve_breaklines: true,
                 trim_boundary_only: true,
                 crop_polygons: vec![crop_poly],
+                exclude_polygons: Vec::new(),
             },
             "topo",
             Some(target_path.clone()),
@@ -770,6 +771,170 @@ fn build_tin_with_boundary_polygon_does_not_extrapolate_into_empty_area() {
         (solo_surf.active_area_2d_m2 - 2500.0).abs() < 1e-2,
         "expected solo pad area 2500 m^2, got {}",
         solo_surf.active_area_2d_m2
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn build_tin_dialog_picked_inclusive_and_exclusive_hole_and_exclusive_only() {
+    use havex_app::state::{BuildTinPreviewStatus, CropPolygonRole, PickedCropPolygon};
+
+    let dir = unique_temp_dir("picked_inc_exc");
+    let mut state = AppState::new();
+    state.project_dir = Some(dir.clone());
+
+    let mut dxf = String::from("0\nSECTION\n2\nENTITIES\n");
+    for iy in 0..=4 {
+        for ix in 0..=4 {
+            let x = UTM_E + ix as f64 * 25.0;
+            let y = UTM_N + iy as f64 * 25.0;
+            let z = 120.0 + ix as f64;
+            dxf.push_str(&format!(
+                "0\nPOINT\n8\nTOPO_PTS\n10\n{x:.3}\n20\n{y:.3}\n30\n{z:.3}\n"
+            ));
+        }
+    }
+    // Outer inclusive polygon [10..90, 10..90] = 6400 m^2, inner hole [40..60, 40..60] = 400 m^2.
+    let outer = [
+        (UTM_E + 10.0, UTM_N + 10.0),
+        (UTM_E + 90.0, UTM_N + 10.0),
+        (UTM_E + 90.0, UTM_N + 90.0),
+        (UTM_E + 10.0, UTM_N + 90.0),
+    ];
+    let hole = [
+        (UTM_E + 40.0, UTM_N + 40.0),
+        (UTM_E + 60.0, UTM_N + 40.0),
+        (UTM_E + 60.0, UTM_N + 60.0),
+        (UTM_E + 40.0, UTM_N + 60.0),
+    ];
+    for pts in [outer, hole] {
+        dxf.push_str("0\nLWPOLYLINE\n8\nCROP_POLYS\n90\n4\n70\n1\n38\n120.0\n");
+        for (x, y) in pts {
+            dxf.push_str(&format!("10\n{x:.3}\n20\n{y:.3}\n"));
+        }
+    }
+    dxf.push_str("0\nENDSEC\n0\nEOF\n");
+    let dxf_path = dir.join("inc_exc.dxf");
+    std::fs::write(&dxf_path, dxf).unwrap();
+
+    state.dispatch_import_cad_file(dxf_path);
+    wait_for_worker_idle(&mut state);
+
+    let topo_cad_id = state
+        .boundaries
+        .iter()
+        .find(|b| b.name == "TOPO_PTS")
+        .unwrap()
+        .id
+        .clone();
+    let crop_bnd = state
+        .boundaries
+        .iter()
+        .find(|b| b.name == "CROP_POLYS")
+        .unwrap();
+    let crop_cad_id = crop_bnd.id.clone();
+    assert_eq!(crop_bnd.features.len(), 2);
+    let (outer_fid, hole_fid) = if crop_bnd.features[0].area_2d > crop_bnd.features[1].area_2d {
+        (crop_bnd.features[0].id, crop_bnd.features[1].id)
+    } else {
+        (crop_bnd.features[1].id, crop_bnd.features[0].id)
+    };
+    state
+        .boundaries
+        .iter_mut()
+        .find(|b| b.id == crop_cad_id)
+        .unwrap()
+        .visible = true;
+
+    // 1. Inclusive + Exclusive hole: preview & baked area must equal 6400 - 400 = 6000 m^2.
+    state.open_build_tin_dialog(&topo_cad_id).unwrap();
+    {
+        let dlg = state.build_tin_dialog.as_mut().unwrap();
+        dlg.crop_enabled = true;
+        dlg.crop_mode = BuildSurfaceCropMode::PickedInViewport;
+        dlg.crop_picked_polygons = vec![
+            PickedCropPolygon {
+                layer_id: crop_cad_id.clone(),
+                feature_id: outer_fid,
+                role: CropPolygonRole::Inclusive,
+            },
+            PickedCropPolygon {
+                layer_id: crop_cad_id.clone(),
+                feature_id: hole_fid,
+                role: CropPolygonRole::Exclusive,
+            },
+        ];
+        dlg.preview_enabled = true;
+        dlg.create_new_group = true;
+        dlg.new_group_name = "topo_holes".to_string();
+        dlg.surface_name = "TOPO_INC_EXC".to_string();
+    }
+    state.refresh_build_tin_preview_sync().unwrap();
+    match &state.build_tin_preview.status {
+        BuildTinPreviewStatus::Ready { area_2d_m2, .. } => {
+            assert!(
+                (*area_2d_m2 - 6000.0).abs() < 1e-2,
+                "expected preview area 6000 m^2, got {area_2d_m2}"
+            );
+        }
+        other => panic!("expected Ready preview, got {other:?}"),
+    }
+
+    // Re-entering viewport pick and committing must preserve Exclusive role on hole_fid.
+    state.begin_pick_surface_crop_boundary().unwrap();
+    assert!(state.commit_pick_surface_crop_boundary().unwrap());
+    {
+        let dlg = state.build_tin_dialog.as_ref().unwrap();
+        let hole_entry = dlg
+            .crop_picked_polygons
+            .iter()
+            .find(|p| p.feature_id == hole_fid)
+            .unwrap();
+        assert_eq!(hole_entry.role, CropPolygonRole::Exclusive);
+    }
+
+    state.confirm_build_tin_dialog().unwrap();
+    wait_for_worker_idle(&mut state);
+    assert!(state.last_error.is_none(), "{:?}", state.last_error);
+    let surf_inc_exc = state
+        .surfaces
+        .iter()
+        .find(|s| s.name == "TOPO_INC_EXC")
+        .expect("expected baked surface");
+    assert!(
+        (surf_inc_exc.active_area_2d_m2 - 6000.0).abs() < 1e-2,
+        "expected baked area 6000 m^2, got {}",
+        surf_inc_exc.active_area_2d_m2
+    );
+
+    // 2. Exclusive-only (0 Inclusive): punches hole in full 10000 m^2 TIN -> 9600 m^2.
+    state.open_build_tin_dialog(&topo_cad_id).unwrap();
+    {
+        let dlg = state.build_tin_dialog.as_mut().unwrap();
+        dlg.crop_enabled = true;
+        dlg.crop_mode = BuildSurfaceCropMode::PickedInViewport;
+        dlg.crop_picked_polygons = vec![PickedCropPolygon {
+            layer_id: crop_cad_id.clone(),
+            feature_id: hole_fid,
+            role: CropPolygonRole::Exclusive,
+        }];
+        dlg.create_new_group = false;
+        dlg.selected_group = "topo_holes".to_string();
+        dlg.surface_name = "TOPO_EXC_ONLY".to_string();
+    }
+    state.confirm_build_tin_dialog().unwrap();
+    wait_for_worker_idle(&mut state);
+    assert!(state.last_error.is_none(), "{:?}", state.last_error);
+    let surf_exc_only = state
+        .surfaces
+        .iter()
+        .find(|s| s.name == "TOPO_EXC_ONLY")
+        .expect("expected exclusive-only baked surface");
+    assert!(
+        (surf_exc_only.active_area_2d_m2 - 9600.0).abs() < 1e-2,
+        "expected exclusive-only baked area 9600 m^2, got {}",
+        surf_exc_only.active_area_2d_m2
     );
 
     let _ = std::fs::remove_dir_all(&dir);

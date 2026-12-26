@@ -1,6 +1,7 @@
 use crate::state::{
-    AppState, EditPointsSubMode, EditTool, EditToolPhase, EntitySnapshot, InteractionMode,
-    PickBoxDrag, PickBoxMode, SnapQueryMode, SnapSourceKind,
+    AppState, DraftingConstraintField, EditPointsSubMode, EditTool, EditToolPhase,
+    EmbayedRepairMode, EntitySnapshot, InteractionMode, PickBoxDrag, PickBoxMode,
+    SegmentRotatePhase, SetBoundaryApplyMode, SnapQueryMode, SnapSourceKind,
 };
 use crate::theme;
 use egui::{Color32, Pos2, Rect, Sense, Stroke, TextureId, Vec2 as EguiVec2};
@@ -28,6 +29,70 @@ pub fn scroll_zoom_factor(scroll_y: f64) -> f64 {
         return 1.0;
     }
     (-scroll_y * SCROLL_ZOOM_RATE).exp().clamp(0.25, 4.0)
+}
+
+/// Render an inactive (side-by-side split) CAD viewport using its offscreen texture.
+/// Returns `(output, activated)` where `activated` is `true` if the user clicked, dragged,
+/// or scrolled inside this viewport to switch focus to it.
+pub fn show_inactive_viewport3d(
+    ui: &mut egui::Ui,
+    state: &AppState,
+    title: &str,
+    texture_id: Option<TextureId>,
+) -> (ViewportFrameOutput, bool) {
+    let available = ui.available_size();
+    let logical_w = available.x.max(1.0);
+    let logical_h = available.y.max(1.0);
+    let ppp = ui.ctx().pixels_per_point();
+    let physical_width = ((logical_w * ppp).round() as u32).max(1);
+    let physical_height = ((logical_h * ppp).round() as u32).max(1);
+
+    let (rect, response) =
+        ui.allocate_exact_size(EguiVec2::new(logical_w, logical_h), Sense::click_and_drag());
+
+    if let Some(tex_id) = texture_id {
+        let uv = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0));
+        ui.painter().image(tex_id, rect, uv, Color32::WHITE);
+    } else {
+        let [r, g, b] = state.project_settings.viewport_background.srgb_u8();
+        ui.painter()
+            .rect_filled(rect, 0.0, Color32::from_rgb(r, g, b));
+    }
+
+    // Subtle top-left badge identifying this inactive split viewport.
+    let badge_text = format!("{title} · Click to activate");
+    let galley = ui.painter().layout_no_wrap(
+        badge_text,
+        theme::font_ui(theme::SIZE_MICRO),
+        Color32::from_rgb(220, 228, 240),
+    );
+    let badge_rect = Rect::from_min_size(
+        Pos2::new(rect.left() + 8.0, rect.top() + 8.0),
+        galley.size() + EguiVec2::new(12.0, 6.0),
+    );
+    ui.painter()
+        .rect_filled(badge_rect, 4.0, Color32::from_black_alpha(160));
+    ui.painter().galley(
+        badge_rect.min + EguiVec2::new(6.0, 3.0),
+        galley,
+        Color32::WHITE,
+    );
+
+    let scrolled = response.hovered() && ui.input(|i| i.smooth_scroll_delta.y.abs() > 0.01);
+    let activated = response.clicked()
+        || response.secondary_clicked()
+        || response.middle_clicked()
+        || response.drag_started()
+        || scrolled;
+
+    (
+        ViewportFrameOutput {
+            physical_width,
+            physical_height,
+            aspect: f64::from(logical_w) / f64::from(logical_h),
+        },
+        activated,
+    )
 }
 
 /// Render the interactive 3D viewport panel, handle `Camera64` orbit/pan/zoom, trigger `f64`
@@ -62,29 +127,121 @@ pub fn show_viewport3d(
     //      (disabled in ZoomWindow where primary drag draws the zoom box)
     //    - Middle drag: Orbit (3D rotate around pivot)
     //    - Secondary (right) drag: Disabled (reserved for future context menu)
+    let foreign_edit_owner = state.active_edit_foreign_viewport_title();
+    let edit_allowed_here = foreign_edit_owner.is_none();
+    if let Some(ref owner) = foreign_edit_owner {
+        let banner = format!("Edit session active in {owner} — switch to {owner} to edit");
+        let galley = ui.painter().layout_no_wrap(
+            banner,
+            theme::font_ui(theme::SIZE_MICRO),
+            Color32::from_rgb(255, 224, 150),
+        );
+        let pill_size = galley.size() + EguiVec2::new(16.0, 8.0);
+        let pill_rect =
+            Rect::from_center_size(Pos2::new(rect.center().x, rect.top() + 18.0), pill_size);
+        ui.painter().rect_filled(
+            pill_rect,
+            4.0,
+            Color32::from_rgba_unmultiplied(46, 36, 16, 220),
+        );
+        ui.painter().rect_stroke(
+            pill_rect,
+            4.0,
+            Stroke::new(1.0, Color32::from_rgb(232, 168, 72)),
+            egui::StrokeKind::Inside,
+        );
+        ui.painter().galley(
+            pill_rect.min + EguiVec2::new(8.0, 4.0),
+            galley,
+            Color32::WHITE,
+        );
+    }
+
     let delta = response.drag_delta();
-    let is_navigate = state.interaction_mode == InteractionMode::Navigate;
+    let is_navigate = state.interaction_mode == InteractionMode::Navigate || !edit_allowed_here;
     let is_pick_mode = matches!(
         state.interaction_mode,
         InteractionMode::PickVolumeBoundary { .. }
             | InteractionMode::PickSurfaceCropBoundary { .. }
+            | InteractionMode::PickContourDomain { .. }
     );
     let is_draw_box_mode = matches!(
         state.interaction_mode,
         InteractionMode::DrawVolumeBoundaryBox { .. }
     );
-    let is_edit_points_mode = state.interaction_mode == InteractionMode::EditPoints;
-    let is_edit_tool_mode = state.interaction_mode == InteractionMode::EditTool;
-    let is_edit_tool_select =
-        is_edit_tool_mode && state.edit.tool_workflow.phase == EditToolPhase::SelectElements;
-    let is_edit_tool_pick =
-        is_edit_tool_mode && state.edit.tool_workflow.phase == EditToolPhase::PickPoints;
+    let is_edit_points_mode =
+        edit_allowed_here && state.interaction_mode == InteractionMode::EditPoints;
+    let is_edit_tool_mode =
+        edit_allowed_here && state.interaction_mode == InteractionMode::EditTool;
+    let is_draw_mode = edit_allowed_here && state.interaction_mode == InteractionMode::Draw;
+    let is_points_tool_mode = is_edit_tool_mode && state.edit.active_tool.is_points_tool();
+    let is_segments_tool_mode = is_edit_tool_mode && state.edit.active_tool.is_segments_tool();
+    let is_polygons_tool_mode = is_edit_tool_mode && state.edit.active_tool.is_polygons_tool();
+    let is_utilities_tool_mode = is_edit_tool_mode && state.edit.active_tool.is_utilities_tool();
+    let is_utilities_select_mode = is_utilities_tool_mode
+        && (matches!(
+            state.edit.active_tool,
+            EditTool::UtilitiesRepairDuplicates
+                | EditTool::UtilitiesRepairSpikes
+                | EditTool::UtilitiesSmoothString
+                | EditTool::UtilitiesSmoothApproximation
+                | EditTool::UtilitiesSmoothBezier
+                | EditTool::UtilitiesClipSelectionSet
+        ) || (state.edit.active_tool == EditTool::UtilitiesRepairEmbayed
+            && state.edit.utilities_tool.embayed_mode == EmbayedRepairMode::Automatic)
+            || (matches!(
+                state.edit.active_tool,
+                EditTool::UtilitiesSetToBoundary
+                    | EditTool::UtilitiesTrimToBoundary
+                    | EditTool::UtilitiesExtendToBoundary
+            ) && state.edit.utilities_tool.set_boundary_mode == SetBoundaryApplyMode::All
+                && state.edit.utilities_tool.set_boundary_ref.is_some()));
+    let is_points_placing = is_points_tool_mode && state.edit.points_tool.is_placing_point();
+    let is_segments_placing = is_segments_tool_mode
+        && state
+            .edit
+            .segments_tool
+            .is_placing_point(state.edit.active_tool);
+    let is_segments_path_tracking =
+        is_segments_tool_mode && state.edit.segments_tool.is_grade_path_tracking();
+    let is_points_path_tracking = is_points_tool_mode && state.edit.points_tool.is_path_tracking();
+    let is_points_reorder_tracking =
+        is_points_tool_mode && state.edit.points_tool.is_reorder_tracking();
+    let is_points_select_mode =
+        is_points_tool_mode && state.edit.active_tool == EditTool::PointsFilter;
+    let is_edit_tool_select = is_edit_tool_mode
+        && !is_points_tool_mode
+        && !is_segments_tool_mode
+        && !is_polygons_tool_mode
+        && !is_utilities_tool_mode
+        && state.edit.tool_workflow.phase == EditToolPhase::SelectElements;
+    let is_edit_tool_pick = is_edit_tool_mode
+        && !is_points_tool_mode
+        && !is_segments_tool_mode
+        && !is_polygons_tool_mode
+        && !is_utilities_tool_mode
+        && state.edit.tool_workflow.phase == EditToolPhase::PickPoints;
     let (mod_shift, mod_ctrl) =
         ui.input(|i| (i.modifiers.shift, i.modifiers.ctrl || i.modifiers.command));
-    let is_pick_box_mode = is_pick_mode || is_navigate || is_edit_tool_select;
+    let is_pick_box_mode = is_pick_mode
+        || is_navigate
+        || is_edit_tool_select
+        || is_points_select_mode
+        || is_utilities_select_mode;
     let is_pick_box_gesture =
         is_pick_box_mode && (mod_shift || mod_ctrl || state.pick_box_drag.is_some());
+    let is_selection_tool_mode = matches!(
+        state.interaction_mode,
+        InteractionMode::LassoSelect
+            | InteractionMode::PolygonFence
+            | InteractionMode::PolygonElementFence
+            | InteractionMode::PickVisible
+            | InteractionMode::PickHideLayer
+            | InteractionMode::PickRemoveLayer
+            | InteractionMode::PickFilterElement
+    );
     let can_primary_pan = !is_pick_box_gesture
+        && !is_selection_tool_mode
         && !(is_edit_points_mode && state.edit.edit_points.dragging.is_some())
         && (is_navigate
             || (state.interaction_mode != InteractionMode::ZoomWindow
@@ -114,11 +271,77 @@ pub fn show_viewport3d(
         let scroll_y = ui.input(|i| i.smooth_scroll_delta.y);
         if scroll_y.abs() > 0.01 {
             let factor = scroll_zoom_factor(f64::from(scroll_y));
-            state.camera.zoom(factor);
+            if let Some(pointer_pos) = response.hover_pos().filter(|p| rect.contains(*p)) {
+                let sx = f64::from(pointer_pos.x - rect.min.x);
+                let sy = f64::from(pointer_pos.y - rect.min.y);
+                let vw = f64::from(rect.width());
+                let vh = f64::from(rect.height());
+                let anchor_world =
+                    if state.camera.projection == havex_render::ProjectionMode::Perspective {
+                        state
+                            .pick_screen_f64(sx, sy, vw, vh)
+                            .ok()
+                            .flatten()
+                            .map(|hit| hit.point)
+                    } else {
+                        None
+                    };
+                state
+                    .camera
+                    .zoom_at_screen(factor, sx, sy, vw, vh, anchor_world);
+            } else {
+                state.camera.zoom(factor);
+            }
         }
     }
 
-    // 2b. Viewport hotkeys:
+    // 2b. Global Drafting Constraints (`Ctrl+D`, `Ctrl+A`, `Ctrl+F`) & `Q` switch-segment hotkey.
+    // Strictly guarded by `!egui_wants_keyboard_input()` so `Ctrl+A` never conflicts with text select-all.
+    if !ui.ctx().egui_wants_keyboard_input() {
+        if state.is_point_placement_active() {
+            let (ctrl_d, ctrl_a, ctrl_f) = ui.input_mut(|i| {
+                let d = i.consume_shortcut(&egui::KeyboardShortcut::new(
+                    egui::Modifiers::COMMAND,
+                    egui::Key::D,
+                ));
+                let a = if d {
+                    false
+                } else {
+                    i.consume_shortcut(&egui::KeyboardShortcut::new(
+                        egui::Modifiers::COMMAND,
+                        egui::Key::A,
+                    ))
+                };
+                let f = if d || a {
+                    false
+                } else {
+                    i.consume_shortcut(&egui::KeyboardShortcut::new(
+                        egui::Modifiers::COMMAND,
+                        egui::Key::F,
+                    ))
+                };
+                (d, a, f)
+            });
+            if ctrl_d {
+                state.trigger_drafting_constraint_shortcut(DraftingConstraintField::Distance2D);
+            } else if ctrl_a {
+                state.trigger_drafting_constraint_shortcut(DraftingConstraintField::AzimuthDeg);
+            } else if ctrl_f {
+                state.trigger_drafting_constraint_shortcut(DraftingConstraintField::ElevationZ);
+            }
+        }
+
+        if matches!(
+            state.edit.active_tool,
+            EditTool::PointsInsert | EditTool::PointsInsertAll
+        ) && ui.input_mut(|i| {
+            i.modifiers.is_none() && i.consume_key(egui::Modifiers::NONE, egui::Key::Q)
+        }) {
+            state.points_insert_switch_segment();
+        }
+    }
+
+    // 2c. Viewport hotkeys:
     //     - Shift+A: toggle XYZ axis visibility on/off
     //     - C (Centre): snap 3D rotation pivot to entity under cursor (vertex priority > surface > edge)
     //     - T (Top): perpendicular top-down plan view (North up, East right)
@@ -357,7 +580,12 @@ pub fn show_viewport3d(
         state.interaction_mode,
         InteractionMode::Measure3D | InteractionMode::MeasurePolyline
     );
-    if !is_analyse_mode && !is_edit_points_mode && !is_edit_tool_pick {
+    if !is_analyse_mode
+        && !is_edit_points_mode
+        && !is_edit_tool_pick
+        && !is_points_placing
+        && !is_draw_mode
+    {
         state.analyse.hover_preview = None;
     }
 
@@ -394,7 +622,13 @@ pub fn show_viewport3d(
                 Ok(hit) => {
                     state.hover_pick = hit.clone();
 
-                    if is_analyse_mode || is_edit_points_mode || is_edit_tool_pick {
+                    if is_analyse_mode
+                        || is_edit_points_mode
+                        || is_edit_tool_pick
+                        || is_points_placing
+                        || is_segments_placing
+                        || is_draw_mode
+                    {
                         if let Err(err) =
                             state.update_analyse_hover_preview(sx, sy, vw, vh, hit.as_ref())
                         {
@@ -402,9 +636,50 @@ pub fn show_viewport3d(
                         }
                     }
 
-                    // Bare `S` (force Vertex) / `E` (force Segment) hotkeys during Analyse & E3 Edit Tool pick modes.
+                    if is_draw_mode {
+                        if let Some(pos) = state
+                            .analyse
+                            .hover_preview
+                            .as_ref()
+                            .and_then(|p| p.primary.as_ref())
+                            .map(|p| p.position)
+                            .or_else(|| hit.as_ref().map(|h| h.point))
+                        {
+                            state.update_draw_hover(pos);
+                        }
+                    }
+
+                    if is_edit_tool_pick {
+                        state.edit.tool_workflow.live_hover_point = state
+                            .analyse
+                            .hover_preview
+                            .as_ref()
+                            .and_then(|p| p.primary.as_ref())
+                            .map(|p| p.position)
+                            .or_else(|| hit.as_ref().map(|h| h.point));
+                    }
+
+                    if is_points_placing || is_points_path_tracking || is_points_reorder_tracking {
+                        if let Err(err) = state.points_tool_update_hover_screen_f64(sx, sy, vw, vh)
+                        {
+                            state.last_error = Some(err.to_string());
+                        }
+                    }
+
+                    if is_segments_placing || is_segments_path_tracking {
+                        if let Err(err) =
+                            state.segments_tool_update_hover_screen_f64(sx, sy, vw, vh)
+                        {
+                            state.last_error = Some(err.to_string());
+                        }
+                    }
+
+                    // Bare `S` (force Vertex) / `E` (force Segment) hotkeys during Analyse, E3 Edit Tool, P2 Points, & S2 Segments pick modes.
                     // Strictly requires no modifiers so `Ctrl+S` Save Project keeps working.
-                    if (is_analyse_mode || is_edit_tool_pick)
+                    if (is_analyse_mode
+                        || is_edit_tool_pick
+                        || is_points_placing
+                        || is_segments_placing)
                         && !ui.ctx().egui_wants_keyboard_input()
                     {
                         let (bare_s, bare_e) = ui.input_mut(|i| {
@@ -420,7 +695,27 @@ pub fn show_viewport3d(
                             (s, e)
                         });
                         if bare_s {
-                            let res = if is_edit_tool_pick {
+                            let res = if is_points_placing {
+                                state
+                                    .points_tool_click_screen_f64(
+                                        sx,
+                                        sy,
+                                        vw,
+                                        vh,
+                                        SnapQueryMode::ForceVertex,
+                                    )
+                                    .map(|_| ())
+                            } else if is_segments_placing {
+                                state
+                                    .segments_tool_click_screen_f64(
+                                        sx,
+                                        sy,
+                                        vw,
+                                        vh,
+                                        SnapQueryMode::ForceVertex,
+                                    )
+                                    .map(|_| ())
+                            } else if is_edit_tool_pick {
                                 state
                                     .edit_tool_pick_point_screen_f64(
                                         sx,
@@ -445,7 +740,27 @@ pub fn show_viewport3d(
                                 state.last_error = Some(err.to_string());
                             }
                         } else if bare_e {
-                            let res = if is_edit_tool_pick {
+                            let res = if is_points_placing {
+                                state
+                                    .points_tool_click_screen_f64(
+                                        sx,
+                                        sy,
+                                        vw,
+                                        vh,
+                                        SnapQueryMode::ForceSegment,
+                                    )
+                                    .map(|_| ())
+                            } else if is_segments_placing {
+                                state
+                                    .segments_tool_click_screen_f64(
+                                        sx,
+                                        sy,
+                                        vw,
+                                        vh,
+                                        SnapQueryMode::ForceSegment,
+                                    )
+                                    .map(|_| ())
+                            } else if is_edit_tool_pick {
                                 state
                                     .edit_tool_pick_point_screen_f64(
                                         sx,
@@ -488,6 +803,15 @@ pub fn show_viewport3d(
                         ) {
                             if let Err(err) =
                                 state.toggle_pick_surface_crop_boundary_at_screen(sx, sy, vw, vh)
+                            {
+                                state.last_error = Some(err.to_string());
+                            }
+                        } else if matches!(
+                            state.interaction_mode,
+                            InteractionMode::PickContourDomain { .. }
+                        ) {
+                            if let Err(err) =
+                                state.toggle_pick_contour_domain_at_screen(sx, sy, vw, vh)
                             {
                                 state.last_error = Some(err.to_string());
                             }
@@ -549,11 +873,97 @@ pub fn show_viewport3d(
                                     }
                                 }
                             }
-                        } else if is_edit_tool_select {
-                            if let Err(err) =
-                                state.select_element_at_screen(sx, sy, vw, vh, mod_shift, mod_ctrl)
-                            {
+                        } else if is_points_tool_mode {
+                            if is_points_select_mode {
+                                if let Err(err) = state
+                                    .select_element_at_screen(sx, sy, vw, vh, mod_shift, mod_ctrl)
+                                {
+                                    state.last_error = Some(err.to_string());
+                                }
+                            } else if let Err(err) = state.points_tool_click_screen_f64(
+                                sx,
+                                sy,
+                                vw,
+                                vh,
+                                SnapQueryMode::Auto,
+                            ) {
                                 state.last_error = Some(err.to_string());
+                            }
+                        } else if is_segments_tool_mode {
+                            if let Err(err) = state.segments_tool_click_screen_f64(
+                                sx,
+                                sy,
+                                vw,
+                                vh,
+                                SnapQueryMode::Auto,
+                            ) {
+                                state.last_error = Some(err.to_string());
+                            }
+                        } else if is_polygons_tool_mode {
+                            if let Err(err) = state.polygons_tool_click_screen_f64(sx, sy, vw, vh) {
+                                state.last_error = Some(err.to_string());
+                            }
+                        } else if is_utilities_tool_mode {
+                            let use_selection_click = (is_utilities_select_mode
+                                && (mod_shift || mod_ctrl))
+                                || matches!(
+                                    state.edit.active_tool,
+                                    EditTool::UtilitiesRepairSpikes
+                                        | EditTool::UtilitiesSmoothString
+                                        | EditTool::UtilitiesSmoothApproximation
+                                        | EditTool::UtilitiesSmoothBezier
+                                )
+                                || (state.edit.active_tool == EditTool::UtilitiesRepairEmbayed
+                                    && state.edit.utilities_tool.embayed_mode
+                                        == EmbayedRepairMode::Automatic)
+                                || (state.edit.active_tool == EditTool::UtilitiesClipSelectionSet
+                                    && state.edit.utilities_tool.clip_boundary_ref.is_some())
+                                || (matches!(
+                                    state.edit.active_tool,
+                                    EditTool::UtilitiesSetToBoundary
+                                        | EditTool::UtilitiesTrimToBoundary
+                                        | EditTool::UtilitiesExtendToBoundary
+                                ) && state.edit.utilities_tool.set_boundary_ref.is_some()
+                                    && state.edit.utilities_tool.set_boundary_mode
+                                        == SetBoundaryApplyMode::All
+                                    && state.active_layer_selected_polyline_ids().is_empty());
+
+                            if use_selection_click {
+                                if let Err(err) = state
+                                    .select_element_at_screen(sx, sy, vw, vh, mod_shift, mod_ctrl)
+                                {
+                                    state.last_error = Some(err.to_string());
+                                }
+                            } else if let Err(err) = state.utilities_tool_click_screen_f64(
+                                sx,
+                                sy,
+                                vw,
+                                vh,
+                                SnapQueryMode::Auto,
+                            ) {
+                                state.last_error = Some(err.to_string());
+                            }
+                        } else if is_edit_tool_select {
+                            let converted_direct = if state.edit.active_tool.is_convert_tool()
+                                && !mod_shift
+                                && !mod_ctrl
+                            {
+                                match state.edit_convert_click_at_screen(sx, sy, vw, vh) {
+                                    Ok(converted) => converted,
+                                    Err(err) => {
+                                        state.last_error = Some(err.to_string());
+                                        false
+                                    }
+                                }
+                            } else {
+                                false
+                            };
+                            if !converted_direct {
+                                if let Err(err) = state
+                                    .select_element_at_screen(sx, sy, vw, vh, mod_shift, mod_ctrl)
+                                {
+                                    state.last_error = Some(err.to_string());
+                                }
                             }
                         } else if is_edit_tool_pick {
                             if let Err(err) = state.edit_tool_pick_point_screen_f64(
@@ -563,6 +973,86 @@ pub fn show_viewport3d(
                                 vh,
                                 SnapQueryMode::Auto,
                             ) {
+                                state.last_error = Some(err.to_string());
+                            }
+                        } else if is_draw_mode {
+                            let picked_pt = state
+                                .analyse
+                                .hover_preview
+                                .as_ref()
+                                .and_then(|p| p.primary.as_ref())
+                                .map(|p| p.position)
+                                .or_else(|| hit.as_ref().map(|h| h.point));
+                            if let Some(pt) = picked_pt {
+                                if let Err(err) = state.record_draw_point(pt) {
+                                    state.last_error = Some(err.to_string());
+                                }
+                            }
+                        } else if state.interaction_mode == InteractionMode::LassoSelect {
+                            let pt = [sx as f32, sy as f32];
+                            if !state.selection.lasso_recording {
+                                state.selection.lasso_draft_screen.clear();
+                                state.selection.lasso_draft_screen.push(pt);
+                                state.selection.lasso_recording = true;
+                                state.status_message =
+                                    "Lasso Selection: move mouse to trace, click to close (Q/Esc to exit)."
+                                        .to_string();
+                            } else {
+                                if state
+                                    .selection
+                                    .lasso_draft_screen
+                                    .last()
+                                    .is_none_or(|&last| {
+                                        (last[0] - pt[0]).hypot(last[1] - pt[1]) >= 2.0
+                                    })
+                                {
+                                    state.selection.lasso_draft_screen.push(pt);
+                                }
+                                let pts: Vec<havex_geom::Vec2> = state
+                                    .selection
+                                    .lasso_draft_screen
+                                    .iter()
+                                    .map(|&[x, y]| {
+                                        havex_geom::Vec2::new(f64::from(x), f64::from(y))
+                                    })
+                                    .collect();
+                                state.selection.lasso_draft_screen.clear();
+                                state.selection.lasso_recording = false;
+                                if let Err(err) =
+                                    state.apply_lasso_screen_f64(&pts, vw, vh, mod_shift, mod_ctrl)
+                                {
+                                    state.last_error = Some(err.to_string());
+                                }
+                            }
+                        } else if state.interaction_mode == InteractionMode::PolygonFence {
+                            let pt = [sx as f32, sy as f32];
+                            state.selection.polygon_fence_draft_screen.push(pt);
+                            let n = state.selection.polygon_fence_draft_screen.len();
+                            state.status_message = format!(
+                                "Polygon Fence: {n} vertex(es) — Enter/Right-Click/Q to finish, Backspace undo, Esc cancel."
+                            );
+                        } else if state.interaction_mode == InteractionMode::PolygonElementFence {
+                            if let Err(err) = state.apply_polygon_element_fence_at_screen(
+                                sx, sy, vw, vh, mod_shift, mod_ctrl,
+                            ) {
+                                state.last_error = Some(err.to_string());
+                            }
+                        } else if state.interaction_mode == InteractionMode::PickVisible {
+                            if let Err(err) = state.pick_visible_element_at_screen(sx, sy, vw, vh) {
+                                state.last_error = Some(err.to_string());
+                            }
+                        } else if state.interaction_mode == InteractionMode::PickHideLayer {
+                            if let Err(err) = state.pick_hide_layer_at_screen(sx, sy, vw, vh) {
+                                state.last_error = Some(err.to_string());
+                            }
+                        } else if state.interaction_mode == InteractionMode::PickRemoveLayer {
+                            if let Err(err) = state.pick_remove_layer_at_screen(sx, sy, vw, vh) {
+                                state.last_error = Some(err.to_string());
+                            }
+                        } else if state.interaction_mode == InteractionMode::PickFilterElement {
+                            if let Err(err) =
+                                state.pick_element_for_filter_at_screen(sx, sy, vw, vh)
+                            {
                                 state.last_error = Some(err.to_string());
                             }
                         } else if is_navigate {
@@ -583,15 +1073,62 @@ pub fn show_viewport3d(
                                 | InteractionMode::InspectElementStatistics => {}
                                 InteractionMode::PickVolumeBoundary { .. }
                                 | InteractionMode::DrawVolumeBoundaryBox { .. }
-                                | InteractionMode::PickSurfaceCropBoundary { .. } => {}
+                                | InteractionMode::PickSurfaceCropBoundary { .. }
+                                | InteractionMode::PickContourDomain { .. } => {}
                                 InteractionMode::DrawSectionLine
                                 | InteractionMode::DrawSectionPolyline => {
                                     state.record_section_point(pick.point, true);
                                 }
                                 InteractionMode::ZoomWindow
                                 | InteractionMode::EditPoints
-                                | InteractionMode::EditTool => {}
+                                | InteractionMode::EditTool
+                                | InteractionMode::Draw
+                                | InteractionMode::LassoSelect
+                                | InteractionMode::PolygonFence
+                                | InteractionMode::PolygonElementFence
+                                | InteractionMode::PickVisible
+                                | InteractionMode::PickHideLayer
+                                | InteractionMode::PickRemoveLayer
+                                | InteractionMode::PickFilterElement => {}
                             }
+                        }
+                    }
+                    if state.interaction_mode == InteractionMode::LassoSelect
+                        && state.selection.lasso_recording
+                    {
+                        let pt = [sx as f32, sy as f32];
+                        if state
+                            .selection
+                            .lasso_draft_screen
+                            .last()
+                            .is_none_or(|&last| (last[0] - pt[0]).hypot(last[1] - pt[1]) >= 2.0)
+                        {
+                            state.selection.lasso_draft_screen.push(pt);
+                        }
+                    }
+                    if response.clicked_by(egui::PointerButton::Secondary)
+                        && state.interaction_mode == InteractionMode::PolygonFence
+                        && state.selection.polygon_fence_draft_screen.len() >= 3
+                    {
+                        let pts: Vec<havex_geom::Vec2> = state
+                            .selection
+                            .polygon_fence_draft_screen
+                            .iter()
+                            .map(|&[x, y]| havex_geom::Vec2::new(f64::from(x), f64::from(y)))
+                            .collect();
+                        state.selection.polygon_fence_draft_screen.clear();
+                        if let Err(err) =
+                            state.apply_polygon_fence_screen_f64(&pts, vw, vh, mod_shift, mod_ctrl)
+                        {
+                            state.last_error = Some(err.to_string());
+                        }
+                    }
+                    if response.clicked_by(egui::PointerButton::Secondary)
+                        && state.interaction_mode == InteractionMode::Draw
+                        && state.draw.active_tool.is_some_and(|t| t.is_multi_point())
+                    {
+                        if let Err(err) = state.finalize_draw_entity() {
+                            state.last_error = Some(err.to_string());
                         }
                     }
                     if response.clicked_by(egui::PointerButton::Secondary)
@@ -616,8 +1153,123 @@ pub fn show_viewport3d(
         state.clear_hover_element();
     }
 
-    if !ui.ctx().egui_wants_keyboard_input() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+    if state.interaction_mode == InteractionMode::EditTool
+        && state.edit.active_tool == EditTool::SegmentsIntersectTrim
+        && !ui.ctx().egui_wants_keyboard_input()
+        && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Space))
+    {
+        state.segments_intersect_toggle_z();
+    }
+
+    if is_polygons_tool_mode
+        && state.edit.active_tool == EditTool::PolygonsSplit
+        && !ui.ctx().egui_wants_keyboard_input()
+        && ui.input_mut(|i| {
+            i.modifiers.is_none() && i.consume_key(egui::Modifiers::NONE, egui::Key::Q)
+        })
+    {
+        state.cancel_polygons_tool();
+    }
+
+    if is_utilities_tool_mode && !ui.ctx().egui_wants_keyboard_input() {
+        if ui.input_mut(|i| {
+            i.modifiers.is_none() && i.consume_key(egui::Modifiers::NONE, egui::Key::Space)
+        }) {
+            state.utilities_tool_space_key();
+        } else if ui.input_mut(|i| {
+            i.modifiers.is_none() && i.consume_key(egui::Modifiers::NONE, egui::Key::Q)
+        }) {
+            match state.edit.active_tool {
+                EditTool::UtilitiesClipToPolygon
+                | EditTool::UtilitiesClipSelectionSet
+                | EditTool::UtilitiesClipFenceElements
+                | EditTool::UtilitiesSetToBoundary
+                | EditTool::UtilitiesTrimToBoundary
+                | EditTool::UtilitiesExtendToBoundary => {
+                    state.utilities_tool_switch_boundary();
+                }
+                EditTool::UtilitiesRepairSelfIntersections => {
+                    if state.edit.utilities_tool.self_intersect_target_id.is_some() {
+                        if let Err(err) = state.utilities_tool_confirm_key() {
+                            state.last_error = Some(err.to_string());
+                        }
+                    } else {
+                        state.cancel_utilities_tool();
+                    }
+                }
+                EditTool::UtilitiesRepairEmbayed
+                    if state.edit.utilities_tool.embayed_mode == EmbayedRepairMode::Manual =>
+                {
+                    if state.edit.utilities_tool.embayed_manual_end_idx.is_some() {
+                        if let Err(err) = state.utilities_tool_confirm_key() {
+                            state.last_error = Some(err.to_string());
+                        }
+                    } else {
+                        state.cancel_utilities_tool();
+                    }
+                }
+                EditTool::UtilitiesRepairDuplicates
+                | EditTool::UtilitiesRepairEmbayed
+                | EditTool::UtilitiesRepairSpikes => {
+                    state.cancel_utilities_tool();
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if is_selection_tool_mode
+        && !ui.ctx().egui_wants_keyboard_input()
+        && ui.input_mut(|i| {
+            i.modifiers.is_none() && i.consume_key(egui::Modifiers::NONE, egui::Key::Q)
+        })
+    {
+        if state.interaction_mode == InteractionMode::PolygonFence
+            && state.selection.polygon_fence_draft_screen.len() >= 3
+        {
+            let pts: Vec<havex_geom::Vec2> = state
+                .selection
+                .polygon_fence_draft_screen
+                .iter()
+                .map(|&[x, y]| havex_geom::Vec2::new(f64::from(x), f64::from(y)))
+                .collect();
+            state.selection.polygon_fence_draft_screen.clear();
+            let vw = f64::from(rect.width());
+            let vh = f64::from(rect.height());
+            if let Err(err) =
+                state.apply_polygon_fence_screen_f64(&pts, vw, vh, mod_shift, mod_ctrl)
+            {
+                state.last_error = Some(err.to_string());
+            }
+        }
+        state.cancel_selection_mode();
+    }
+
+    let approve_pressed = !ui.ctx().egui_wants_keyboard_input()
+        && ui.input_mut(|i| {
+            i.key_pressed(egui::Key::Enter)
+                || (i.modifiers.is_none() && i.consume_key(egui::Modifiers::NONE, egui::Key::Space))
+        });
+    if approve_pressed {
         match state.interaction_mode {
+            InteractionMode::PolygonFence => {
+                if state.selection.polygon_fence_draft_screen.len() >= 3 {
+                    let pts: Vec<havex_geom::Vec2> = state
+                        .selection
+                        .polygon_fence_draft_screen
+                        .iter()
+                        .map(|&[x, y]| havex_geom::Vec2::new(f64::from(x), f64::from(y)))
+                        .collect();
+                    state.selection.polygon_fence_draft_screen.clear();
+                    let vw = f64::from(rect.width());
+                    let vh = f64::from(rect.height());
+                    if let Err(err) =
+                        state.apply_polygon_fence_screen_f64(&pts, vw, vh, mod_shift, mod_ctrl)
+                    {
+                        state.last_error = Some(err.to_string());
+                    }
+                }
+            }
             InteractionMode::PickVolumeBoundary { .. } => {
                 if let Err(err) = state.commit_pick_volume_boundary() {
                     state.last_error = Some(err.to_string());
@@ -628,13 +1280,30 @@ pub fn show_viewport3d(
                     state.last_error = Some(err.to_string());
                 }
             }
+            InteractionMode::PickContourDomain { .. } => {
+                state.interaction_mode = InteractionMode::Navigate;
+                state.status_message = "Finished picking Contour Domain polygons.".to_string();
+            }
             InteractionMode::MeasurePolyline => {
                 if let Err(err) = state.finish_analyse_polyline() {
                     state.last_error = Some(err.to_string());
                 }
             }
             InteractionMode::EditTool => {
-                if let Err(err) = state.edit_tool_confirm_selection() {
+                if state.edit.active_tool.is_segments_tool() {
+                    if let Err(err) = state.segments_tool_confirm_enter() {
+                        state.last_error = Some(err.to_string());
+                    }
+                } else if state.edit.active_tool.is_utilities_tool() {
+                    if let Err(err) = state.utilities_tool_confirm_key() {
+                        state.last_error = Some(err.to_string());
+                    }
+                } else if let Err(err) = state.edit_tool_confirm_selection() {
+                    state.last_error = Some(err.to_string());
+                }
+            }
+            InteractionMode::Draw => {
+                if let Err(err) = state.finalize_draw_entity() {
                     state.last_error = Some(err.to_string());
                 }
             }
@@ -643,9 +1312,15 @@ pub fn show_viewport3d(
     }
 
     if !ui.ctx().egui_wants_keyboard_input() && ui.input(|i| i.key_pressed(egui::Key::Backspace)) {
-        if state.interaction_mode == InteractionMode::MeasurePolyline {
+        if state.interaction_mode == InteractionMode::PolygonFence {
+            state.pop_polygon_fence_point();
+        } else if state.interaction_mode == InteractionMode::Draw {
+            state.undo_last_draw_point();
+        } else if state.interaction_mode == InteractionMode::MeasurePolyline {
             state.pop_analyse_polyline_point();
-        } else if state.interaction_mode == InteractionMode::EditTool {
+        } else if state.interaction_mode == InteractionMode::EditTool
+            && state.edit.active_tool.is_interactive_tool()
+        {
             state.edit_tool_pop_draft_point();
         }
     }
@@ -690,16 +1365,38 @@ pub fn show_viewport3d(
             InteractionMode::EditPoints | InteractionMode::EditTool => {
                 state.handle_edit_escape_shortcut();
             }
+            InteractionMode::Draw => {
+                state.cancel_draw_tool();
+            }
+            InteractionMode::LassoSelect
+            | InteractionMode::PolygonFence
+            | InteractionMode::PolygonElementFence
+            | InteractionMode::PickVisible
+            | InteractionMode::PickHideLayer
+            | InteractionMode::PickRemoveLayer
+            | InteractionMode::PickFilterElement => {
+                state.cancel_selection_mode();
+            }
+            InteractionMode::PickContourDomain { .. } => {
+                state.interaction_mode = InteractionMode::Navigate;
+            }
             InteractionMode::Navigate => {}
         }
     }
 
     // 4. Draw DXF text annotations, normal selection, 3D XYZ pivot axis, measurement markers,
     //    section preview, zoom window, hover tooltip, and Pickbox cursor.
+    draw_cad_fill_and_markers_overlay(ui, state, rect);
     draw_text_annotations(ui, state, rect);
     draw_viewport_selection_overlay(ui, state, rect);
+    draw_selection_fence_overlay(ui, state, rect, response.hover_pos());
+    draw_home_draw_preview_overlay(ui, state, rect);
     draw_edit_points_overlay(ui, state, rect);
     draw_edit_tool_overlay(ui, state, rect);
+    draw_points_tool_and_constraints_overlay(ui, state, rect);
+    draw_segments_tool_overlay(ui, state, rect);
+    draw_polygons_tool_overlay(ui, state, rect);
+    draw_utilities_tool_overlay(ui, state, rect);
     draw_boundary_pick_overlay(ui, state, rect);
     draw_pivot_axis_overlay(ui, state, rect);
     draw_measure_overlay(ui, state, rect);
@@ -710,8 +1407,9 @@ pub fn show_viewport3d(
     draw_hover_element_tooltip(ui, state, rect, response.hover_pos(), is_pointer_dragging);
     draw_pickbox_cursor(ui, state, rect, response.hover_pos(), is_pointer_dragging);
 
-    // 5. Draw compact top-left performance & telemetry HUD.
+    // 5. Draw compact top-left performance & telemetry HUD + Drafting Constraints HUD.
     draw_stats_hud(ui, state, rect);
+    draw_drafting_constraints_hud(ui, state, rect);
 
     ViewportFrameOutput {
         physical_width,
@@ -721,30 +1419,73 @@ pub fn show_viewport3d(
 }
 
 fn draw_boundary_pick_overlay(ui: &egui::Ui, state: &AppState, rect: Rect) {
-    let (selected_pairs, banner): (Vec<(String, u32)>, String) = match &state.interaction_mode {
+    let highlight_inc = Color32::from_rgb(0, 255, 224);
+    let highlight_exc = Color32::from_rgb(255, 92, 92);
+
+    let (selected_items, banner): (Vec<(String, u32, bool)>, Option<String>) = match &state
+        .interaction_mode
+    {
         InteractionMode::PickVolumeBoundary { selected, .. } => {
             let banner = format!(
-                "PICK VOLUME BOUNDARIES: {} selected  |  Click: toggle  |  Shift+Drag: box select  |  Ctrl+Drag: deselect  |  Enter: confirm  |  Esc: cancel",
-                selected.len()
-            );
-            (selected.clone(), banner)
+                    "PICK VOLUME BOUNDARIES: {} selected  |  Click: toggle  |  Shift+Drag: box select  |  Ctrl+Drag: deselect  |  Enter: confirm  |  Esc: cancel",
+                    selected.len()
+                );
+            let items = selected
+                .iter()
+                .map(|(bid, fid)| (bid.clone(), *fid, false))
+                .collect();
+            (items, Some(banner))
         }
         InteractionMode::PickSurfaceCropBoundary { selected } => {
             let banner = format!(
-                "PICK SURFACE CROP BOUNDARIES: {} selected  |  Click: toggle  |  Shift+Drag: box select  |  Ctrl+Drag: deselect  |  Enter: confirm  |  Esc: cancel",
-                selected.len()
-            );
-            (selected.clone(), banner)
+                    "PICK SURFACE CROP BOUNDARIES: {} selected  |  Click: toggle  |  Shift+Drag: box select  |  Ctrl+Drag: deselect  |  Enter: confirm  |  Esc: cancel",
+                    selected.len()
+                );
+            let items = selected
+                .iter()
+                .map(|(bid, fid)| {
+                    let is_exc = state.build_tin_dialog.as_ref().is_some_and(|dlg| {
+                        dlg.crop_picked_polygons.iter().any(|p| {
+                            p.layer_id == *bid
+                                && p.feature_id == *fid
+                                && p.role == crate::state::CropPolygonRole::Exclusive
+                        })
+                    });
+                    (bid.clone(), *fid, is_exc)
+                })
+                .collect();
+            (items, Some(banner))
         }
-        _ => return,
+        _ => {
+            let Some(dlg) = state.build_tin_dialog.as_ref() else {
+                return;
+            };
+            if !dlg.crop_enabled
+                || dlg.crop_mode != crate::state::BuildSurfaceCropMode::PickedInViewport
+                || dlg.crop_picked_polygons.is_empty()
+            {
+                return;
+            }
+            let items = dlg
+                .crop_picked_polygons
+                .iter()
+                .map(|p| {
+                    (
+                        p.layer_id.clone(),
+                        p.feature_id,
+                        p.role == crate::state::CropPolygonRole::Exclusive,
+                    )
+                })
+                .collect();
+            (items, None)
+        }
     };
 
     let painter = ui.painter_at(rect);
     let vw = f64::from(rect.width());
     let vh = f64::from(rect.height());
-    let highlight = Color32::from_rgb(0, 255, 224);
 
-    for (order_idx, (bid, fid)) in selected_pairs.iter().enumerate() {
+    for (order_idx, (bid, fid, is_exclusive)) in selected_items.iter().enumerate() {
         let Some(bnd) = state.boundaries.iter().find(|b| b.id == *bid) else {
             continue;
         };
@@ -755,6 +1496,11 @@ fn draw_boundary_pick_overlay(ui: &egui::Ui, state: &AppState, rect: Rect) {
         if ring.len() < 2 {
             continue;
         }
+        let color = if *is_exclusive {
+            highlight_exc
+        } else {
+            highlight_inc
+        };
         let mut pts: Vec<Pos2> = Vec::with_capacity(ring.len() + 1);
         let mut sum_x = 0.0_f32;
         let mut sum_y = 0.0_f32;
@@ -776,16 +1522,20 @@ fn draw_boundary_pick_overlay(ui: &egui::Ui, state: &AppState, rect: Rect) {
                     pts.push(first);
                 }
             }
-            painter.add(egui::Shape::line(pts, Stroke::new(3.0, highlight)));
+            painter.add(egui::Shape::line(pts, Stroke::new(3.0, color)));
             // Draw 1-based selection order badge at polygon centroid.
-            let num_text = format!("{}", order_idx + 1);
+            let num_text = if *is_exclusive {
+                format!("{}-", order_idx + 1)
+            } else {
+                format!("{}", order_idx + 1)
+            };
             let galley = painter.layout_no_wrap(
                 num_text,
                 theme::font_mono(theme::SIZE_MICRO),
                 Color32::from_rgb(10, 16, 22),
             );
             let pill = Rect::from_center_size(center, galley.size() + egui::vec2(8.0, 4.0));
-            painter.rect_filled(pill, 3.0, highlight);
+            painter.rect_filled(pill, 3.0, color);
             painter.galley(
                 Pos2::new(
                     center.x - galley.size().x * 0.5,
@@ -797,25 +1547,27 @@ fn draw_boundary_pick_overlay(ui: &egui::Ui, state: &AppState, rect: Rect) {
         }
     }
 
-    let pos = Pos2::new(rect.center().x, rect.min.y + 18.0);
-    let galley = painter.layout_no_wrap(banner, theme::font_ui_medium(13.0), highlight);
-    let bg_rect = Rect::from_center_size(pos, galley.size() + egui::vec2(16.0, 8.0));
-    painter.rect_filled(
-        bg_rect,
-        4.0,
-        Color32::from_rgba_unmultiplied(12, 20, 28, 225),
-    );
-    painter.rect_stroke(
-        bg_rect,
-        4.0,
-        Stroke::new(1.2, highlight),
-        egui::StrokeKind::Inside,
-    );
-    painter.galley(
-        Pos2::new(pos.x - galley.size().x * 0.5, pos.y - galley.size().y * 0.5),
-        galley,
-        highlight,
-    );
+    if let Some(banner) = banner {
+        let pos = Pos2::new(rect.center().x, rect.min.y + 18.0);
+        let galley = painter.layout_no_wrap(banner, theme::font_ui_medium(13.0), highlight_inc);
+        let bg_rect = Rect::from_center_size(pos, galley.size() + egui::vec2(16.0, 8.0));
+        painter.rect_filled(
+            bg_rect,
+            4.0,
+            Color32::from_rgba_unmultiplied(12, 20, 28, 225),
+        );
+        painter.rect_stroke(
+            bg_rect,
+            4.0,
+            Stroke::new(1.2, highlight_inc),
+            egui::StrokeKind::Inside,
+        );
+        painter.galley(
+            Pos2::new(pos.x - galley.size().x * 0.5, pos.y - galley.size().y * 0.5),
+            galley,
+            highlight_inc,
+        );
+    }
 }
 
 fn draw_snap_marker(
@@ -1157,6 +1909,18 @@ fn draw_stats_hud(ui: &egui::Ui, state: &AppState, rect: Rect) {
         InteractionMode::ZoomWindow => "Zoom Window (W)",
         InteractionMode::EditPoints => "Edit Points",
         InteractionMode::EditTool => "Edit Tool",
+        InteractionMode::Draw => "Draw",
+        InteractionMode::LassoSelect => "Lasso Selection",
+        InteractionMode::PolygonFence => "Polygon Fence",
+        InteractionMode::PolygonElementFence => "Polygon Element Fence",
+        InteractionMode::PickVisible => "Pick Visible",
+        InteractionMode::PickHideLayer => "Hide Layer (Pick)",
+        InteractionMode::PickRemoveLayer => "Remove Layer (Pick)",
+        InteractionMode::PickFilterElement => "Pick Element for Filter",
+        InteractionMode::PickContourDomain { inclusive: true } => "Pick Contour Domain (Inclusive)",
+        InteractionMode::PickContourDomain { inclusive: false } => {
+            "Pick Contour Domain (Exclusive)"
+        }
     };
 
     let stats = state.frame_stats;
@@ -1269,9 +2033,23 @@ fn draw_text_annotations(ui: &egui::Ui, state: &AppState, rect: Rect) {
         if !show_txt && !show_ann {
             continue;
         }
-        for ann in &bnd.texts {
+        for (txt_idx, ann) in bnd.texts.iter().enumerate() {
             let is_ann = ann.is_annotation();
             if (is_ann && !show_ann) || (!is_ann && !show_txt) {
+                continue;
+            }
+            let id = bnd
+                .raw_data
+                .as_ref()
+                .and_then(|r| r.entity_ids.text_ids.get(txt_idx).copied())
+                .filter(|&v| v > 0)
+                .unwrap_or((txt_idx + 1) as u64);
+            let is_hidden = state.selection.is_entity_hidden(
+                &bnd.id,
+                crate::state::InspectedElementKind::Text,
+                id,
+            );
+            if is_hidden && state.interaction_mode != InteractionMode::PickVisible {
                 continue;
             }
             if !draw_one(ann.position, &ann.text, is_ann) {
@@ -1279,6 +2057,250 @@ fn draw_text_annotations(ui: &egui::Ui, state: &AppState, rect: Rect) {
             }
         }
     }
+    drop(draw_one);
+
+    // Element-attached annotations (e.g. contour elevation labels stored in `CadEntityStyle::annotation`).
+    if state.show_annotations {
+        for bnd in &state.boundaries {
+            if !bnd.is_displayed() || !bnd.show_annotations {
+                continue;
+            }
+            if let Some(raw) = &bnd.raw_data {
+                for (poly_idx, poly) in raw.strings.polylines.iter().enumerate() {
+                    if drawn >= MAX_VISIBLE_LABELS {
+                        return;
+                    }
+                    let Some(style) = raw.polyline_styles.get(poly_idx).and_then(|s| s.as_ref())
+                    else {
+                        continue;
+                    };
+                    let Some(elem_ann) = style.annotation.as_ref() else {
+                        continue;
+                    };
+                    if elem_ann.text.trim().is_empty() || poly.vertices.len() < 2 {
+                        continue;
+                    }
+                    let eid = raw
+                        .entity_ids
+                        .polyline_ids
+                        .get(poly_idx)
+                        .copied()
+                        .filter(|&v| v > 0)
+                        .unwrap_or((poly_idx + 1) as u64);
+                    let kind = if poly.closed {
+                        crate::state::InspectedElementKind::Polygon
+                    } else {
+                        crate::state::InspectedElementKind::Line
+                    };
+                    if state.selection.is_entity_hidden(&bnd.id, kind, eid)
+                        && state.interaction_mode != InteractionMode::PickVisible
+                    {
+                        continue;
+                    }
+
+                    let line_color = style
+                        .color
+                        .map(|c| {
+                            Color32::from_rgba_unmultiplied(
+                                (c[0].clamp(0.0, 1.0) * 255.0) as u8,
+                                (c[1].clamp(0.0, 1.0) * 255.0) as u8,
+                                (c[2].clamp(0.0, 1.0) * 255.0) as u8,
+                                255,
+                            )
+                        })
+                        .unwrap_or(anno_color);
+
+                    let samples = sample_polyline_annotation_anchors(
+                        &poly.vertices,
+                        poly.closed,
+                        elem_ann.spacing_m,
+                    );
+                    let font = egui::FontId::proportional(elem_ann.font_size.clamp(6.0, 36.0));
+                    for (pos_w, dir_w) in samples {
+                        if drawn >= MAX_VISIBLE_LABELS {
+                            return;
+                        }
+                        let Some(p0) = project_world_pt(&vp, origin, rect, vw, vh, pos_w) else {
+                            continue;
+                        };
+                        if !cull_rect.contains(p0) {
+                            continue;
+                        }
+                        let angle = if elem_ann.orient_along_line {
+                            let p1 = project_world_pt(&vp, origin, rect, vw, vh, pos_w + dir_w);
+                            if let Some(p1) = p1 {
+                                let d = p1 - p0;
+                                if d.length_sq() > 1e-4 {
+                                    let mut a = d.y.atan2(d.x);
+                                    if a > std::f32::consts::FRAC_PI_2 {
+                                        a -= std::f32::consts::PI;
+                                    } else if a < -std::f32::consts::FRAC_PI_2 {
+                                        a += std::f32::consts::PI;
+                                    }
+                                    a
+                                } else {
+                                    0.0
+                                }
+                            } else {
+                                0.0
+                            }
+                        } else {
+                            0.0
+                        };
+
+                        // Screen-up normal perpendicular to `angle`: for horizontal line (angle=0), up is (0, -1).
+                        let up = EguiVec2::new(angle.sin(), -angle.cos());
+                        let center = p0 + up * (elem_ann.offset * elem_ann.font_size * 0.85);
+                        let galley =
+                            painter.layout_no_wrap(elem_ann.text.clone(), font.clone(), line_color);
+                        let half = galley.size() * 0.5;
+                        let (sin_a, cos_a) = angle.sin_cos();
+                        // Rotate top-left offset `(-half.x, -half.y)` so text rotates around `center`.
+                        let top_left = Pos2::new(
+                            center.x - (half.x * cos_a - half.y * sin_a),
+                            center.y - (half.x * sin_a + half.y * cos_a),
+                        );
+
+                        if elem_ann.offset.abs() < 0.15 {
+                            let pad = EguiVec2::new(3.0, 1.0);
+                            let bg = Rect::from_center_size(center, galley.size() + pad * 2.0);
+                            painter.rect_filled(
+                                bg,
+                                2.0,
+                                Color32::from_rgba_unmultiplied(20, 24, 30, 195),
+                            );
+                        }
+                        let mut shape = egui::epaint::TextShape::new(top_left, galley, line_color);
+                        shape.angle = angle;
+                        painter.add(egui::Shape::Text(shape));
+                        drawn += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    // Highlight Contour Domain polygons (green = Inclusive, red = Exclusive) while Contour dialog is open.
+    if state.contour_gen.open && !state.contour_gen.domain_entries.is_empty() {
+        for entry in &state.contour_gen.domain_entries {
+            let Some(bnd) = state.boundaries.iter().find(|b| b.id == entry.layer_id) else {
+                continue;
+            };
+            let Some(feat) = bnd.features.iter().find(|f| f.id == entry.feature_id) else {
+                continue;
+            };
+            let z = bnd.elevation_z;
+            let mut pts = Vec::with_capacity(feat.polygon.exterior.len());
+            for v in &feat.polygon.exterior {
+                if let Some(sp) =
+                    project_world_pt(&vp, origin, rect, vw, vh, Vec3::new(v.x, v.y, z))
+                {
+                    pts.push(sp);
+                }
+            }
+            if pts.len() >= 3 {
+                let col = if entry.inclusive {
+                    Color32::from_rgb(76, 224, 128)
+                } else {
+                    Color32::from_rgb(245, 88, 88)
+                };
+                painter.add(egui::Shape::closed_line(pts, Stroke::new(2.2, col)));
+            }
+        }
+    }
+}
+
+fn project_world_pt(
+    vp: &glam::DMat4,
+    origin: [f64; 3],
+    rect: Rect,
+    vw: f64,
+    vh: f64,
+    world: Vec3,
+) -> Option<Pos2> {
+    let clip = *vp
+        * glam::DVec4::new(
+            world.x - origin[0],
+            world.y - origin[1],
+            world.z - origin[2],
+            1.0,
+        );
+    if clip.w <= 1e-9 || !clip.w.is_finite() {
+        return None;
+    }
+    let ndc = clip.truncate() / clip.w;
+    if !(0.0..=1.0).contains(&ndc.z) || !ndc.x.is_finite() || !ndc.y.is_finite() {
+        return None;
+    }
+    let sx = ((ndc.x + 1.0) * 0.5 * vw) as f32;
+    let sy = ((1.0 - ndc.y) * 0.5 * vh) as f32;
+    Some(Pos2::new(rect.min.x + sx, rect.min.y + sy))
+}
+
+/// Sample world-space `(anchor_pos, unit_tangent)` pairs along a 3D polyline in `LocalFrame` `f64`.
+fn sample_polyline_annotation_anchors(
+    vertices: &[Vec3],
+    closed: bool,
+    spacing_m: f64,
+) -> Vec<(Vec3, Vec3)> {
+    let n = vertices.len();
+    if n < 2 {
+        return Vec::new();
+    }
+    let seg_count = if closed && n >= 3 { n } else { n - 1 };
+    let frame = havex_geom::LocalFrame::new(vertices[0]);
+    let mut seg_lens = Vec::with_capacity(seg_count);
+    let mut total_len = 0.0_f64;
+    for i in 0..seg_count {
+        let a = frame.to_local(vertices[i]).xy();
+        let b = frame.to_local(vertices[(i + 1) % n]).xy();
+        let l = a.distance(b);
+        seg_lens.push(l);
+        total_len += l;
+    }
+    if total_len <= 1e-6 {
+        return Vec::new();
+    }
+
+    let targets: Vec<f64> = if !spacing_m.is_finite() || spacing_m <= 1e-3 || total_len <= spacing_m
+    {
+        vec![total_len * 0.5]
+    } else {
+        let count = ((total_len / spacing_m).floor() as usize).clamp(1, 32);
+        let step = total_len / (count as f64 + 1.0);
+        (1..=count).map(|k| step * (k as f64)).collect()
+    };
+
+    let mut out = Vec::with_capacity(targets.len());
+    let mut acc = 0.0_f64;
+    let mut t_idx = 0usize;
+    for (i, &sl) in seg_lens.iter().enumerate() {
+        let next_acc = acc + sl;
+        while t_idx < targets.len() && targets[t_idx] <= next_acc + 1e-9 {
+            let frac = if sl > 1e-12 {
+                ((targets[t_idx] - acc) / sl).clamp(0.0, 1.0)
+            } else {
+                0.5
+            };
+            let va = frame.to_local(vertices[i]);
+            let vb = frame.to_local(vertices[(i + 1) % n]);
+            let pos = Vec3::new(
+                frame.origin.x + va.x + frac * (vb.x - va.x),
+                frame.origin.y + va.y + frac * (vb.y - va.y),
+                frame.origin.z + va.z + frac * (vb.z - va.z),
+            );
+            let diff = vb - va;
+            let len = diff.length().max(1e-12);
+            let dir = Vec3::new(diff.x / len, diff.y / len, diff.z / len);
+            out.push((pos, dir));
+            t_idx += 1;
+        }
+        acc = next_acc;
+        if t_idx >= targets.len() {
+            break;
+        }
+    }
+    out
 }
 
 fn draw_pivot_axis_overlay(ui: &egui::Ui, state: &AppState, rect: Rect) {
@@ -1577,14 +2599,100 @@ fn draw_viewport_selection_overlay(ui: &egui::Ui, state: &AppState, rect: Rect) 
     let vw = f64::from(rect.width());
     let vh = f64::from(rect.height());
     let highlight = Color32::from_rgb(0, 255, 224);
+    let start_fill = Color32::from_rgb(50, 225, 95);
+    let end_fill = Color32::from_rgb(255, 95, 65);
     let dot_outline = Stroke::new(1.2, Color32::from_rgb(8, 16, 22));
+    let end_ring = Stroke::new(1.8, Color32::WHITE);
 
-    for &v in &state.element_inspect.selected_dot_cache {
+    // Draw Normal vertices first, then Start, then End on top so endpoints are unmistakable.
+    for &(v, kind) in &state.element_inspect.selected_dot_cache {
+        if kind != crate::state::SelectionDotKind::Normal {
+            continue;
+        }
         if let Some((sx, sy)) = state.project_world_to_screen(v, vw, vh) {
             let p = Pos2::new(rect.min.x + sx, rect.min.y + sy);
             painter.circle_filled(p, 3.8, highlight);
             painter.circle_stroke(p, 3.8, dot_outline);
         }
+    }
+    for &(v, kind) in &state.element_inspect.selected_dot_cache {
+        if kind != crate::state::SelectionDotKind::Start {
+            continue;
+        }
+        if let Some((sx, sy)) = state.project_world_to_screen(v, vw, vh) {
+            let p = Pos2::new(rect.min.x + sx, rect.min.y + sy);
+            painter.circle_filled(p, 5.2, start_fill);
+            painter.circle_stroke(p, 5.2, dot_outline);
+        }
+    }
+    for &(v, kind) in &state.element_inspect.selected_dot_cache {
+        if kind != crate::state::SelectionDotKind::End {
+            continue;
+        }
+        if let Some((sx, sy)) = state.project_world_to_screen(v, vw, vh) {
+            let p = Pos2::new(rect.min.x + sx, rect.min.y + sy);
+            painter.circle_filled(p, 7.2, end_fill);
+            painter.circle_stroke(p, 7.2, end_ring);
+            painter.circle_stroke(p, 8.2, dot_outline);
+        }
+    }
+}
+
+fn draw_selection_fence_overlay(
+    ui: &egui::Ui,
+    state: &AppState,
+    rect: Rect,
+    pointer_pos: Option<Pos2>,
+) {
+    let painter = ui.painter_at(rect);
+    let stroke = Stroke::new(1.6, Color32::from_rgb(248, 212, 96));
+    let closing_stroke = Stroke::new(1.1, Color32::from_rgba_unmultiplied(248, 212, 96, 150));
+
+    match state.interaction_mode {
+        InteractionMode::LassoSelect if !state.selection.lasso_draft_screen.is_empty() => {
+            let pts: Vec<Pos2> = state
+                .selection
+                .lasso_draft_screen
+                .iter()
+                .map(|&[x, y]| Pos2::new(rect.min.x + x, rect.min.y + y))
+                .collect();
+            for seg in pts.windows(2) {
+                painter.line_segment([seg[0], seg[1]], stroke);
+            }
+            if let Some(&first) = pts.first() {
+                painter.circle_filled(first, 3.5, Color32::from_rgb(248, 212, 96));
+                if let Some(&last) = pts.last() {
+                    if pts.len() >= 2 {
+                        painter.line_segment([last, first], closing_stroke);
+                    }
+                }
+            }
+        }
+        InteractionMode::PolygonFence if !state.selection.polygon_fence_draft_screen.is_empty() => {
+            let pts: Vec<Pos2> = state
+                .selection
+                .polygon_fence_draft_screen
+                .iter()
+                .map(|&[x, y]| Pos2::new(rect.min.x + x, rect.min.y + y))
+                .collect();
+            for seg in pts.windows(2) {
+                painter.line_segment([seg[0], seg[1]], stroke);
+            }
+            for &pt in &pts {
+                painter.circle_filled(pt, 3.5, Color32::from_rgb(248, 212, 96));
+            }
+            if let (Some(&first), Some(&last)) = (pts.first(), pts.last()) {
+                if let Some(cur) = pointer_pos.filter(|p| rect.contains(*p)) {
+                    painter.line_segment([last, cur], closing_stroke);
+                    if pts.len() >= 2 {
+                        painter.line_segment([cur, first], closing_stroke);
+                    }
+                } else if pts.len() >= 3 {
+                    painter.line_segment([last, first], closing_stroke);
+                }
+            }
+        }
+        _ => {}
     }
 }
 
@@ -1828,13 +2936,21 @@ fn draw_edit_tool_overlay(ui: &egui::Ui, state: &AppState, rect: Rect) {
         return;
     }
     let picked = &state.edit.tool_workflow.picked_points;
-    let hover = state
-        .analyse
-        .hover_preview
-        .as_ref()
-        .and_then(|h| h.primary.as_ref())
-        .map(|p| p.position);
-    if picked.is_empty() && hover.is_none() {
+    let hover = state.edit.tool_workflow.live_hover_point.or_else(|| {
+        state
+            .analyse
+            .hover_preview
+            .as_ref()
+            .and_then(|h| h.primary.as_ref())
+            .map(|p| p.position)
+    });
+    let live = state.compute_edit_tool_live_preview();
+    if picked.is_empty()
+        && hover.is_none()
+        && live.polylines.is_empty()
+        && live.points.is_empty()
+        && live.guides.is_empty()
+    {
         return;
     }
 
@@ -1853,23 +2969,56 @@ fn draw_edit_tool_overlay(ui: &egui::Ui, state: &AppState, rect: Rect) {
 
     let screen_pts: Vec<Pos2> = picked.iter().filter_map(|&p| project(p)).collect();
     let line_stroke = Stroke::new(1.8, Color32::from_rgb(80, 220, 255));
-    let preview_stroke = Stroke::new(1.3, Color32::from_rgba_unmultiplied(80, 220, 255, 175));
+    let preview_stroke = Stroke::new(1.6, Color32::from_rgba_unmultiplied(60, 235, 255, 220));
+    let guide_stroke = Stroke::new(1.2, Color32::from_rgba_unmultiplied(255, 215, 80, 190));
 
-    if screen_pts.len() >= 2 {
+    // Construction guide lines (Move/Copy vector, Rotate rays, Scale reference axis).
+    for &(a, b) in &live.guides {
+        if let (Some(sa), Some(sb)) = (project(a), project(b)) {
+            painter.line_segment([sa, sb], guide_stroke);
+        }
+    }
+
+    // Live transformed element preview polylines & points.
+    for (verts, closed) in &live.polylines {
+        let n = verts.len();
+        if n < 2 {
+            continue;
+        }
+        let segs = if *closed && n >= 3 { n } else { n - 1 };
+        for i in 0..segs {
+            if let (Some(sa), Some(sb)) = (project(verts[i]), project(verts[(i + 1) % n])) {
+                painter.line_segment([sa, sb], preview_stroke);
+            }
+        }
+    }
+    for &pt in &live.points {
+        if let Some(sp) = project(pt) {
+            painter.circle_filled(sp, 3.8, Color32::from_rgba_unmultiplied(60, 235, 255, 220));
+            painter.circle_stroke(sp, 3.8, Stroke::new(1.0, Color32::from_rgb(20, 22, 26)));
+        }
+    }
+
+    if screen_pts.len() >= 2 && live.polylines.is_empty() {
         for pair in screen_pts.windows(2) {
             painter.line_segment([pair[0], pair[1]], line_stroke);
         }
     }
     if let (Some(&last_sp), Some(hover_w)) = (screen_pts.last(), hover) {
         if let Some(hover_sp) = project(hover_w) {
-            if matches!(
-                state.edit.active_tool,
-                EditTool::Move
-                    | EditTool::CopyDuplicate
-                    | EditTool::Rotate
-                    | EditTool::Continue
-                    | EditTool::BreakBetweenPoints
-            ) {
+            if live.guides.is_empty()
+                && live.polylines.is_empty()
+                && matches!(
+                    state.edit.active_tool,
+                    EditTool::Move
+                        | EditTool::Copy
+                        | EditTool::CopyParallel
+                        | EditTool::Rotate
+                        | EditTool::Scale
+                        | EditTool::Continue
+                        | EditTool::BreakBetweenPoints
+                )
+            {
                 painter.line_segment([last_sp, hover_sp], preview_stroke);
             }
         }
@@ -1878,6 +3027,1734 @@ fn draw_edit_tool_overlay(ui: &egui::Ui, state: &AppState, rect: Rect) {
         painter.circle_filled(*sp, 4.0, Color32::from_rgb(255, 210, 60));
         painter.circle_stroke(*sp, 4.0, Stroke::new(1.2, Color32::from_rgb(20, 22, 26)));
     }
+    if let (Some(hud), Some(hover_w)) = (live.hud_label.as_deref(), hover) {
+        if let Some(hover_sp) = project(hover_w) {
+            let label_pos = Pos2::new(hover_sp.x + 12.0, hover_sp.y - 14.0);
+            let galley = painter.layout_no_wrap(
+                hud.to_string(),
+                egui::FontId::proportional(11.5),
+                Color32::from_rgb(235, 245, 255),
+            );
+            let bg = Rect::from_min_size(
+                Pos2::new(label_pos.x - 4.0, label_pos.y - 2.0),
+                galley.size() + EguiVec2::new(8.0, 4.0),
+            );
+            painter.rect_filled(bg, 3.0, Color32::from_rgba_unmultiplied(16, 20, 28, 215));
+            painter.galley(label_pos, galley, Color32::WHITE);
+        }
+    }
+}
+
+fn draw_points_tool_and_constraints_overlay(ui: &egui::Ui, state: &AppState, rect: Rect) {
+    let show_points = state.interaction_mode == InteractionMode::EditTool
+        && state.edit.active_tool.is_points_tool();
+    let show_constraints = state.is_point_placement_active()
+        && state.edit.drafting_constraints.is_any_locked()
+        && state.drafting_reference_point().is_some();
+    if !show_points && !show_constraints {
+        return;
+    }
+
+    let aspect = (f64::from(rect.width()) / f64::from(rect.height()).max(1.0)).max(1e-4);
+    let Ok(vp) = state.camera.view_proj_reverse_z_f64(aspect) else {
+        return;
+    };
+    let vw = f64::from(rect.width());
+    let vh = f64::from(rect.height());
+    let painter = ui.painter().with_clip_rect(rect);
+
+    let project = |w: Vec3| -> Option<Pos2> {
+        let (sx, sy) = crate::state::project_world_to_screen(&state.camera, vp, w, vw, vh)?;
+        Some(Pos2::new(rect.min.x + sx as f32, rect.min.y + sy as f32))
+    };
+
+    // 1. Highlight affected polylines/segments and rubberband previews for Move / Move All / Insert / Insert All.
+    if show_points {
+        if let Some(raw) = state
+            .edit
+            .active_layer_id
+            .as_deref()
+            .and_then(|id| state.boundaries.iter().find(|b| b.id == id))
+            .and_then(|b| b.raw_data.as_ref())
+        {
+            let highlight_stroke = Stroke::new(2.4, Color32::from_rgb(255, 195, 50));
+            let preview_stroke =
+                Stroke::new(1.8, Color32::from_rgba_unmultiplied(60, 235, 255, 220));
+            let preview_pt = state.edit.points_tool.preview_point;
+
+            // Highlight affected elements for Move / Move All (polyline vertices & standalone Points)
+            for target in &state.edit.points_tool.move_targets {
+                if target.entity_kind == crate::state::EditEntityKind::Point {
+                    if let Some(orig_sp) = project(target.original_pos) {
+                        painter.circle_filled(orig_sp, 5.0, Color32::from_rgb(255, 120, 40));
+                        painter.circle_stroke(
+                            orig_sp,
+                            5.0,
+                            Stroke::new(1.4, Color32::from_rgb(20, 22, 26)),
+                        );
+                        if let Some(dest) = preview_pt {
+                            if let Some(dest_sp) = project(dest) {
+                                painter.line_segment([orig_sp, dest_sp], preview_stroke);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                let Some((_, EntitySnapshot::Polyline { polyline, .. })) =
+                    EntitySnapshot::capture_from_raw(
+                        raw,
+                        crate::state::EditEntityKind::Polyline,
+                        target.entity_id,
+                    )
+                else {
+                    continue;
+                };
+                let n = polyline.vertices.len();
+                let seg_count = polyline.segment_count();
+                for s in 0..seg_count {
+                    if let (Some(a), Some(b)) = (
+                        project(polyline.vertices[s]),
+                        project(polyline.vertices[(s + 1) % n]),
+                    ) {
+                        painter.line_segment([a, b], highlight_stroke);
+                    }
+                }
+                if let Some(orig_sp) = project(target.original_pos) {
+                    painter.circle_filled(orig_sp, 4.5, Color32::from_rgb(255, 120, 40));
+                    painter.circle_stroke(
+                        orig_sp,
+                        4.5,
+                        Stroke::new(1.2, Color32::from_rgb(20, 22, 26)),
+                    );
+                }
+                if let Some(dest) = preview_pt {
+                    if let Some(dest_sp) = project(dest) {
+                        if target.vertex_index > 0 {
+                            if let Some(prev_sp) =
+                                project(polyline.vertices[target.vertex_index - 1])
+                            {
+                                painter.line_segment([prev_sp, dest_sp], preview_stroke);
+                            }
+                        } else if polyline.closed && n >= 2 {
+                            if let Some(prev_sp) = project(polyline.vertices[n - 1]) {
+                                painter.line_segment([prev_sp, dest_sp], preview_stroke);
+                            }
+                        }
+                        if target.vertex_index + 1 < n {
+                            if let Some(next_sp) =
+                                project(polyline.vertices[target.vertex_index + 1])
+                            {
+                                painter.line_segment([dest_sp, next_sp], preview_stroke);
+                            }
+                        } else if polyline.closed && n >= 2 {
+                            if let Some(next_sp) = project(polyline.vertices[0]) {
+                                painter.line_segment([dest_sp, next_sp], preview_stroke);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Highlight affected segments for Insert / Insert All
+            for target in &state.edit.points_tool.insert_targets {
+                let Some((_, EntitySnapshot::Polyline { polyline, .. })) =
+                    EntitySnapshot::capture_from_raw(
+                        raw,
+                        crate::state::EditEntityKind::Polyline,
+                        target.entity_id,
+                    )
+                else {
+                    continue;
+                };
+                let n = polyline.vertices.len();
+                if target.segment_index >= polyline.segment_count() {
+                    continue;
+                }
+                let va = polyline.vertices[target.segment_index];
+                let vb = polyline.vertices[(target.segment_index + 1) % n];
+                if let (Some(sa), Some(sb)) = (project(va), project(vb)) {
+                    painter.line_segment([sa, sb], highlight_stroke);
+                    if let Some(dest) = preview_pt {
+                        if let Some(dest_sp) = project(dest) {
+                            painter.line_segment([sa, dest_sp], preview_stroke);
+                            painter.line_segment([dest_sp, sb], preview_stroke);
+                        }
+                    }
+                }
+            }
+
+            // Highlight targeted vertex/point for `Points › Edit Z`
+            if state.edit.active_tool == EditTool::PointsEditZ {
+                if let Some(target) = state.edit.points_tool.edit_z_target {
+                    if target.entity_kind == crate::state::EditEntityKind::Polyline {
+                        if let Some((_, EntitySnapshot::Polyline { polyline, .. })) =
+                            EntitySnapshot::capture_from_raw(
+                                raw,
+                                crate::state::EditEntityKind::Polyline,
+                                target.entity_id,
+                            )
+                        {
+                            let n = polyline.vertices.len();
+                            let seg_count = polyline.segment_count();
+                            for s in 0..seg_count {
+                                if let (Some(a), Some(b)) = (
+                                    project(polyline.vertices[s]),
+                                    project(polyline.vertices[(s + 1) % n]),
+                                ) {
+                                    painter.line_segment(
+                                        [a, b],
+                                        Stroke::new(
+                                            1.8,
+                                            Color32::from_rgba_unmultiplied(255, 195, 50, 160),
+                                        ),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    if let Some(sp) = project(target.original_pos) {
+                        painter.circle_filled(sp, 6.0, Color32::from_rgb(70, 235, 255));
+                        painter.circle_stroke(
+                            sp,
+                            6.0,
+                            Stroke::new(1.6, Color32::from_rgb(18, 20, 24)),
+                        );
+                        painter.circle_stroke(
+                            sp,
+                            10.0,
+                            Stroke::new(1.4, Color32::from_rgb(255, 210, 50)),
+                        );
+                    }
+                }
+            }
+
+            // 1b. Interactive Path Picking overlay (`Update Select Vertices` & `Delete Range`):
+            //     Green marker on Start vertex, live highlighted path segments & vertices, End marker.
+            if let Some(picker) = &state.edit.points_tool.path_picker {
+                if let Some((_, EntitySnapshot::Polyline { polyline, .. })) =
+                    EntitySnapshot::capture_from_raw(
+                        raw,
+                        crate::state::EditEntityKind::Polyline,
+                        picker.entity_id,
+                    )
+                {
+                    let indices = picker.resolved_indices();
+                    let is_delete = state.edit.active_tool == EditTool::PointsDeleteRange;
+                    let path_col = if is_delete {
+                        Color32::from_rgb(255, 95, 75)
+                    } else {
+                        Color32::from_rgb(70, 235, 255)
+                    };
+                    let path_stroke = Stroke::new(3.2, path_col);
+
+                    for pair in indices.windows(2) {
+                        if let (Some(&va), Some(&vb)) = (
+                            polyline.vertices.get(pair[0]),
+                            polyline.vertices.get(pair[1]),
+                        ) {
+                            if let (Some(sa), Some(sb)) = (project(va), project(vb)) {
+                                painter.line_segment([sa, sb], path_stroke);
+                            }
+                        }
+                    }
+                    for &vi in &indices {
+                        if let Some(&v) = polyline.vertices.get(vi) {
+                            if let Some(sp) = project(v) {
+                                painter.circle_filled(sp, 4.0, path_col);
+                                painter.circle_stroke(
+                                    sp,
+                                    4.0,
+                                    Stroke::new(1.2, Color32::from_rgb(18, 20, 24)),
+                                );
+                            }
+                        }
+                    }
+                    // Green marker on Start vertex (§3.4)
+                    if let Some(&sv) = polyline.vertices.get(picker.start_vertex) {
+                        if let Some(sp) = project(sv) {
+                            painter.circle_filled(sp, 6.0, Color32::from_rgb(50, 225, 95));
+                            painter.circle_stroke(
+                                sp,
+                                6.0,
+                                Stroke::new(1.6, Color32::from_rgb(15, 22, 18)),
+                            );
+                        }
+                    }
+                    // End / active hover marker (when distinct from Start)
+                    let end_idx = picker.active_end();
+                    if end_idx != picker.start_vertex {
+                        if let Some(&ev) = polyline.vertices.get(end_idx) {
+                            if let Some(sp) = project(ev) {
+                                let end_col = if picker.is_locked() {
+                                    Color32::from_rgb(255, 210, 50)
+                                } else {
+                                    path_col
+                                };
+                                painter.circle_filled(sp, 5.5, end_col);
+                                painter.circle_stroke(
+                                    sp,
+                                    5.5,
+                                    Stroke::new(1.5, Color32::from_rgb(18, 20, 24)),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 1c. 1-based vertex ID annotations (`1..=N`) for `Points › Delete By Number`.
+            if state.edit.active_tool == EditTool::PointsDeleteByNumber {
+                if let Some(eid) = state.edit.points_tool.delete_by_number_entity_id {
+                    if let Some((_, EntitySnapshot::Polyline { polyline, .. })) =
+                        EntitySnapshot::capture_from_raw(
+                            raw,
+                            crate::state::EditEntityKind::Polyline,
+                            eid,
+                        )
+                    {
+                        let n = polyline.vertices.len();
+                        let seg_count = polyline.segment_count();
+                        for s in 0..seg_count {
+                            if let (Some(a), Some(b)) = (
+                                project(polyline.vertices[s]),
+                                project(polyline.vertices[(s + 1) % n]),
+                            ) {
+                                painter.line_segment([a, b], highlight_stroke);
+                            }
+                        }
+                        for (idx, &v) in polyline.vertices.iter().enumerate() {
+                            let Some(sp) = project(v) else {
+                                continue;
+                            };
+                            painter.circle_filled(sp, 3.8, Color32::from_rgb(255, 220, 75));
+                            painter.circle_stroke(
+                                sp,
+                                3.8,
+                                Stroke::new(1.1, Color32::from_rgb(18, 20, 24)),
+                            );
+                            let label = format!("{}", idx + 1);
+                            let galley = painter.layout_no_wrap(
+                                label,
+                                theme::font_mono(theme::SIZE_MICRO),
+                                Color32::from_rgb(245, 248, 252),
+                            );
+                            let badge_center = Pos2::new(sp.x + 11.0, sp.y - 10.0);
+                            let pill = Rect::from_center_size(
+                                badge_center,
+                                galley.size() + egui::vec2(6.0, 2.0),
+                            );
+                            painter.rect_filled(
+                                pill,
+                                3.0,
+                                Color32::from_rgba_unmultiplied(18, 24, 34, 225),
+                            );
+                            painter.rect_stroke(
+                                pill,
+                                3.0,
+                                Stroke::new(1.0, Color32::from_rgb(255, 205, 65)),
+                                egui::StrokeKind::Inside,
+                            );
+                            painter.galley(
+                                Pos2::new(
+                                    badge_center.x - galley.size().x * 0.5,
+                                    badge_center.y - galley.size().y * 0.5,
+                                ),
+                                galley,
+                                Color32::from_rgb(245, 248, 252),
+                            );
+                        }
+                    }
+                }
+            }
+
+            // 1d. Direction & new-order preview for `Points › Reorder`.
+            if state.edit.active_tool == EditTool::PointsReorder {
+                if let Some(rs) = &state.edit.points_tool.reorder_state {
+                    if let Some((_, EntitySnapshot::Polyline { polyline, .. })) =
+                        EntitySnapshot::capture_from_raw(
+                            raw,
+                            crate::state::EditEntityKind::Polyline,
+                            rs.entity_id,
+                        )
+                    {
+                        let n = polyline.vertices.len();
+                        let seg_count = polyline.segment_count();
+                        for s in 0..seg_count {
+                            if let (Some(a), Some(b)) = (
+                                project(polyline.vertices[s]),
+                                project(polyline.vertices[(s + 1) % n]),
+                            ) {
+                                painter.line_segment([a, b], highlight_stroke);
+                            }
+                        }
+
+                        let (fwd, bwd) = rs.adjacent_neighbors();
+                        for cand in [fwd, bwd] {
+                            if let Some(&v) = polyline.vertices.get(cand) {
+                                if let Some(sp) = project(v) {
+                                    let is_hovered = rs.preview_next_vertex == Some(cand);
+                                    let col = if is_hovered {
+                                        Color32::from_rgb(70, 235, 255)
+                                    } else {
+                                        Color32::from_rgb(215, 225, 240)
+                                    };
+                                    let r = if is_hovered { 6.0 } else { 4.5 };
+                                    painter.circle_filled(sp, r, col);
+                                    painter.circle_stroke(
+                                        sp,
+                                        r,
+                                        Stroke::new(1.4, Color32::from_rgb(18, 20, 24)),
+                                    );
+                                }
+                            }
+                        }
+
+                        // Highlight active direction arrow from Start → Preview Next and show new 1-based order.
+                        if let Some(order) = rs.preview_order() {
+                            let dir_stroke = Stroke::new(3.2, Color32::from_rgb(70, 235, 255));
+                            if let (Some(&v0), Some(&v1)) = (
+                                order.first().and_then(|&i| polyline.vertices.get(i)),
+                                order.get(1).and_then(|&i| polyline.vertices.get(i)),
+                            ) {
+                                if let (Some(sa), Some(sb)) = (project(v0), project(v1)) {
+                                    painter.line_segment([sa, sb], dir_stroke);
+                                    let dir = sb - sa;
+                                    let len = dir.length();
+                                    if len > 8.0 {
+                                        let u = dir / len;
+                                        let perp = EguiVec2::new(-u.y, u.x);
+                                        let tip = sa + dir * 0.65;
+                                        let left = tip - u * 9.0 + perp * 5.0;
+                                        let right = tip - u * 9.0 - perp * 5.0;
+                                        painter.line_segment([tip, left], dir_stroke);
+                                        painter.line_segment([tip, right], dir_stroke);
+                                    }
+                                }
+                            }
+                            for (new_pos, &orig_idx) in order.iter().enumerate() {
+                                let Some(&v) = polyline.vertices.get(orig_idx) else {
+                                    continue;
+                                };
+                                let Some(sp) = project(v) else {
+                                    continue;
+                                };
+                                let label = format!("{}", new_pos + 1);
+                                let galley = painter.layout_no_wrap(
+                                    label,
+                                    theme::font_mono(theme::SIZE_MICRO),
+                                    Color32::from_rgb(245, 248, 252),
+                                );
+                                let badge_center = Pos2::new(sp.x + 11.0, sp.y - 10.0);
+                                let pill = Rect::from_center_size(
+                                    badge_center,
+                                    galley.size() + egui::vec2(6.0, 2.0),
+                                );
+                                painter.rect_filled(
+                                    pill,
+                                    3.0,
+                                    Color32::from_rgba_unmultiplied(18, 28, 38, 225),
+                                );
+                                painter.rect_stroke(
+                                    pill,
+                                    3.0,
+                                    Stroke::new(1.0, Color32::from_rgb(70, 235, 255)),
+                                    egui::StrokeKind::Inside,
+                                );
+                                painter.galley(
+                                    Pos2::new(
+                                        badge_center.x - galley.size().x * 0.5,
+                                        badge_center.y - galley.size().y * 0.5,
+                                    ),
+                                    galley,
+                                    Color32::from_rgb(245, 248, 252),
+                                );
+                            }
+                        }
+
+                        // Green marker on new Start vertex
+                        if let Some(&sv) = polyline.vertices.get(rs.start_vertex) {
+                            if let Some(sp) = project(sv) {
+                                painter.circle_filled(sp, 6.2, Color32::from_rgb(50, 225, 95));
+                                painter.circle_stroke(
+                                    sp,
+                                    6.2,
+                                    Stroke::new(1.6, Color32::from_rgb(15, 22, 18)),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 1e. Live red marker highlights for vertices slated for removal in `Points › Filter`.
+            if state.edit.active_tool == EditTool::PointsFilter {
+                let preview = state.points_filter_preview();
+                let red_fill = Color32::from_rgb(245, 55, 55);
+                let red_cross = Stroke::new(1.6, Color32::from_rgb(255, 235, 235));
+                let dark_ring = Stroke::new(1.3, Color32::from_rgb(20, 12, 12));
+                for (eid, remove_indices) in &preview.per_entity_indices {
+                    let Some((_, EntitySnapshot::Polyline { polyline, .. })) =
+                        EntitySnapshot::capture_from_raw(
+                            raw,
+                            crate::state::EditEntityKind::Polyline,
+                            *eid,
+                        )
+                    else {
+                        continue;
+                    };
+                    for &vi in remove_indices {
+                        let Some(&v) = polyline.vertices.get(vi) else {
+                            continue;
+                        };
+                        let Some(sp) = project(v) else {
+                            continue;
+                        };
+                        painter.circle_filled(sp, 5.2, red_fill);
+                        painter.circle_stroke(sp, 5.2, dark_ring);
+                        painter.line_segment(
+                            [
+                                Pos2::new(sp.x - 2.6, sp.y - 2.6),
+                                Pos2::new(sp.x + 2.6, sp.y + 2.6),
+                            ],
+                            red_cross,
+                        );
+                        painter.line_segment(
+                            [
+                                Pos2::new(sp.x - 2.6, sp.y + 2.6),
+                                Pos2::new(sp.x + 2.6, sp.y - 2.6),
+                            ],
+                            red_cross,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Projection guides for Global Drafting Constraints (Ctrl+D circle, Ctrl+A azimuth ray, preview vector).
+    if let Some(ref_pt) = state.drafting_reference_point() {
+        let constraints = &state.edit.drafting_constraints.constraints;
+        let guide_z = constraints.lock_z.unwrap_or(ref_pt.z);
+        let guide_stroke = Stroke::new(1.3, Color32::from_rgba_unmultiplied(80, 235, 255, 165));
+
+        if let Some(d) = constraints.lock_distance_2d {
+            if d > 0.0 {
+                const SEGMENTS: usize = 48;
+                let mut prev_sp: Option<Pos2> = None;
+                for i in 0..=SEGMENTS {
+                    let angle = (i as f64) * std::f64::consts::TAU / (SEGMENTS as f64);
+                    let w = Vec3::new(
+                        ref_pt.x + d * angle.sin(),
+                        ref_pt.y + d * angle.cos(),
+                        guide_z,
+                    );
+                    let cur_sp = project(w);
+                    if let (Some(a), Some(b)) = (prev_sp, cur_sp) {
+                        painter.line_segment([a, b], guide_stroke);
+                    }
+                    prev_sp = cur_sp;
+                }
+            }
+        }
+
+        if let Some(az_deg) = constraints.lock_azimuth_deg {
+            let (sin_a, cos_a) = az_deg.to_radians().sin_cos();
+            let ray_len = constraints.lock_distance_2d.unwrap_or_else(|| {
+                state
+                    .drafting_cursor_point()
+                    .map(|c| (c.x - ref_pt.x).hypot(c.y - ref_pt.y).max(25.0))
+                    .unwrap_or(50.0)
+            });
+            let start_w = Vec3::new(ref_pt.x, ref_pt.y, guide_z);
+            let end_w = Vec3::new(
+                ref_pt.x + ray_len * sin_a,
+                ref_pt.y + ray_len * cos_a,
+                guide_z,
+            );
+            if let (Some(a), Some(b)) = (project(start_w), project(end_w)) {
+                painter.line_segment([a, b], guide_stroke);
+            }
+        }
+
+        if let Some(preview_w) = state.edit.points_tool.preview_point {
+            if let (Some(a), Some(b)) = (project(ref_pt), project(preview_w)) {
+                painter.line_segment(
+                    [a, b],
+                    Stroke::new(1.4, Color32::from_rgba_unmultiplied(255, 230, 80, 200)),
+                );
+                painter.circle_filled(b, 4.0, Color32::from_rgb(80, 240, 255));
+                painter.circle_stroke(b, 4.0, Stroke::new(1.2, Color32::from_rgb(15, 20, 26)));
+            }
+        }
+    }
+}
+
+fn draw_segments_tool_overlay(ui: &egui::Ui, state: &AppState, rect: Rect) {
+    let tool = state.edit.active_tool;
+    if state.interaction_mode != InteractionMode::EditTool || !tool.is_segments_tool() {
+        return;
+    }
+    let Some(raw) = state
+        .edit
+        .active_layer_id
+        .as_deref()
+        .and_then(|id| state.boundaries.iter().find(|b| b.id == id))
+        .and_then(|b| b.raw_data.as_ref())
+    else {
+        return;
+    };
+
+    let aspect = (f64::from(rect.width()) / f64::from(rect.height()).max(1.0)).max(1e-4);
+    let Ok(vp) = state.camera.view_proj_reverse_z_f64(aspect) else {
+        return;
+    };
+    let vw = f64::from(rect.width());
+    let vh = f64::from(rect.height());
+    let painter = ui.painter().with_clip_rect(rect);
+
+    let project = |w: Vec3| -> Option<Pos2> {
+        let (sx, sy) = crate::state::project_world_to_screen(&state.camera, vp, w, vw, vh)?;
+        Some(Pos2::new(rect.min.x + sx as f32, rect.min.y + sy as f32))
+    };
+
+    if matches!(
+        tool,
+        EditTool::SegmentsGrade | EditTool::SegmentsUniformGrade
+    ) {
+        if let Some(picker) = &state.edit.segments_tool.grade_path_picker {
+            if let Some((_, EntitySnapshot::Polyline { polyline, .. })) =
+                EntitySnapshot::capture_from_raw(
+                    raw,
+                    crate::state::EditEntityKind::Polyline,
+                    picker.entity_id,
+                )
+            {
+                let n = polyline.vertices.len();
+                let seg_count = polyline.segment_count();
+                let ordered_verts =
+                    crate::state::resolve_segment_path_vertex_indices(&polyline, picker);
+                let path_stroke = Stroke::new(3.2, Color32::from_rgb(60, 235, 255));
+                for pair in ordered_verts.windows(2) {
+                    if let (Some(&va), Some(&vb)) = (
+                        polyline.vertices.get(pair[0]),
+                        polyline.vertices.get(pair[1]),
+                    ) {
+                        if let (Some(sa), Some(sb)) = (project(va), project(vb)) {
+                            painter.line_segment([sa, sb], path_stroke);
+                        }
+                    }
+                }
+                let seg_midpoint = |seg_idx: usize| -> Option<Vec3> {
+                    if seg_idx >= seg_count {
+                        return None;
+                    }
+                    let a = polyline.vertices[seg_idx];
+                    let b = polyline.vertices[(seg_idx + 1) % n];
+                    Some(Vec3::new(
+                        0.5 * (a.x + b.x),
+                        0.5 * (a.y + b.y),
+                        0.5 * (a.z + b.z),
+                    ))
+                };
+                // Green marker on Start segment
+                if let Some(mid) = seg_midpoint(picker.start_vertex) {
+                    if let Some(sp) = project(mid) {
+                        painter.circle_filled(sp, 6.0, Color32::from_rgb(50, 225, 95));
+                        painter.circle_stroke(
+                            sp,
+                            6.0,
+                            Stroke::new(1.6, Color32::from_rgb(15, 22, 18)),
+                        );
+                    }
+                }
+                // Red marker on End / active hover segment
+                let end_seg = picker.active_end();
+                if let Some(mid) = seg_midpoint(end_seg) {
+                    if let Some(sp) = project(mid) {
+                        if end_seg == picker.start_vertex {
+                            painter.circle_stroke(
+                                sp,
+                                9.0,
+                                Stroke::new(2.2, Color32::from_rgb(240, 75, 75)),
+                            );
+                        } else {
+                            painter.circle_filled(sp, 6.0, Color32::from_rgb(240, 75, 75));
+                            painter.circle_stroke(
+                                sp,
+                                6.0,
+                                Stroke::new(1.6, Color32::from_rgb(24, 16, 16)),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    if tool == EditTool::SegmentsIntersectTrim {
+        // Highlight picked segment 1 (+ kept-side click dot).
+        if let Some(first) = state.edit.segments_tool.intersect_first {
+            if let Some((_, EntitySnapshot::Polyline { polyline, .. })) =
+                EntitySnapshot::capture_from_raw(
+                    raw,
+                    crate::state::EditEntityKind::Polyline,
+                    first.entity_id,
+                )
+            {
+                let n = polyline.vertices.len();
+                if first.segment_index < polyline.segment_count() {
+                    let va = polyline.vertices[first.segment_index];
+                    let vb = polyline.vertices[(first.segment_index + 1) % n];
+                    if let (Some(sa), Some(sb)) = (project(va), project(vb)) {
+                        painter.line_segment(
+                            [sa, sb],
+                            Stroke::new(3.0, Color32::from_rgb(255, 195, 50)),
+                        );
+                    }
+                }
+            }
+            if let Some(sc) = project(first.click_point) {
+                painter.circle_filled(sc, 4.0, Color32::from_rgb(80, 245, 150));
+            }
+        }
+
+        if let Some(preview) = &state.edit.segments_tool.intersect_preview {
+            // Highlight picked segment 2 (+ kept-side click dot).
+            if let Some((_, EntitySnapshot::Polyline { polyline, .. })) =
+                EntitySnapshot::capture_from_raw(
+                    raw,
+                    crate::state::EditEntityKind::Polyline,
+                    preview.second.entity_id,
+                )
+            {
+                let n = polyline.vertices.len();
+                if preview.second.segment_index < polyline.segment_count() {
+                    let va = polyline.vertices[preview.second.segment_index];
+                    let vb = polyline.vertices[(preview.second.segment_index + 1) % n];
+                    if let (Some(sa), Some(sb)) = (project(va), project(vb)) {
+                        painter.line_segment(
+                            [sa, sb],
+                            Stroke::new(3.0, Color32::from_rgb(255, 155, 65)),
+                        );
+                    }
+                }
+            }
+            if let Some(sc) = project(preview.second.click_point) {
+                painter.circle_filled(sc, 4.0, Color32::from_rgb(80, 245, 150));
+            }
+
+            // Draw trimmed preview polyline(s) in cyan.
+            let preview_stroke =
+                Stroke::new(2.4, Color32::from_rgba_unmultiplied(60, 235, 255, 235));
+            for poly in state.segments_intersect_preview_polylines() {
+                let pn = poly.vertices.len();
+                let p_segs = poly.segment_count();
+                for s in 0..p_segs {
+                    if let (Some(a), Some(b)) = (
+                        project(poly.vertices[s]),
+                        project(poly.vertices[(s + 1) % pn]),
+                    ) {
+                        painter.line_segment([a, b], preview_stroke);
+                    }
+                }
+            }
+
+            // Draw intersection point crosshair + active elevation HUD (`Z1` vs `Z2`).
+            let active_pt = preview.active_point();
+            if let Some(sp) = project(active_pt) {
+                let col = Color32::from_rgb(80, 245, 150);
+                painter.circle_filled(sp, 5.5, col);
+                painter.circle_stroke(sp, 5.5, Stroke::new(1.5, Color32::from_rgb(16, 20, 24)));
+                let arm = 10.0;
+                painter.line_segment(
+                    [Pos2::new(sp.x - arm, sp.y), Pos2::new(sp.x + arm, sp.y)],
+                    Stroke::new(1.3, col),
+                );
+                painter.line_segment(
+                    [Pos2::new(sp.x, sp.y - arm), Pos2::new(sp.x, sp.y + arm)],
+                    Stroke::new(1.3, col),
+                );
+
+                let z1 = preview.intersection.point_z1.z;
+                let z2 = preview.intersection.point_z2.z;
+                let label = if preview.use_z2 {
+                    format!("Z2*: {z2:.3} m | Z1: {z1:.3} m  [Space: toggle]")
+                } else {
+                    format!("Z1*: {z1:.3} m | Z2: {z2:.3} m  [Space: toggle]")
+                };
+                let galley = painter.layout_no_wrap(
+                    label,
+                    theme::font_mono(theme::SIZE_MICRO),
+                    Color32::from_rgb(245, 248, 252),
+                );
+                let badge_pos = Pos2::new(sp.x + 12.0, sp.y - 24.0);
+                let pill = Rect::from_min_size(badge_pos, galley.size() + egui::vec2(10.0, 4.0));
+                painter.rect_filled(pill, 3.0, Color32::from_rgba_unmultiplied(18, 26, 36, 235));
+                painter.rect_stroke(
+                    pill,
+                    3.0,
+                    Stroke::new(1.0, Color32::from_rgb(60, 235, 255)),
+                    egui::StrokeKind::Inside,
+                );
+                painter.galley(
+                    Pos2::new(pill.min.x + 5.0, pill.min.y + 2.0),
+                    galley,
+                    Color32::from_rgb(245, 248, 252),
+                );
+            }
+        }
+        return;
+    }
+
+    let Some(seg) = state.edit.segments_tool.active_segment else {
+        return;
+    };
+    let Some((_, EntitySnapshot::Polyline { polyline, .. })) = EntitySnapshot::capture_from_raw(
+        raw,
+        crate::state::EditEntityKind::Polyline,
+        seg.entity_id,
+    ) else {
+        return;
+    };
+
+    // 1. Highlight original active segment in amber.
+    let n = polyline.vertices.len();
+    if seg.segment_index < polyline.segment_count() {
+        let va = polyline.vertices[seg.segment_index];
+        let vb = polyline.vertices[(seg.segment_index + 1) % n];
+        if let (Some(sa), Some(sb)) = (project(va), project(vb)) {
+            painter.line_segment([sa, sb], Stroke::new(3.0, Color32::from_rgb(255, 195, 50)));
+        }
+    }
+
+    // 2. Draw live preview polyline (moved or rotated segment + adjacent segments) in cyan.
+    let preview_poly = match tool {
+        EditTool::SegmentsMove | EditTool::SegmentsMoveCentre | EditTool::SegmentsMoveFixed => {
+            state.segments_move_preview_polyline()
+        }
+        EditTool::SegmentsRotate => state.segments_rotate_preview_polyline(),
+        _ => None,
+    };
+    if let Some(preview) = preview_poly {
+        let preview_stroke = Stroke::new(2.2, Color32::from_rgba_unmultiplied(60, 235, 255, 230));
+        let pn = preview.vertices.len();
+        let p_segs = preview.segment_count();
+        for s in 0..p_segs {
+            if let (Some(a), Some(b)) = (
+                project(preview.vertices[s]),
+                project(preview.vertices[(s + 1) % pn]),
+            ) {
+                painter.line_segment([a, b], preview_stroke);
+            }
+        }
+    }
+
+    // 3. Draw pivot marker & live angle HUD for `Segments › Rotate`.
+    if tool == EditTool::SegmentsRotate {
+        if let Some(pivot) = state.edit.segments_tool.rotate_pivot {
+            if let Some(sp) = project(pivot) {
+                let col = Color32::from_rgb(80, 245, 150);
+                painter.circle_filled(sp, 5.0, col);
+                painter.circle_stroke(sp, 5.0, Stroke::new(1.4, Color32::from_rgb(16, 20, 24)));
+                let arm = 9.0;
+                painter.line_segment(
+                    [Pos2::new(sp.x - arm, sp.y), Pos2::new(sp.x + arm, sp.y)],
+                    Stroke::new(1.2, col),
+                );
+                painter.line_segment(
+                    [Pos2::new(sp.x, sp.y - arm), Pos2::new(sp.x, sp.y + arm)],
+                    Stroke::new(1.2, col),
+                );
+
+                if state.edit.segments_tool.rotate_phase == SegmentRotatePhase::RotateDrag {
+                    let label = format!(
+                        "Angle: {:+.2}° CW",
+                        state.edit.segments_tool.rotate_angle_deg
+                    );
+                    let galley = painter.layout_no_wrap(
+                        label,
+                        theme::font_mono(theme::SIZE_MICRO),
+                        Color32::from_rgb(245, 248, 252),
+                    );
+                    let badge_pos = Pos2::new(sp.x + 12.0, sp.y - 24.0);
+                    let pill =
+                        Rect::from_min_size(badge_pos, galley.size() + egui::vec2(10.0, 4.0));
+                    painter.rect_filled(
+                        pill,
+                        3.0,
+                        Color32::from_rgba_unmultiplied(18, 26, 36, 230),
+                    );
+                    painter.rect_stroke(
+                        pill,
+                        3.0,
+                        Stroke::new(1.0, Color32::from_rgb(60, 235, 255)),
+                        egui::StrokeKind::Inside,
+                    );
+                    painter.galley(
+                        Pos2::new(pill.min.x + 5.0, pill.min.y + 2.0),
+                        galley,
+                        Color32::from_rgb(245, 248, 252),
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn draw_drafting_constraints_hud(ui: &egui::Ui, state: &mut AppState, rect: Rect) {
+    let badge = state.edit.drafting_constraints.hud_badge_text();
+    let active_input = state.edit.drafting_constraints.active_input;
+    if badge.is_none() && active_input.is_none() {
+        return;
+    }
+
+    let hud_pos = Pos2::new(rect.min.x + 12.0, rect.max.y - 44.0);
+
+    if let Some(badge_text) = badge {
+        let painter = ui.painter().with_clip_rect(rect);
+        let galley = painter.layout_no_wrap(
+            badge_text,
+            egui::FontId::monospace(12.0),
+            Color32::from_rgb(110, 245, 255),
+        );
+        let pad = EguiVec2::new(8.0, 4.0);
+        let bg_rect = Rect::from_min_size(hud_pos, galley.size() + pad * 2.0);
+        painter.rect_filled(
+            bg_rect,
+            4.0,
+            Color32::from_rgba_unmultiplied(16, 22, 30, 220),
+        );
+        painter.rect_stroke(
+            bg_rect,
+            4.0,
+            Stroke::new(1.0, Color32::from_rgb(60, 175, 205)),
+            egui::StrokeKind::Inside,
+        );
+        painter.galley(bg_rect.min + pad, galley, Color32::WHITE);
+    }
+
+    if let Some(field) = active_input {
+        let input_pos = Pos2::new(rect.min.x + 12.0, rect.max.y - 84.0);
+        let mut do_confirm = false;
+        let mut do_cancel = false;
+
+        egui::Area::new(egui::Id::unique("havex_drafting_constraint_input_hud"))
+            .fixed_pos(input_pos)
+            .order(egui::Order::Foreground)
+            .show(ui.ctx(), |ui| {
+                egui::Frame::popup(ui.style())
+                    .fill(Color32::from_rgba_unmultiplied(18, 24, 34, 240))
+                    .stroke(Stroke::new(1.2, Color32::from_rgb(80, 215, 245)))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!("{}:", field.label()))
+                                    .small()
+                                    .color(Color32::from_rgb(175, 225, 245)),
+                            );
+                            let resp = ui.add(
+                                egui::TextEdit::singleline(
+                                    &mut state.edit.drafting_constraints.input_buffer,
+                                )
+                                .desired_width(92.0),
+                            );
+                            if state.edit.drafting_constraints.request_focus {
+                                resp.request_focus();
+                                state.edit.drafting_constraints.request_focus = false;
+                            }
+                            if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                do_confirm = true;
+                            } else if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                                do_cancel = true;
+                            }
+                            if ui.small_button("OK").clicked() {
+                                do_confirm = true;
+                            }
+                            if ui.small_button("Esc").clicked() {
+                                do_cancel = true;
+                            }
+                        });
+                        if let Some(ref err) = state.edit.drafting_constraints.input_error {
+                            ui.label(
+                                egui::RichText::new(err)
+                                    .small()
+                                    .color(Color32::from_rgb(255, 110, 95)),
+                            );
+                        }
+                    });
+            });
+
+        if do_confirm {
+            let _ = state.confirm_drafting_constraint_input();
+        } else if do_cancel {
+            state.cancel_drafting_constraint_input();
+        }
+    }
+}
+
+fn draw_polygons_tool_overlay(ui: &egui::Ui, state: &AppState, rect: Rect) {
+    let tool = state.edit.active_tool;
+    if state.interaction_mode != InteractionMode::EditTool || !tool.is_polygons_tool() {
+        return;
+    }
+    let Some((lid, eid)) = state.edit.polygons_tool.first_pick.as_ref() else {
+        return;
+    };
+    let Ok((poly, opt_bp)) = state.read_visible_boundary_geometry(lid, *eid) else {
+        return;
+    };
+
+    let aspect = (f64::from(rect.width()) / f64::from(rect.height()).max(1.0)).max(1e-4);
+    let Ok(vp) = state.camera.view_proj_reverse_z_f64(aspect) else {
+        return;
+    };
+    let vw = f64::from(rect.width());
+    let vh = f64::from(rect.height());
+    let painter = ui.painter().with_clip_rect(rect);
+
+    let project = |w: Vec3| -> Option<Pos2> {
+        let (sx, sy) = crate::state::project_world_to_screen(&state.camera, vp, w, vw, vh)?;
+        Some(Pos2::new(rect.min.x + sx as f32, rect.min.y + sy as f32))
+    };
+
+    let pick_stroke = Stroke::new(3.0, Color32::from_rgb(0, 255, 224));
+    let n = poly.vertices.len();
+    let seg_count = poly.segment_count();
+    for s in 0..seg_count {
+        if let (Some(a), Some(b)) = (
+            project(poly.vertices[s]),
+            project(poly.vertices[(s + 1) % n]),
+        ) {
+            painter.line_segment([a, b], pick_stroke);
+        }
+    }
+    if let Some(bp) = opt_bp {
+        let z_ref = poly.vertices.first().map_or(0.0, |v| v.z);
+        for hole in &bp.holes {
+            let hn = hole.len();
+            if hn < 3 {
+                continue;
+            }
+            for s in 0..hn {
+                let ha = Vec3::new(hole[s].x, hole[s].y, z_ref);
+                let hb = Vec3::new(hole[(s + 1) % hn].x, hole[(s + 1) % hn].y, z_ref);
+                if let (Some(a), Some(b)) = (project(ha), project(hb)) {
+                    painter.line_segment([a, b], pick_stroke);
+                }
+            }
+        }
+    }
+}
+
+fn draw_utilities_tool_overlay(ui: &egui::Ui, state: &AppState, rect: Rect) {
+    let tool = state.edit.active_tool;
+    if state.interaction_mode != InteractionMode::EditTool || !tool.is_utilities_tool() {
+        return;
+    }
+
+    let aspect = (f64::from(rect.width()) / f64::from(rect.height()).max(1.0)).max(1e-4);
+    let Ok(vp) = state.camera.view_proj_reverse_z_f64(aspect) else {
+        return;
+    };
+    let vw = f64::from(rect.width());
+    let vh = f64::from(rect.height());
+    let painter = ui.painter().with_clip_rect(rect);
+
+    let project = |w: Vec3| -> Option<Pos2> {
+        let (sx, sy) = crate::state::project_world_to_screen(&state.camera, vp, w, vw, vh)?;
+        Some(Pos2::new(rect.min.x + sx as f32, rect.min.y + sy as f32))
+    };
+
+    let draw_red_marker = |sp: Pos2| {
+        let red_fill = Color32::from_rgb(245, 55, 55);
+        let red_cross = Stroke::new(1.6, Color32::from_rgb(255, 235, 235));
+        let dark_ring = Stroke::new(1.3, Color32::from_rgb(20, 12, 12));
+        painter.circle_filled(sp, 5.2, red_fill);
+        painter.circle_stroke(sp, 5.2, dark_ring);
+        painter.line_segment(
+            [
+                Pos2::new(sp.x - 2.6, sp.y - 2.6),
+                Pos2::new(sp.x + 2.6, sp.y + 2.6),
+            ],
+            red_cross,
+        );
+        painter.line_segment(
+            [
+                Pos2::new(sp.x - 2.6, sp.y + 2.6),
+                Pos2::new(sp.x + 2.6, sp.y - 2.6),
+            ],
+            red_cross,
+        );
+    };
+
+    let active_raw = state
+        .edit
+        .active_layer_id
+        .as_deref()
+        .and_then(|id| state.boundaries.iter().find(|b| b.id == id))
+        .and_then(|b| b.raw_data.as_ref());
+    let selected_ids = state.active_layer_selected_polyline_ids();
+
+    match tool {
+        EditTool::UtilitiesRepairSpikes => {
+            let Some(raw) = active_raw else {
+                return;
+            };
+            let preview = state.utilities_spikes_preview(
+                &selected_ids,
+                state.edit.utilities_tool.spikes_max_angle_deg,
+            );
+            for (eid, indices) in &preview.per_entity_indices {
+                let Some((_, EntitySnapshot::Polyline { polyline, .. })) =
+                    EntitySnapshot::capture_from_raw(
+                        raw,
+                        crate::state::EditEntityKind::Polyline,
+                        *eid,
+                    )
+                else {
+                    continue;
+                };
+                for &vi in indices {
+                    if let Some(sp) = polyline.vertices.get(vi).and_then(|&v| project(v)) {
+                        draw_red_marker(sp);
+                    }
+                }
+            }
+        }
+        EditTool::UtilitiesRepairEmbayed => {
+            let Some(raw) = active_raw else {
+                return;
+            };
+            match state.edit.utilities_tool.embayed_mode {
+                EmbayedRepairMode::Automatic => {
+                    let preview = state.utilities_embayed_auto_preview(&selected_ids);
+                    let red_stroke = Stroke::new(3.0, Color32::from_rgb(245, 65, 65));
+                    for (eid, regions) in &preview.per_entity_regions {
+                        let Some((_, EntitySnapshot::Polyline { polyline, .. })) =
+                            EntitySnapshot::capture_from_raw(
+                                raw,
+                                crate::state::EditEntityKind::Polyline,
+                                *eid,
+                            )
+                        else {
+                            continue;
+                        };
+                        for reg in regions {
+                            let mut chain = Vec::with_capacity(reg.removed_indices.len() + 2);
+                            chain.push(reg.start_idx);
+                            chain.extend_from_slice(&reg.removed_indices);
+                            chain.push(reg.end_idx);
+                            for pair in chain.windows(2) {
+                                if let (Some(a), Some(b)) = (
+                                    polyline.vertices.get(pair[0]).and_then(|&v| project(v)),
+                                    polyline.vertices.get(pair[1]).and_then(|&v| project(v)),
+                                ) {
+                                    painter.line_segment([a, b], red_stroke);
+                                }
+                            }
+                        }
+                    }
+                    for (eid, indices) in &preview.per_entity_removed_indices {
+                        let Some((_, EntitySnapshot::Polyline { polyline, .. })) =
+                            EntitySnapshot::capture_from_raw(
+                                raw,
+                                crate::state::EditEntityKind::Polyline,
+                                *eid,
+                            )
+                        else {
+                            continue;
+                        };
+                        for &vi in indices {
+                            if let Some(sp) = polyline.vertices.get(vi).and_then(|&v| project(v)) {
+                                draw_red_marker(sp);
+                            }
+                        }
+                    }
+                }
+                EmbayedRepairMode::Manual => {
+                    if let Some(eid) = state.edit.utilities_tool.embayed_manual_entity_id {
+                        if let Some((_, EntitySnapshot::Polyline { polyline, .. })) =
+                            EntitySnapshot::capture_from_raw(
+                                raw,
+                                crate::state::EditEntityKind::Polyline,
+                                eid,
+                            )
+                        {
+                            if let Some((preview_eid, indices)) =
+                                state.utilities_embayed_manual_preview_indices()
+                            {
+                                if preview_eid == eid {
+                                    let red_stroke =
+                                        Stroke::new(3.0, Color32::from_rgb(245, 65, 65));
+                                    if let (Some(s), Some(e)) = (
+                                        state.edit.utilities_tool.embayed_manual_start_idx,
+                                        state.edit.utilities_tool.embayed_manual_end_idx,
+                                    ) {
+                                        let mut chain = Vec::with_capacity(indices.len() + 2);
+                                        chain.push(s);
+                                        chain.extend_from_slice(&indices);
+                                        chain.push(e);
+                                        for pair in chain.windows(2) {
+                                            if let (Some(a), Some(b)) = (
+                                                polyline
+                                                    .vertices
+                                                    .get(pair[0])
+                                                    .and_then(|&v| project(v)),
+                                                polyline
+                                                    .vertices
+                                                    .get(pair[1])
+                                                    .and_then(|&v| project(v)),
+                                            ) {
+                                                painter.line_segment([a, b], red_stroke);
+                                            }
+                                        }
+                                    }
+                                    for &vi in &indices {
+                                        if let Some(sp) =
+                                            polyline.vertices.get(vi).and_then(|&v| project(v))
+                                        {
+                                            draw_red_marker(sp);
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(s) = state.edit.utilities_tool.embayed_manual_start_idx {
+                                if let Some(sp) = polyline.vertices.get(s).and_then(|&v| project(v))
+                                {
+                                    painter.circle_filled(sp, 6.0, Color32::from_rgb(50, 225, 95));
+                                    painter.circle_stroke(
+                                        sp,
+                                        6.0,
+                                        Stroke::new(1.5, Color32::from_rgb(15, 22, 18)),
+                                    );
+                                }
+                            }
+                            if let Some(e) = state.edit.utilities_tool.embayed_manual_end_idx {
+                                if let Some(sp) = polyline.vertices.get(e).and_then(|&v| project(v))
+                                {
+                                    painter.circle_filled(sp, 6.0, Color32::from_rgb(255, 200, 60));
+                                    painter.circle_stroke(
+                                        sp,
+                                        6.0,
+                                        Stroke::new(1.5, Color32::from_rgb(22, 18, 12)),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        EditTool::UtilitiesRepairSelfIntersections => {
+            if state.edit.utilities_tool.self_intersect_target_id.is_some() {
+                if let Some(cand) = state.edit.utilities_tool.active_self_intersect_candidate() {
+                    let cyan = Color32::from_rgb(60, 235, 255);
+                    let stroke = Stroke::new(3.0, cyan);
+                    let n = cand.kept_polygon.vertices.len();
+                    let seg_count = cand.kept_polygon.segment_count();
+                    for s in 0..seg_count {
+                        if let (Some(a), Some(b)) = (
+                            project(cand.kept_polygon.vertices[s]),
+                            project(cand.kept_polygon.vertices[(s + 1) % n]),
+                        ) {
+                            painter.line_segment([a, b], stroke);
+                        }
+                    }
+                    if let Some(ip) = project(cand.intersection_point) {
+                        let col = Color32::from_rgb(255, 225, 70);
+                        painter.circle_filled(ip, 5.5, col);
+                        painter.circle_stroke(
+                            ip,
+                            5.5,
+                            Stroke::new(1.5, Color32::from_rgb(18, 20, 24)),
+                        );
+                        let arm = 9.0;
+                        painter.line_segment(
+                            [Pos2::new(ip.x - arm, ip.y), Pos2::new(ip.x + arm, ip.y)],
+                            Stroke::new(1.4, col),
+                        );
+                        painter.line_segment(
+                            [Pos2::new(ip.x, ip.y - arm), Pos2::new(ip.x, ip.y + arm)],
+                            Stroke::new(1.4, col),
+                        );
+                    }
+                }
+            }
+        }
+        EditTool::UtilitiesSmoothBezier => {
+            if state.edit.utilities_tool.bezier_output_control_points && !selected_ids.is_empty() {
+                let ctrl_pts = state.utilities_smooth_bezier_preview(&selected_ids);
+                let fill = Color32::from_rgb(255, 165, 65);
+                let stroke = Stroke::new(1.2, Color32::from_rgb(20, 18, 16));
+                for pt in ctrl_pts {
+                    if let Some(sp) = project(pt) {
+                        let r = Rect::from_center_size(sp, EguiVec2::splat(6.5));
+                        painter.rect_filled(r, 1.0, fill);
+                        painter.rect_stroke(r, 1.0, stroke, egui::StrokeKind::Outside);
+                    }
+                }
+            }
+        }
+        EditTool::UtilitiesClipToPolygon
+        | EditTool::UtilitiesClipSelectionSet
+        | EditTool::UtilitiesClipFenceElements
+        | EditTool::UtilitiesSetToBoundary
+        | EditTool::UtilitiesTrimToBoundary
+        | EditTool::UtilitiesExtendToBoundary => {
+            let is_clip = matches!(
+                tool,
+                EditTool::UtilitiesClipToPolygon
+                    | EditTool::UtilitiesClipSelectionSet
+                    | EditTool::UtilitiesClipFenceElements
+            );
+            let bnd_ref = if is_clip {
+                state.edit.utilities_tool.clip_boundary_ref.as_ref()
+            } else {
+                state.edit.utilities_tool.set_boundary_ref.as_ref()
+            };
+            if let Some((lid, eid)) = bnd_ref {
+                if let Ok((bnd_poly, opt_bp)) = state.read_visible_boundary_geometry(lid, *eid) {
+                    let bnd_col = Color32::from_rgb(0, 255, 224);
+                    let bnd_stroke = Stroke::new(3.0, bnd_col);
+                    let n = bnd_poly.vertices.len();
+                    let seg_count = bnd_poly.segment_count();
+                    for s in 0..seg_count {
+                        if let (Some(a), Some(b)) = (
+                            project(bnd_poly.vertices[s]),
+                            project(bnd_poly.vertices[(s + 1) % n]),
+                        ) {
+                            painter.line_segment([a, b], bnd_stroke);
+                        }
+                    }
+                    if let Some(bp) = opt_bp {
+                        let z_ref = bnd_poly.vertices.first().map_or(0.0, |v| v.z);
+                        for hole in &bp.holes {
+                            let hn = hole.len();
+                            if hn < 3 {
+                                continue;
+                            }
+                            for s in 0..hn {
+                                let ha = Vec3::new(hole[s].x, hole[s].y, z_ref);
+                                let hb =
+                                    Vec3::new(hole[(s + 1) % hn].x, hole[(s + 1) % hn].y, z_ref);
+                                if let (Some(a), Some(b)) = (project(ha), project(hb)) {
+                                    painter.line_segment([a, b], bnd_stroke);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !is_clip && state.edit.utilities_tool.set_boundary_mode == SetBoundaryApplyMode::All
+            {
+                if let Some(raw) = active_raw {
+                    for eid in selected_ids {
+                        let Some((_, EntitySnapshot::Polyline { polyline, .. })) =
+                            EntitySnapshot::capture_from_raw(
+                                raw,
+                                crate::state::EditEntityKind::Polyline,
+                                eid,
+                            )
+                        else {
+                            continue;
+                        };
+                        if !polyline.closed && polyline.vertices.len() >= 2 {
+                            if let Some(sp) = project(polyline.vertices[0]) {
+                                painter.circle_filled(sp, 7.5, Color32::from_rgb(80, 240, 140));
+                                painter.circle_stroke(
+                                    sp,
+                                    7.5,
+                                    Stroke::new(1.8, Color32::from_rgb(16, 22, 18)),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Render CAD polygon `Fill Pattern` (solid translucent or scanline hatch) and custom point `Marker`
+/// symbols for all visible CAD layers in screen space.
+fn draw_cad_fill_and_markers_overlay(ui: &egui::Ui, state: &AppState, rect: Rect) {
+    use havex_domain::{CadFillPattern, CadMarkerStyle};
+
+    let painter = ui.painter_at(rect);
+    let vw = f64::from(rect.width());
+    let vh = f64::from(rect.height());
+
+    for bnd in &state.boundaries {
+        if !bnd.visible {
+            continue;
+        }
+        let Some(raw) = bnd.raw_data.as_ref() else {
+            continue;
+        };
+
+        let layer_rgba = bnd.color;
+        let to_c32 = |rgba: [f32; 4], alpha: u8| -> Color32 {
+            Color32::from_rgba_unmultiplied(
+                (rgba[0].clamp(0.0, 1.0) * 255.0) as u8,
+                (rgba[1].clamp(0.0, 1.0) * 255.0) as u8,
+                (rgba[2].clamp(0.0, 1.0) * 255.0) as u8,
+                alpha,
+            )
+        };
+
+        // 1. Polygon Fill Patterns (Solid / Hatch45 / Hatch135 / CrossHatch / Horizontal / Vertical)
+        for (idx, poly) in raw.strings.polylines.iter().enumerate() {
+            if !poly.closed || poly.vertices.len() < 3 {
+                continue;
+            }
+            let poly_id = raw
+                .entity_ids
+                .polyline_ids
+                .get(idx)
+                .copied()
+                .filter(|&v| v > 0)
+                .unwrap_or((idx + 1) as u64);
+            if state.selection.is_entity_hidden(
+                &bnd.id,
+                crate::state::InspectedElementKind::Polygon,
+                poly_id,
+            ) {
+                continue;
+            }
+            let style = raw.polyline_styles.get(idx).and_then(|s| s.as_ref());
+            let Some(fp) = style
+                .and_then(|s| s.fill_pattern)
+                .filter(|&fp| fp != CadFillPattern::None)
+            else {
+                continue;
+            };
+            let rgba = style.and_then(|s| s.color).unwrap_or(layer_rgba);
+
+            let mut screen_pts = Vec::with_capacity(poly.vertices.len());
+            let mut all_valid = true;
+            for &v in &poly.vertices {
+                if let Some((sx, sy)) = state.project_world_to_screen(v, vw, vh) {
+                    screen_pts.push(Pos2::new(rect.min.x + sx, rect.min.y + sy));
+                } else {
+                    all_valid = false;
+                    break;
+                }
+            }
+            if !all_valid || screen_pts.len() < 3 {
+                continue;
+            }
+            paint_polygon_fill_pattern(
+                &painter,
+                &screen_pts,
+                fp,
+                to_c32(rgba, 72),
+                to_c32(rgba, 175),
+            );
+        }
+
+        // 2. Point Marker Styles (non-Dot symbols rendered crisply in screen space)
+        if !raw.point_markers.is_empty() {
+            for (idx, &pt) in raw.points.points.iter().enumerate() {
+                let pt_id = raw
+                    .entity_ids
+                    .point_ids
+                    .get(idx)
+                    .copied()
+                    .filter(|&v| v > 0)
+                    .unwrap_or((idx + 1) as u64);
+                if state.selection.is_entity_hidden(
+                    &bnd.id,
+                    crate::state::InspectedElementKind::Point,
+                    pt_id,
+                ) {
+                    continue;
+                }
+                let Some(marker) = raw
+                    .point_markers
+                    .get(idx)
+                    .copied()
+                    .flatten()
+                    .filter(|&m| m != CadMarkerStyle::Dot)
+                else {
+                    continue;
+                };
+                let Some((sx, sy)) = state.project_world_to_screen(pt, vw, vh) else {
+                    continue;
+                };
+                let pos = Pos2::new(rect.min.x + sx, rect.min.y + sy);
+                if !rect.contains(pos) {
+                    continue;
+                }
+                let rgba = raw
+                    .point_colors
+                    .get(idx)
+                    .copied()
+                    .flatten()
+                    .unwrap_or(layer_rgba);
+                let col = to_c32(rgba, 240);
+                paint_cad_point_marker(&painter, pos, marker, col);
+            }
+        }
+    }
+}
+
+/// Paint a screen-space fill or hatch pattern inside an arbitrary (convex or concave) polygon.
+fn paint_polygon_fill_pattern(
+    painter: &egui::Painter,
+    pts: &[Pos2],
+    pattern: havex_domain::CadFillPattern,
+    fill_col: Color32,
+    hatch_col: Color32,
+) {
+    use havex_domain::CadFillPattern;
+    if pts.len() < 3 {
+        return;
+    }
+
+    // Scanline helper in an arbitrary rotated 2D frame (angle_rad = 0 -> horizontal lines).
+    let paint_scanlines = |angle_rad: f32, spacing: f32, stroke: Stroke| {
+        let (sin_a, cos_a) = angle_rad.sin_cos();
+        let rot =
+            |p: Pos2| -> (f32, f32) { (p.x * cos_a + p.y * sin_a, -p.x * sin_a + p.y * cos_a) };
+        let inv =
+            |u: f32, v: f32| -> Pos2 { Pos2::new(u * cos_a - v * sin_a, u * sin_a + v * cos_a) };
+
+        let rpts: Vec<(f32, f32)> = pts.iter().map(|&p| rot(p)).collect();
+        let mut min_v = f32::INFINITY;
+        let mut max_v = f32::NEG_INFINITY;
+        for &(_, v) in &rpts {
+            min_v = min_v.min(v);
+            max_v = max_v.max(v);
+        }
+        if !min_v.is_finite() || !max_v.is_finite() || max_v - min_v < 1.0 {
+            return;
+        }
+
+        // Cap scanline count to keep frame time fast even when zoomed way in.
+        let step = spacing.max((max_v - min_v) / 220.0);
+        let mut v = (min_v / step).ceil() * step;
+        let mut xs = Vec::with_capacity(16);
+        let n = rpts.len();
+        while v < max_v {
+            xs.clear();
+            for i in 0..n {
+                let (x0, y0) = rpts[i];
+                let (x1, y1) = rpts[(i + 1) % n];
+                if (y0 <= v && y1 > v) || (y1 <= v && y0 > v) {
+                    let t = (v - y0) / (y1 - y0);
+                    xs.push(x0 + t * (x1 - x0));
+                }
+            }
+            xs.sort_by(f32::total_cmp);
+            for pair in xs.as_chunks::<2>().0 {
+                if pair[1] - pair[0] > 0.5 {
+                    painter.line_segment([inv(pair[0], v), inv(pair[1], v)], stroke);
+                }
+            }
+            v += step;
+        }
+    };
+
+    match pattern {
+        CadFillPattern::None => {}
+        CadFillPattern::Solid => {
+            // Subtle horizontal fill bands work cleanly for both convex and concave polygons.
+            paint_scanlines(0.0, 2.0, Stroke::new(2.2, fill_col));
+        }
+        CadFillPattern::Horizontal => {
+            paint_scanlines(0.0, 7.0, Stroke::new(1.1, hatch_col));
+        }
+        CadFillPattern::Vertical => {
+            paint_scanlines(
+                std::f32::consts::FRAC_PI_2,
+                7.0,
+                Stroke::new(1.1, hatch_col),
+            );
+        }
+        CadFillPattern::Hatch45 => {
+            paint_scanlines(
+                std::f32::consts::FRAC_PI_4,
+                7.5,
+                Stroke::new(1.1, hatch_col),
+            );
+        }
+        CadFillPattern::Hatch135 => {
+            paint_scanlines(
+                -std::f32::consts::FRAC_PI_4,
+                7.5,
+                Stroke::new(1.1, hatch_col),
+            );
+        }
+        CadFillPattern::CrossHatch => {
+            paint_scanlines(
+                std::f32::consts::FRAC_PI_4,
+                8.5,
+                Stroke::new(1.0, hatch_col),
+            );
+            paint_scanlines(
+                -std::f32::consts::FRAC_PI_4,
+                8.5,
+                Stroke::new(1.0, hatch_col),
+            );
+        }
+    }
+}
+
+fn paint_cad_point_marker(
+    painter: &egui::Painter,
+    c: Pos2,
+    marker: havex_domain::CadMarkerStyle,
+    col: Color32,
+) {
+    use havex_domain::CadMarkerStyle;
+    let r = 4.5_f32;
+    let st = Stroke::new(1.5, col);
+    match marker {
+        CadMarkerStyle::Dot => {
+            painter.circle_filled(c, 2.5, col);
+        }
+        CadMarkerStyle::Plus => {
+            painter.line_segment([Pos2::new(c.x - r, c.y), Pos2::new(c.x + r, c.y)], st);
+            painter.line_segment([Pos2::new(c.x, c.y - r), Pos2::new(c.x, c.y + r)], st);
+        }
+        CadMarkerStyle::Cross => {
+            let d = r * 0.82;
+            painter.line_segment(
+                [Pos2::new(c.x - d, c.y - d), Pos2::new(c.x + d, c.y + d)],
+                st,
+            );
+            painter.line_segment(
+                [Pos2::new(c.x - d, c.y + d), Pos2::new(c.x + d, c.y - d)],
+                st,
+            );
+        }
+        CadMarkerStyle::Square => {
+            painter.rect_stroke(
+                Rect::from_center_size(c, egui::vec2(r * 1.8, r * 1.8)),
+                0.0,
+                st,
+                egui::StrokeKind::Middle,
+            );
+        }
+        CadMarkerStyle::Diamond => {
+            let pts = [
+                Pos2::new(c.x, c.y - r),
+                Pos2::new(c.x + r, c.y),
+                Pos2::new(c.x, c.y + r),
+                Pos2::new(c.x - r, c.y),
+                Pos2::new(c.x, c.y - r),
+            ];
+            painter.add(egui::Shape::line(pts.to_vec(), st));
+        }
+        CadMarkerStyle::Triangle => {
+            let pts = [
+                Pos2::new(c.x, c.y - r),
+                Pos2::new(c.x + r * 0.9, c.y + r * 0.75),
+                Pos2::new(c.x - r * 0.9, c.y + r * 0.75),
+                Pos2::new(c.x, c.y - r),
+            ];
+            painter.add(egui::Shape::line(pts.to_vec(), st));
+        }
+        CadMarkerStyle::Circle => {
+            painter.circle_stroke(c, r, st);
+        }
+    }
+}
+
+/// Render live 3D drawing preview (picked points, rubber-band shape, banner) for `Home › Draw`.
+fn draw_home_draw_preview_overlay(ui: &egui::Ui, state: &AppState, rect: Rect) {
+    if state.interaction_mode != InteractionMode::Draw {
+        return;
+    }
+    let Some(tool) = state.draw.active_tool else {
+        return;
+    };
+
+    let painter = ui.painter_at(rect);
+    let vw = f64::from(rect.width());
+    let vh = f64::from(rect.height());
+
+    let preview_col = state
+        .draw
+        .active_attributes
+        .color
+        .map(|c| {
+            Color32::from_rgb(
+                (c[0].clamp(0.0, 1.0) * 255.0) as u8,
+                (c[1].clamp(0.0, 1.0) * 255.0) as u8,
+                (c[2].clamp(0.0, 1.0) * 255.0) as u8,
+            )
+        })
+        .unwrap_or(Color32::from_rgb(76, 206, 255));
+
+    // Paint preview polylines
+    for poly in state.compute_draw_preview_polylines() {
+        let mut pts = Vec::with_capacity(poly.vertices.len() + 1);
+        for &v in &poly.vertices {
+            if let Some((sx, sy)) = state.project_world_to_screen(v, vw, vh) {
+                pts.push(Pos2::new(rect.min.x + sx, rect.min.y + sy));
+            }
+        }
+        if pts.len() >= 2 {
+            if poly.closed {
+                if let Some(&first) = pts.first() {
+                    pts.push(first);
+                }
+            }
+            painter.add(egui::Shape::line(pts, Stroke::new(2.0, preview_col)));
+        }
+    }
+
+    // Paint picked vertex markers
+    for &pt in &state.draw.picked_points {
+        if let Some((sx, sy)) = state.project_world_to_screen(pt, vw, vh) {
+            let p = Pos2::new(rect.min.x + sx, rect.min.y + sy);
+            painter.rect_filled(
+                Rect::from_center_size(p, egui::vec2(6.0, 6.0)),
+                0.0,
+                Color32::from_rgb(82, 182, 248),
+            );
+            painter.rect_stroke(
+                Rect::from_center_size(p, egui::vec2(6.0, 6.0)),
+                0.0,
+                Stroke::new(1.0, Color32::WHITE),
+                egui::StrokeKind::Outside,
+            );
+        }
+    }
+
+    // Paint top status banner
+    let banner = format!(
+        "DRAW {}: {}",
+        tool.label().to_uppercase(),
+        tool.prompt(state.draw.picked_points.len())
+    );
+    let pos = Pos2::new(rect.center().x, rect.min.y + 18.0);
+    let galley = painter.layout_no_wrap(
+        banner,
+        theme::font_ui_medium(12.5),
+        Color32::from_rgb(130, 218, 255),
+    );
+    let bg_rect = Rect::from_center_size(pos, galley.size() + egui::vec2(16.0, 8.0));
+    painter.rect_filled(
+        bg_rect,
+        4.0,
+        Color32::from_rgba_unmultiplied(12, 20, 28, 220),
+    );
+    painter.rect_stroke(
+        bg_rect,
+        4.0,
+        Stroke::new(1.1, Color32::from_rgb(82, 182, 248)),
+        egui::StrokeKind::Inside,
+    );
+    painter.galley(
+        Pos2::new(pos.x - galley.size().x * 0.5, pos.y - galley.size().y * 0.5),
+        galley,
+        Color32::from_rgb(130, 218, 255),
+    );
 }
 
 #[cfg(test)]

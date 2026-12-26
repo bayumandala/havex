@@ -354,6 +354,7 @@ fn non_destructive_crop_to_boundary_and_overdig_deviation() {
                 trim_preserve_breaklines: true,
                 trim_boundary_only: false,
                 crop_polygons: vec![crop_poly],
+                exclude_polygons: Vec::new(),
             },
             "PitBlocks",
             None,
@@ -741,6 +742,7 @@ fn non_destructive_edge_trim_updates_active_tin_area_and_restores_on_disable() {
                 trim_preserve_breaklines: true,
                 trim_boundary_only: true,
                 crop_polygons: Vec::new(),
+                exclude_polygons: Vec::new(),
             },
             "Pit",
             None,
@@ -1319,4 +1321,85 @@ fn vertices_toggle_populates_visible_surface_and_polygon_vertices_and_evicts_whe
             .unwrap()
             .visible
     );
+}
+
+#[test]
+fn zoom_to_tree_items_fits_surface_cad_layer_and_groups_utm() {
+    use havex_app::state::SelectedTreeItem;
+
+    let mut state = AppState::new();
+    let surf_tin = build_plane_tin(UTM_E + 500.0, UTM_N + 500.0, 100.0, |_, _| 120.0);
+    let surf_id = state.add_surface_tin("PitSurface", surf_tin, None).unwrap();
+
+    let poly = BoundaryPolygon {
+        exterior: vec![
+            Vec2::new(UTM_E, UTM_N),
+            Vec2::new(UTM_E + 40.0, UTM_N),
+            Vec2::new(UTM_E + 40.0, UTM_N + 60.0),
+            Vec2::new(UTM_E, UTM_N + 60.0),
+        ],
+        holes: Vec::new(),
+    };
+    let feat = BoundaryFeature {
+        id: 1,
+        label: "BLK_1".to_string(),
+        source_layer: "BND".to_string(),
+        aabb: poly.aabb().unwrap(),
+        area_2d: poly.area_2d(),
+        polygon: poly,
+        exterior_z: Vec::new(),
+        holes_z: Vec::new(),
+    };
+    let bnd_id = state
+        .add_boundary_features("PitCad", vec![feat], None)
+        .unwrap();
+
+    let world_target = |s: &AppState| {
+        (
+            s.camera.project_origin[0] + s.camera.target_rtc.x,
+            s.camera.project_origin[1] + s.camera.target_rtc.y,
+        )
+    };
+
+    // Zoom to single CAD layer -> camera target centers on CAD layer bounds [UTM_E..+40, UTM_N..+60].
+    let fitted_cad = state
+        .fit_camera_to_tree_items(&[SelectedTreeItem::CadLayer(bnd_id.clone())], 16.0 / 9.0)
+        .unwrap();
+    assert!(fitted_cad);
+    let (tx, ty) = world_target(&state);
+    assert!((tx - (UTM_E + 20.0)).abs() < 1e-6);
+    assert!((ty - (UTM_N + 30.0)).abs() < 1e-6);
+
+    // Zoom to single Surface -> camera target centers on surface bounds [UTM_E+500..+600, UTM_N+500..+600].
+    let fitted_surf = state
+        .fit_camera_to_tree_items(&[SelectedTreeItem::Surface(surf_id.clone())], 16.0 / 9.0)
+        .unwrap();
+    assert!(fitted_surf);
+    let (tx, ty) = world_target(&state);
+    assert!((tx - (UTM_E + 550.0)).abs() < 1e-6);
+    assert!((ty - (UTM_N + 550.0)).abs() < 1e-6);
+
+    // Zoom to union of both -> camera target centers on [UTM_E..+600, UTM_N..+600].
+    let fitted_both = state
+        .fit_camera_to_tree_items(
+            &[
+                SelectedTreeItem::CadLayer(bnd_id),
+                SelectedTreeItem::Surface(surf_id),
+            ],
+            16.0 / 9.0,
+        )
+        .unwrap();
+    assert!(fitted_both);
+    let (tx, ty) = world_target(&state);
+    assert!((tx - (UTM_E + 300.0)).abs() < 1e-6);
+    assert!((ty - (UTM_N + 300.0)).abs() < 1e-6);
+
+    // Unknown item returns Ok(false) without panicking.
+    let fitted_missing = state
+        .fit_camera_to_tree_items(
+            &[SelectedTreeItem::Surface("nonexistent".to_string())],
+            16.0 / 9.0,
+        )
+        .unwrap();
+    assert!(!fitted_missing);
 }

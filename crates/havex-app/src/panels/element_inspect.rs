@@ -1,8 +1,11 @@
 use crate::state::{
-    AppState, ElementDetailsTab, ElementStatsTab, InspectedElement, InspectedElementKind,
+    is_reserved_metadata_key, AppState, ElementDetailsMetadataDraft, ElementDetailsTab,
+    ElementStatsTab, InspectedElement, InspectedElementKind,
 };
 use crate::theme;
 use egui::{Color32, CornerRadius, Margin, RichText, Stroke, Vec2 as EguiVec2};
+use havex_io::EntityMetadata;
+use std::collections::BTreeMap;
 
 /// Render floating `Element Details` and `Element Statistics` windows when open.
 pub fn show_element_inspect_dialogs(ctx: &egui::Context, state: &mut AppState) {
@@ -38,12 +41,27 @@ pub fn show_element_inspect_dialogs(ctx: &egui::Context, state: &mut AppState) {
         );
 
         let mut close_clicked = false;
+        let can_edit_metadata = el.kind != InspectedElementKind::TinTriangle
+            && state.active_edit_layer_id() == Some(el.layer_id.as_str());
+        let live_metadata = state.entity_metadata_for(&el.layer_id, el.element_id);
+        let live_annotation = if matches!(
+            el.kind,
+            InspectedElementKind::Line | InspectedElementKind::Polygon
+        ) {
+            state.live_element_annotation(&el.layer_id, el.element_id)
+        } else {
+            None
+        };
+        let mut commit_metadata: Option<Option<EntityMetadata>> = None;
+        let mut reset_metadata_draft = false;
+        let mut commit_annotation: Option<Option<havex_domain::ElementAnnotation>> = None;
+
         window
             .resizable(true)
             .default_width(500.0)
-            .default_height(430.0)
+            .default_height(460.0)
             .min_width(456.0)
-            .min_height(300.0)
+            .min_height(320.0)
             .show(ctx, |ui| {
                 show_general_header(ui, &el, false);
                 ui.add_space(6.0);
@@ -68,7 +86,19 @@ pub fn show_element_inspect_dialogs(ctx: &egui::Context, state: &mut AppState) {
                     egui::Layout::top_down(egui::Align::LEFT),
                     |ui| match state.element_inspect.details_tab {
                         ElementDetailsTab::Vertices => show_vertices_tab(ui, &el),
-                        ElementDetailsTab::Attributes => show_attributes_tab(ui, &el),
+                        ElementDetailsTab::Attributes => {
+                            show_attributes_tab(
+                                ui,
+                                &el,
+                                live_metadata.as_ref(),
+                                live_annotation.as_ref(),
+                                can_edit_metadata,
+                                &mut state.selection.details_metadata_draft,
+                                &mut commit_metadata,
+                                &mut reset_metadata_draft,
+                                &mut commit_annotation,
+                            );
+                        }
                     },
                 );
 
@@ -97,6 +127,29 @@ pub fn show_element_inspect_dialogs(ctx: &egui::Context, state: &mut AppState) {
                     });
                 });
             });
+
+        if let Some(next_ann) = commit_annotation {
+            if let Err(err) =
+                state.set_single_element_annotation(&el.layer_id, el.element_id, next_ann)
+            {
+                state.last_error = Some(err.to_string());
+            }
+        }
+        if let Some(next_meta) = commit_metadata {
+            match state.set_single_element_metadata(&el.layer_id, el.kind, el.element_id, next_meta)
+            {
+                Ok(_) => {
+                    state.selection.details_metadata_draft.dirty = false;
+                    state.selection.details_metadata_draft.error = None;
+                }
+                Err(err) => {
+                    state.selection.details_metadata_draft.error = Some(err.to_string());
+                }
+            }
+        } else if reset_metadata_draft {
+            state.selection.details_metadata_draft.dirty = false;
+            state.selection.details_metadata_draft.error = None;
+        }
 
         if close_clicked {
             open = false;
@@ -374,7 +427,65 @@ fn show_vertices_tab(ui: &mut egui::Ui, el: &InspectedElement) {
         });
 }
 
-fn show_attributes_tab(ui: &mut egui::Ui, el: &InspectedElement) {
+fn sync_details_metadata_draft(
+    draft: &mut ElementDetailsMetadataDraft,
+    el: &InspectedElement,
+    live: Option<&EntityMetadata>,
+) {
+    let target = Some((el.layer_id.clone(), el.element_id));
+    if draft.target != target || !draft.dirty {
+        draft.target = target;
+        draft.name = live.and_then(|m| m.name.clone()).unwrap_or_default();
+        draft.group = live.and_then(|m| m.group.clone()).unwrap_or_default();
+        draft.custom = live
+            .map(|m| {
+                m.custom
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        draft.new_custom_key.clear();
+        draft.new_custom_value.clear();
+        draft.dirty = false;
+        draft.error = None;
+    }
+}
+
+fn build_metadata_from_draft(draft: &ElementDetailsMetadataDraft) -> Option<EntityMetadata> {
+    let mut custom = BTreeMap::new();
+    for (k, v) in &draft.custom {
+        let tk = k.trim();
+        if !tk.is_empty() && !is_reserved_metadata_key(tk) && !v.is_empty() {
+            custom.insert(tk.to_string(), v.clone());
+        }
+    }
+    let meta = EntityMetadata {
+        name: (!draft.name.is_empty()).then(|| draft.name.clone()),
+        group: (!draft.group.is_empty()).then(|| draft.group.clone()),
+        custom,
+    };
+    if meta.is_empty() {
+        None
+    } else {
+        Some(meta)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn show_attributes_tab(
+    ui: &mut egui::Ui,
+    el: &InspectedElement,
+    live_metadata: Option<&EntityMetadata>,
+    live_annotation: Option<&havex_domain::ElementAnnotation>,
+    can_edit_metadata: bool,
+    draft: &mut ElementDetailsMetadataDraft,
+    commit_metadata: &mut Option<Option<EntityMetadata>>,
+    reset_metadata_draft: &mut bool,
+    commit_annotation: &mut Option<Option<havex_domain::ElementAnnotation>>,
+) {
+    sync_details_metadata_draft(draft, el, live_metadata);
+
     egui::ScrollArea::vertical()
         .id_salt("havex_element_details_attrs_scroll")
         .auto_shrink([false, false])
@@ -478,6 +589,301 @@ fn show_attributes_tab(ui: &mut egui::Ui, el: &InspectedElement) {
                                 ui.end_row();
                             }
                         });
+                });
+            }
+
+            if el.kind != InspectedElementKind::TinTriangle {
+                ui.add_space(6.0);
+                if matches!(
+                    el.kind,
+                    InspectedElementKind::Line | InspectedElementKind::Polygon
+                ) {
+                    section_card(ui, "Element Annotation", |ui| {
+                        let mut enabled = live_annotation.is_some();
+                        if ui
+                            .checkbox(
+                                &mut enabled,
+                                "Show annotation (with Graphics > Annotations)",
+                            )
+                            .changed()
+                        {
+                            if enabled {
+                                let default_z = el
+                                    .vertices
+                                    .first()
+                                    .map(|v| {
+                                        let s = format!("{:.3}", v.z);
+                                        s.trim_end_matches('0').trim_end_matches('.').to_string()
+                                    })
+                                    .unwrap_or_else(|| "0".to_string());
+                                *commit_annotation = Some(Some(havex_domain::ElementAnnotation {
+                                    text: default_z,
+                                    ..Default::default()
+                                }));
+                            } else {
+                                *commit_annotation = Some(None);
+                            }
+                        }
+
+                        if let Some(cur) = live_annotation {
+                            let mut next = cur.clone();
+                            let mut changed = false;
+                            egui::Grid::new("havex_elem_attr_ann_grid")
+                                .num_columns(2)
+                                .spacing([12.0, 4.0])
+                                .show(ui, |ui| {
+                                    ui.label(RichText::new("Label").color(theme::TEXT_SECONDARY));
+                                    if ui
+                                        .add(
+                                            egui::TextEdit::singleline(&mut next.text)
+                                                .desired_width(180.0),
+                                        )
+                                        .changed()
+                                    {
+                                        changed = true;
+                                    }
+                                    ui.end_row();
+
+                                    ui.label(
+                                        RichText::new("Placement").color(theme::TEXT_SECONDARY),
+                                    );
+                                    ui.horizontal(|ui| {
+                                        for p in havex_domain::AnnotationPlacement::ALL {
+                                            if ui
+                                                .selectable_label(
+                                                    next.placement == p,
+                                                    p.display_label(),
+                                                )
+                                                .clicked()
+                                            {
+                                                next.placement = p;
+                                                next.offset = p.default_offset();
+                                                changed = true;
+                                            }
+                                        }
+                                    });
+                                    ui.end_row();
+
+                                    ui.label(RichText::new("Offset").color(theme::TEXT_SECONDARY));
+                                    if ui
+                                        .add(
+                                            egui::DragValue::new(&mut next.offset)
+                                                .speed(0.1)
+                                                .range(-5.0..=5.0),
+                                        )
+                                        .changed()
+                                    {
+                                        changed = true;
+                                    }
+                                    ui.end_row();
+
+                                    ui.label(
+                                        RichText::new("Spacing (m)").color(theme::TEXT_SECONDARY),
+                                    );
+                                    if ui
+                                        .add(
+                                            egui::DragValue::new(&mut next.spacing_m)
+                                                .speed(5.0)
+                                                .range(0.0..=10_000.0)
+                                                .suffix(" m"),
+                                        )
+                                        .changed()
+                                    {
+                                        changed = true;
+                                    }
+                                    ui.end_row();
+
+                                    ui.label(
+                                        RichText::new("Font Size").color(theme::TEXT_SECONDARY),
+                                    );
+                                    if ui
+                                        .add(
+                                            egui::DragValue::new(&mut next.font_size)
+                                                .speed(0.5)
+                                                .range(6.0..=36.0)
+                                                .suffix(" pt"),
+                                        )
+                                        .changed()
+                                    {
+                                        changed = true;
+                                    }
+                                    ui.end_row();
+
+                                    ui.label("");
+                                    if ui
+                                        .checkbox(&mut next.orient_along_line, "Orient along line")
+                                        .changed()
+                                    {
+                                        changed = true;
+                                    }
+                                    ui.end_row();
+                                });
+                            if changed {
+                                *commit_annotation = Some(Some(next));
+                            }
+                        }
+                    });
+                    ui.add_space(6.0);
+                }
+                section_card(ui, "Metadata", |ui| {
+                    if can_edit_metadata {
+                        egui::Grid::new("havex_elem_attr_meta_edit_grid")
+                            .num_columns(2)
+                            .spacing([12.0, 4.0])
+                            .show(ui, |ui| {
+                                ui.label(RichText::new("Name").color(theme::TEXT_SECONDARY));
+                                if ui
+                                    .add(
+                                        egui::TextEdit::singleline(&mut draft.name)
+                                            .desired_width(240.0),
+                                    )
+                                    .changed()
+                                {
+                                    draft.dirty = true;
+                                }
+                                ui.end_row();
+
+                                ui.label(RichText::new("Group").color(theme::TEXT_SECONDARY));
+                                if ui
+                                    .add(
+                                        egui::TextEdit::singleline(&mut draft.group)
+                                            .desired_width(240.0),
+                                    )
+                                    .changed()
+                                {
+                                    draft.dirty = true;
+                                }
+                                ui.end_row();
+                            });
+
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new("Custom Metadata")
+                                .font(theme::font_ui_medium(theme::SIZE_MICRO))
+                                .color(theme::TEXT_SECONDARY),
+                        );
+
+                        let mut remove_idx: Option<usize> = None;
+                        for (idx, (k, v)) in draft.custom.iter_mut().enumerate() {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(k.as_str())
+                                        .font(theme::font_mono(theme::SIZE_MICRO))
+                                        .color(theme::TEXT_PRIMARY),
+                                );
+                                if ui
+                                    .add(
+                                        egui::TextEdit::singleline(v)
+                                            .id_salt(("havex_meta_val", idx))
+                                            .desired_width(170.0),
+                                    )
+                                    .changed()
+                                {
+                                    draft.dirty = true;
+                                }
+                                if ui.small_button("×").on_hover_text("Remove tag").clicked() {
+                                    remove_idx = Some(idx);
+                                }
+                            });
+                        }
+                        if let Some(idx) = remove_idx {
+                            draft.custom.remove(idx);
+                            draft.dirty = true;
+                        }
+
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut draft.new_custom_key)
+                                    .desired_width(110.0)
+                                    .hint_text("Key"),
+                            );
+                            ui.add(
+                                egui::TextEdit::singleline(&mut draft.new_custom_value)
+                                    .desired_width(130.0)
+                                    .hint_text("Value"),
+                            );
+                            let can_add = !draft.new_custom_key.trim().is_empty()
+                                && !is_reserved_metadata_key(&draft.new_custom_key)
+                                && !draft.new_custom_value.is_empty();
+                            if ui
+                                .add_enabled(can_add, egui::Button::new("Add").small())
+                                .clicked()
+                            {
+                                let key = draft.new_custom_key.trim().to_string();
+                                let val = draft.new_custom_value.clone();
+                                if let Some((_, existing_val)) = draft
+                                    .custom
+                                    .iter_mut()
+                                    .find(|(k, _)| k.eq_ignore_ascii_case(&key))
+                                {
+                                    *existing_val = val;
+                                } else {
+                                    draft.custom.push((key, val));
+                                }
+                                draft.new_custom_key.clear();
+                                draft.new_custom_value.clear();
+                                draft.dirty = true;
+                            }
+                        });
+
+                        if let Some(ref err) = draft.error {
+                            ui.colored_label(Color32::from_rgb(245, 105, 105), err);
+                        }
+
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_enabled(draft.dirty, egui::Button::new("Apply Metadata"))
+                                .clicked()
+                            {
+                                *commit_metadata = Some(build_metadata_from_draft(draft));
+                            }
+                            if ui
+                                .add_enabled(draft.dirty, egui::Button::new("Reset"))
+                                .clicked()
+                            {
+                                *reset_metadata_draft = true;
+                            }
+                        });
+                    } else {
+                        egui::Grid::new("havex_elem_attr_meta_ro_grid")
+                            .num_columns(2)
+                            .spacing([14.0, 4.0])
+                            .show(ui, |ui| {
+                                ui.label(RichText::new("Name").color(theme::TEXT_SECONDARY));
+                                ui.label(
+                                    live_metadata
+                                        .and_then(|m| m.name.as_deref())
+                                        .filter(|s| !s.is_empty())
+                                        .unwrap_or("-"),
+                                );
+                                ui.end_row();
+
+                                ui.label(RichText::new("Group").color(theme::TEXT_SECONDARY));
+                                ui.label(
+                                    live_metadata
+                                        .and_then(|m| m.group.as_deref())
+                                        .filter(|s| !s.is_empty())
+                                        .unwrap_or("-"),
+                                );
+                                ui.end_row();
+
+                                if let Some(meta) = live_metadata {
+                                    for (k, v) in &meta.custom {
+                                        ui.label(
+                                            RichText::new(k.as_str()).color(theme::TEXT_SECONDARY),
+                                        );
+                                        ui.label(v.as_str());
+                                        ui.end_row();
+                                    }
+                                }
+                            });
+                        ui.add_space(4.0);
+                        ui.small(
+                            RichText::new("Start Edit Session on this layer to edit metadata.")
+                                .color(theme::TEXT_MUTED),
+                        );
+                    }
                 });
             }
         });

@@ -468,6 +468,7 @@ impl AppState {
         self.project_crs = bundle.project.crs.clone();
         self.project_origin = bundle.project.project_origin;
         self.project_settings = bundle.project.settings.sanitized();
+        self.sync_draw_attributes_from_project_defaults();
         self.camera.projection = match self.project_settings.viewport_projection {
             ViewportProjection::Perspective => ProjectionMode::Perspective,
             ViewportProjection::Orthographic => ProjectionMode::Orthographic,

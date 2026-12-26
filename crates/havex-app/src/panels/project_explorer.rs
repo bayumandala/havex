@@ -29,6 +29,7 @@ pub struct ProjectExplorerAction {
     pub restore_trash_id: Option<String>,
     pub purge_trash_id: Option<String>,
     pub empty_trash: bool,
+    pub manage_metadata_layer_id: Option<String>,
 }
 
 fn trash_kind_label_and_color(kind: TrashItemKind) -> (&'static str, Color32) {
@@ -312,6 +313,14 @@ pub fn show_project_explorer(ui: &mut egui::Ui, state: &mut AppState) -> Project
                     ui.weak("No files match the current filter.");
                 });
         } else {
+            let active_edit_hvxgrp: Option<(String, PathBuf)> =
+                state.active_edit_layer_id().and_then(|lid| {
+                    let layer = state.boundaries.iter().find(|b| b.id == lid)?;
+                    let src = layer.source_path.clone()?;
+                    Some((lid.to_string(), src))
+                });
+            let project_mode = state.project_mode;
+
             egui::ScrollArea::both()
                 .id_salt("project_explorer_tree_scroll")
                 .min_scrolled_height(scroll_h)
@@ -391,11 +400,26 @@ pub fn show_project_explorer(ui: &mut egui::Ui, state: &mut AppState) -> Project
                                         action.open_file = Some(full_path.clone());
                                     }
                                     let is_native_project_dgn =
-                                        state.project_mode == ProjectMode::Native
+                                        project_mode == ProjectMode::Native
                                             && full_path
                                                 .extension()
                                                 .and_then(|e| e.to_str())
                                                 .is_some_and(|e| e.eq_ignore_ascii_case("dgn"));
+                                    let is_hvxgrp_file = full_path
+                                        .extension()
+                                        .and_then(|e| e.to_str())
+                                        .is_some_and(|e| e.eq_ignore_ascii_case("hvxgrp"));
+                                    let active_edit_in_this_hvxgrp = if is_hvxgrp_file {
+                                        active_edit_hvxgrp.as_ref().and_then(|(lid, src)| {
+                                            if src == &full_path {
+                                                Some(lid.clone())
+                                            } else {
+                                                None
+                                            }
+                                        })
+                                    } else {
+                                        None
+                                    };
                                     resp.context_menu(|ui| {
                                         if ui
                                             .add_enabled(
@@ -406,6 +430,25 @@ pub fn show_project_explorer(ui: &mut egui::Ui, state: &mut AppState) -> Project
                                         {
                                             action.open_file = Some(full_path.clone());
                                             ui.close();
+                                        }
+                                        if is_hvxgrp_file {
+                                            ui.separator();
+                                            let can_manage =
+                                                !busy && active_edit_in_this_hvxgrp.is_some();
+                                            if ui
+                                                .add_enabled(
+                                                    can_manage,
+                                                    egui::Button::new("Manage Metadata..."),
+                                                )
+                                                .on_disabled_hover_text(
+                                                    "Start an Edit Session on a layer in this .hvxgrp to manage metadata",
+                                                )
+                                                .clicked()
+                                            {
+                                                action.manage_metadata_layer_id =
+                                                    active_edit_in_this_hvxgrp.clone();
+                                                ui.close();
+                                            }
                                         }
                                         if is_native_project_dgn {
                                             ui.separator();

@@ -78,6 +78,8 @@ fn make_rich_cad_raw(layer_name: &str, base_z: f64) -> RawImportData {
         linetype_name: Some("Solid".to_string()),
         linetype: Some(LineTypePattern::Solid),
         linetype_scale: None,
+        fill_pattern: None,
+        annotation: None,
     }));
 
     raw.strings.polylines.push(Polyline3D {
@@ -519,18 +521,18 @@ fn t5_undo_redo_survives_save_edits_save_project_and_stop_start_edit() {
     state.edit_points_update_drag(moved_v0).unwrap();
     assert!(state.edit_points_commit_drag().unwrap());
 
-    // 1. Save Edits — stack survives, session stays open.
+    // 1. Save Edits â€” stack survives, session stays open.
     state.save_active_edit_layer().unwrap();
     assert!(state.is_edit_session_active());
     assert!(!state.is_layer_edit_dirty(&id_a));
     assert!(state.edit_can_undo());
 
-    // 2. Save Project — stack survives.
+    // 2. Save Project â€” stack survives.
     state.save_project_with_edits(project_dir.clone()).unwrap();
     poll_until_idle(&mut state);
     assert!(state.edit_can_undo());
 
-    // 3. Stop Edit -> Start Edit again on the same layer — stack is restored (DEC-020).
+    // 3. Stop Edit -> Start Edit again on the same layer â€” stack is restored (DEC-020).
     state.stop_edit_session().unwrap();
     assert!(!state.is_edit_session_active());
     state.start_edit_session(&id_a).unwrap();
@@ -1026,6 +1028,112 @@ fn t10_targeted_refresh_invalidates_only_modified_layer() {
     assert_eq!(b_entry_after.cpu_geom.segments.as_ptr(), b_ptr_before);
     assert_eq!(b_entry_after.cpu_geom.segments.len(), b_len_before);
     assert!(state.analyse.has_cached_snap_index(&id_b));
+
+    cleanup(&project_dir);
+}
+
+#[test]
+fn t11_create_empty_cad_layer_in_group_persists_and_is_editable() {
+    let (project_dir, hvxgrp_path, mut state, _id_a, _id_b) =
+        setup_project_with_two_layers("t11_create_empty_layer");
+
+    let group_name = state.boundaries[0].resolved_file_group();
+    assert_eq!(state.next_default_cad_layer_name(&group_name), "New Layer");
+
+    // Create empty layer inside existing `.hvxgrp` group.
+    let new_id = state
+        .create_empty_cad_layer(&group_name, "EMPTY_DRAFT")
+        .unwrap();
+    let new_bnd = state.boundaries.iter().find(|b| b.id == new_id).unwrap();
+    assert_eq!(new_bnd.name, "EMPTY_DRAFT");
+    assert!(new_bnd.visible);
+    assert!(new_bnd.hvxgrp_cold_source.is_some());
+    assert!(new_bnd
+        .raw_data
+        .as_ref()
+        .unwrap()
+        .strings
+        .polylines
+        .is_empty());
+
+    // Persisted into the group's `.hvxgrp` container on disk.
+    let idx = inspect_hvxgrp_file(&hvxgrp_path).unwrap();
+    assert!(idx.layers.iter().any(|l| l.name == "EMPTY_DRAFT"));
+
+    // Duplicate name in same group is rejected.
+    assert!(state
+        .create_empty_cad_layer(&group_name, "empty_draft")
+        .is_err());
+
+    // Newly created empty layer can enter an edit session immediately.
+    state.start_edit_session(&new_id).unwrap();
+    assert_eq!(state.active_edit_layer_id(), Some(new_id.as_str()));
+    assert_eq!(
+        state.active_edit_group_name().as_deref(),
+        Some(group_name.as_str())
+    );
+
+    // Also works on a brand-new empty CAD group in a Native project.
+    let fresh_group = state.create_cad_group("brand_new_grp").unwrap();
+    let fresh_layer_id = state
+        .create_empty_cad_layer(&fresh_group, "DRAFT_01")
+        .unwrap();
+    assert!(project_dir
+        .join(PROJECT_GROUP_DIR)
+        .join("brand_new_grp.hvxgrp")
+        .is_file());
+    assert!(state
+        .boundaries
+        .iter()
+        .any(|b| b.id == fresh_layer_id && b.hvxgrp_cold_source.is_some()));
+
+    cleanup(&project_dir);
+}
+
+#[test]
+fn t12_tree_start_and_save_close_edit_session_tracks_active_group() {
+    let (project_dir, hvxgrp_path, mut state, id_a, _id_b) =
+        setup_project_with_two_layers("t12_tree_edit_lifecycle");
+
+    // Simulate a hidden/Cold `.hvxgrp` layer.
+    let group_name = {
+        let bnd = state.boundaries.iter_mut().find(|b| b.id == id_a).unwrap();
+        bnd.visible = false;
+        bnd.raw_data = None;
+        bnd.resolved_file_group()
+    };
+
+    // Right-click -> Start Edit auto-hydrates, makes visible, and activates edit session + active group.
+    state.start_edit_session_from_tree(&id_a).unwrap();
+    assert_eq!(state.active_edit_layer_id(), Some(id_a.as_str()));
+    assert_eq!(
+        state.active_edit_group_name().as_deref(),
+        Some(group_name.as_str())
+    );
+    let bnd_a = state.boundaries.iter().find(|b| b.id == id_a).unwrap();
+    assert!(bnd_a.visible);
+    assert!(bnd_a.raw_data.is_some());
+
+    // Make a dirty edit, then Save & Close Edit.
+    let poly_a0 = first_polyline_id(&state, &id_a);
+    state
+        .edit_points_begin_drag(EditEntityKind::Polyline, poly_a0, 0)
+        .unwrap();
+    state
+        .edit_points_update_drag(Vec3::new(UTM_E + 5.0, UTM_N + 5.0, 105.0))
+        .unwrap();
+    assert!(state.edit_points_commit_drag().unwrap());
+    assert!(state.is_layer_edit_dirty(&id_a));
+
+    state.save_and_close_edit_session().unwrap();
+    assert_eq!(state.active_edit_layer_id(), None);
+    assert_eq!(state.active_edit_group_name(), None);
+    assert!(!state.is_layer_edit_dirty(&id_a));
+
+    // Verify change persisted to `.hvxgrp`.
+    let idx = inspect_hvxgrp_file(&hvxgrp_path).unwrap();
+    let persisted = read_hvxgrp_layer_by_name(&hvxgrp_path, &idx, "LAYER_A").unwrap();
+    assert!((persisted.strings.polylines[0].vertices[0].z - 105.0).abs() < 1e-9);
 
     cleanup(&project_dir);
 }

@@ -1,11 +1,19 @@
 mod analyse;
+pub mod contour_gen;
+mod draw;
 mod edit;
+mod edit_points;
+mod edit_polygons;
+mod edit_segments;
 mod edit_session;
 mod edit_tools;
+mod edit_utilities;
 mod element_inspect;
 mod feedback;
 mod project_io;
+mod selection;
 mod storage_ops;
+mod viewport;
 
 pub use analyse::{
     format_analyse_rows_tsv, AnalyseHoverPreview, AnalyseMeasurementKind,
@@ -14,10 +22,24 @@ pub use analyse::{
     DEFAULT_GRADE_THRESHOLD_PERCENT, DEFAULT_SNAP_RADIUS_PX, MAX_GRADE_THRESHOLD_PERCENT,
     MAX_SNAP_RADIUS_PX, MIN_SNAP_RADIUS_PX,
 };
+pub use draw::{
+    DrawParams, DrawState, DrawTool, HomeEditDialogKind, STANDARD_CAD_COLORS, STANDARD_LINESTYLES,
+    STANDARD_LINEWEIGHTS_MM,
+};
 pub use edit::{
     allocate_next_entity_id, verify_raw_import_invariants, EditChangeSet, EditCommandStack,
     EditEntityKind, EditStackError, EntityChange, EntitySnapshot, DEFAULT_MAX_EDIT_BYTES,
     DEFAULT_MAX_EDIT_STEPS,
+};
+pub use edit_points::{
+    DraftingConstraintField, DraftingConstraintsState, PointsFilterPreview, PointsInsertTarget,
+    PointsMoveTarget, PointsReorderState, PointsToolState, VertexPathPickerState,
+    DEFAULT_COINCIDENCE_TOLERANCE_M, DEFAULT_FILTER_TOLERANCE_M,
+};
+pub use edit_polygons::PolygonsToolState;
+pub use edit_segments::{
+    resolve_segment_path_vertex_indices, SegmentIntersectPhase, SegmentIntersectPick,
+    SegmentIntersectPreviewState, SegmentRotatePhase, SegmentTarget, SegmentsToolState,
 };
 pub(crate) use edit_session::project_world_to_screen;
 pub use edit_session::{
@@ -26,15 +48,31 @@ pub use edit_session::{
     EditTool, PendingDirtyAction,
 };
 pub use edit_tools::{
-    ConnectInputMode, EditSurfaceDispatch, EditToolParams, EditToolPhase, EditToolWorkflowState,
-    RotateInputMode, SubdivideInputMode, EDIT_SURFACE_WORKER_TRIANGLE_THRESHOLD,
+    ConnectInputMode, DrapeTargetMode, EditSurfaceDispatch, EditToolLivePreview, EditToolParams,
+    EditToolPhase, EditToolWorkflowState, ElementOutputMode, RotateInputMode, ScaleInputMode,
+    SourceEntityRef, SubdivideInputMode, EDIT_SURFACE_WORKER_TRIANGLE_THRESHOLD,
+};
+pub use edit_utilities::{
+    EmbayedAutoPreview, EmbayedRepairMode, SetBoundaryApplyMode, SmoothOutputMode, SpikesPreview,
+    UtilitiesToolState,
 };
 pub use element_inspect::{
     ElementDetailsTab, ElementInspectState, ElementStatsTab, HoverElementInfo, InspectedElement,
-    InspectedElementKind, ViewportElementRef, DEFAULT_DUPLICATE_TOL_M, ELEMENT_INSPECT_OVERLAY_ID,
-    MAX_SELECTION_VERTEX_DOTS, VIEWPORT_SELECTION_OVERLAY_ID,
+    InspectedElementKind, SelectionDotKind, ViewportElementRef, DEFAULT_DUPLICATE_TOL_M,
+    ELEMENT_INSPECT_OVERLAY_ID, MAX_SELECTION_VERTEX_DOTS, VIEWPORT_SELECTION_OVERLAY_ID,
 };
 pub use feedback::{FeedbackConsoleState, FeedbackEntry, FeedbackLevel, FEEDBACK_MAX_ENTRIES};
+pub use selection::{
+    element_kind_from_spec_str, element_kind_to_spec_str, element_matches_filter_spec,
+    is_reserved_metadata_key, marker_style_from_spec_str, marker_style_to_spec_str,
+    ElementDetailsMetadataDraft, FindElementsDialogState, LassoPointMode, LassoSettings,
+    ManageMetadataAction, ManageMetadataDialogState, ResolvedCadElementAttrs,
+    SelectSimilarCriteria, SelectionPromotion, SelectionSpecKind, SelectionSpecLoadDialogState,
+    SelectionSpecSaveDialogState, SelectionState, SetMetadataDialogKind, SetMetadataDialogState,
+    VisualOverrideDialogState, HIDDEN_GHOST_COLOR, HIDDEN_GHOST_OVERLAY_ID, HIDDEN_GHOST_POINTS_ID,
+    METADATA_KEY_GROUP, METADATA_KEY_NAME,
+};
+pub use viewport::{CadViewportId, CadViewportState, DEFAULT_CAD_VIEWPORT_ID};
 
 use crate::worker::{
     aggregate_cut_fill_rows, aggregate_multi_seam_rows, aggregate_overdig_rows,
@@ -198,11 +236,22 @@ pub enum InteractionMode {
     PickSurfaceCropBoundary {
         selected: Vec<(String, u32)>,
     },
+    PickContourDomain {
+        inclusive: bool,
+    },
     DrawSectionLine,
     DrawSectionPolyline,
     ZoomWindow,
     EditPoints,
     EditTool,
+    Draw,
+    LassoSelect,
+    PolygonFence,
+    PolygonElementFence,
+    PickVisible,
+    PickHideLayer,
+    PickRemoveLayer,
+    PickFilterElement,
 }
 
 /// Color palette for coal seams in the 2D cross-section painter.
@@ -1606,7 +1655,18 @@ impl BoundaryLayerState {
     }
 
     pub fn annotation_count(&self) -> usize {
-        self.texts.iter().filter(|t| t.is_annotation()).count()
+        let text_anns = self.texts.iter().filter(|t| t.is_annotation()).count();
+        let elem_anns = self
+            .raw_data
+            .as_ref()
+            .map(|r| {
+                r.polyline_styles
+                    .iter()
+                    .filter(|s| s.as_ref().and_then(|st| st.annotation.as_ref()).is_some())
+                    .count()
+            })
+            .unwrap_or(0);
+        text_anns + elem_anns
     }
 
     /// 3D bounding box of all geometry in this CAD layer.
@@ -1698,9 +1758,74 @@ fn compute_raw_data_aabb(raw: &RawImportData) -> Option<Aabb3> {
     union
 }
 
-fn build_cad_layer_lines(bnd: &BoundaryLayerState, origin: [f64; 3]) -> LineGeometry {
+fn build_cad_layer_lines(
+    bnd: &BoundaryLayerState,
+    origin: [f64; 3],
+    hidden: &std::collections::HashSet<ViewportElementRef>,
+    visual_overrides: &std::collections::HashMap<ViewportElementRef, havex_io::CadEntityStyle>,
+) -> LineGeometry {
     let Some(ref raw) = bnd.raw_data else {
-        return build_boundary_lines(&bnd.features, origin, bnd.elevation_z, bnd.color);
+        if hidden.is_empty() && visual_overrides.is_empty() {
+            return build_boundary_lines(&bnd.features, origin, bnd.elevation_z, bnd.color);
+        }
+        let mut geom = LineGeometry::default();
+        let mut has_points = false;
+        let base_dash = bnd.linetype.to_gpu_dash_params(1.0);
+        for (feat_idx, feat) in bnd.features.iter().enumerate() {
+            let id = u64::from(feat.id).max((feat_idx + 1) as u64);
+            let elem_ref = ViewportElementRef {
+                layer_id: bnd.id.clone(),
+                kind: InspectedElementKind::Polygon,
+                element_id: id,
+            };
+            if hidden.contains(&elem_ref) {
+                continue;
+            }
+            let ovr = visual_overrides.get(&elem_ref);
+            let color = ovr.and_then(|o| o.color).unwrap_or(bnd.color);
+            let width_px = ovr
+                .and_then(|o| o.lineweight_mm)
+                .map(lineweight_mm_to_px)
+                .unwrap_or(bnd.line_width_px);
+            let dash_pattern = ovr
+                .and_then(|o| o.linetype.as_ref())
+                .map(|lt| lt.to_gpu_dash_params(1.0))
+                .unwrap_or(base_dash);
+            let style = LineStyle {
+                width_px,
+                dash_pattern,
+            };
+            let ring = &feat.polygon.exterior;
+            if ring.len() < 3 {
+                continue;
+            }
+            let mut cum_dist = 0.0_f64;
+            for s in 0..ring.len() {
+                let a2 = ring[s];
+                let b2 = ring[(s + 1) % ring.len()];
+                let az = feat.exterior_vertex_z(s, bnd.elevation_z);
+                let bz = feat.exterior_vertex_z((s + 1) % ring.len(), bnd.elevation_z);
+                let a = Vec3::new(a2.x, a2.y, az);
+                let b = Vec3::new(b2.x, b2.y, bz);
+                if !a.is_finite() || !b.is_finite() {
+                    continue;
+                }
+                let d0 = cum_dist as f32;
+                cum_dist += a.distance_3d(b);
+                let d1 = cum_dist as f32;
+                geom.push_world_segment_styled(
+                    [a.x, a.y, a.z],
+                    [b.x, b.y, b.z],
+                    origin,
+                    color,
+                    style,
+                    d0,
+                    d1,
+                    &mut has_points,
+                );
+            }
+        }
+        return geom;
     };
 
     let mut geom = LineGeometry::default();
@@ -1737,6 +1862,37 @@ fn build_cad_layer_lines(bnd: &BoundaryLayerState, origin: [f64; 3]) -> LineGeom
         if poly.vertices.len() < 2 {
             continue;
         }
+        let elem_ref = if !hidden.is_empty() || !visual_overrides.is_empty() {
+            let id = raw
+                .entity_ids
+                .polyline_ids
+                .get(poly_idx)
+                .copied()
+                .filter(|&v| v > 0)
+                .unwrap_or((poly_idx + 1) as u64);
+            let is_closed = poly.closed
+                || (poly.vertices.len() >= 4
+                    && poly.vertices[0].distance_3d(poly.vertices[poly.vertices.len() - 1])
+                        <= 1e-9);
+            let kind = if is_closed {
+                InspectedElementKind::Polygon
+            } else {
+                InspectedElementKind::Line
+            };
+            Some(ViewportElementRef {
+                layer_id: bnd.id.clone(),
+                kind,
+                element_id: id,
+            })
+        } else {
+            None
+        };
+        if let Some(ref er) = elem_ref {
+            if hidden.contains(er) {
+                continue;
+            }
+        }
+        let ovr = elem_ref.as_ref().and_then(|er| visual_overrides.get(er));
         let ent = if bnd.use_entity_styles {
             raw.polyline_styles
                 .get(poly_idx)
@@ -1744,16 +1900,24 @@ fn build_cad_layer_lines(bnd: &BoundaryLayerState, origin: [f64; 3]) -> LineGeom
         } else {
             None
         };
-        let color = ent.and_then(|e| e.color).unwrap_or(bnd.color);
-        let width_px = ent
-            .and_then(|e| e.lineweight_mm)
+        let color = ovr
+            .and_then(|o| o.color)
+            .or_else(|| ent.and_then(|e| e.color))
+            .unwrap_or(bnd.color);
+        let width_px = ovr
+            .and_then(|o| o.lineweight_mm)
+            .or_else(|| ent.and_then(|e| e.lineweight_mm))
             .map(lineweight_mm_to_px)
             .unwrap_or(bnd.line_width_px);
         let scale = ent.and_then(|e| e.linetype_scale).unwrap_or(1.0);
-        let dash_pattern = ent.and_then(|e| e.linetype.as_ref()).map_or_else(
-            || bnd.linetype.to_gpu_dash_params(scale),
-            |lt| lt.to_gpu_dash_params(scale),
-        );
+        let dash_pattern = ovr
+            .and_then(|o| o.linetype.as_ref())
+            .map(|lt| lt.to_gpu_dash_params(scale))
+            .or_else(|| {
+                ent.and_then(|e| e.linetype.as_ref())
+                    .map(|lt| lt.to_gpu_dash_params(scale))
+            })
+            .unwrap_or_else(|| bnd.linetype.to_gpu_dash_params(scale));
         let style = LineStyle {
             width_px,
             dash_pattern,
@@ -1824,14 +1988,19 @@ fn build_cad_layer_lines(bnd: &BoundaryLayerState, origin: [f64; 3]) -> LineGeom
     }
 
     // Fallback to extracted polygons if raw_data had no strings/mesh (points render via PointLayerManager).
-    if geom.is_empty() && !bnd.features.is_empty() {
+    if geom.is_empty() && raw.strings.polylines.is_empty() && !bnd.features.is_empty() {
         return build_boundary_lines(&bnd.features, origin, bnd.elevation_z, bnd.color);
     }
 
     geom
 }
 
-fn build_cad_layer_points(bnd: &BoundaryLayerState, origin: [f64; 3]) -> PointGeometry {
+fn build_cad_layer_points(
+    bnd: &BoundaryLayerState,
+    origin: [f64; 3],
+    hidden: &std::collections::HashSet<ViewportElementRef>,
+    visual_overrides: &std::collections::HashMap<ViewportElementRef, havex_io::CadEntityStyle>,
+) -> PointGeometry {
     let Some(ref raw) = bnd.raw_data else {
         return PointGeometry::default();
     };
@@ -1845,15 +2014,40 @@ fn build_cad_layer_points(bnd: &BoundaryLayerState, origin: [f64; 3]) -> PointGe
     };
     let mut has_points = false;
     for (pt_idx, &pt) in raw.points.points.iter().enumerate() {
-        let pt_color = if bnd.use_entity_styles {
-            raw.point_colors
+        let elem_ref = if !hidden.is_empty() || !visual_overrides.is_empty() {
+            let id = raw
+                .entity_ids
+                .point_ids
                 .get(pt_idx)
                 .copied()
-                .flatten()
-                .unwrap_or(bnd.color)
+                .filter(|&v| v > 0)
+                .unwrap_or((pt_idx + 1) as u64);
+            Some(ViewportElementRef {
+                layer_id: bnd.id.clone(),
+                kind: InspectedElementKind::Point,
+                element_id: id,
+            })
         } else {
-            bnd.color
+            None
         };
+        if let Some(ref er) = elem_ref {
+            if hidden.contains(er) {
+                continue;
+            }
+        }
+        let ovr_color = elem_ref
+            .as_ref()
+            .and_then(|er| visual_overrides.get(er))
+            .and_then(|o| o.color);
+        let pt_color = ovr_color
+            .or_else(|| {
+                if bnd.use_entity_styles {
+                    raw.point_colors.get(pt_idx).copied().flatten()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(bnd.color);
         geom.push_world_point([pt.x, pt.y, pt.z], origin, pt_color, &mut has_points);
     }
     geom
@@ -1869,7 +2063,11 @@ fn boundary_vertex_key(layer_id: &str) -> String {
     format!("cad:{layer_id}")
 }
 
-fn build_cad_layer_vertices(bnd: &BoundaryLayerState, origin: [f64; 3]) -> PointGeometry {
+fn build_cad_layer_vertices(
+    bnd: &BoundaryLayerState,
+    origin: [f64; 3],
+    hidden: &std::collections::HashSet<ViewportElementRef>,
+) -> PointGeometry {
     let mut geom = PointGeometry::default();
     let mut has_points = false;
 
@@ -1877,6 +2075,31 @@ fn build_cad_layer_vertices(bnd: &BoundaryLayerState, origin: [f64; 3]) -> Point
         for (poly_idx, poly) in raw.strings.polylines.iter().enumerate() {
             if poly.vertices.is_empty() {
                 continue;
+            }
+            if !hidden.is_empty() {
+                let id = raw
+                    .entity_ids
+                    .polyline_ids
+                    .get(poly_idx)
+                    .copied()
+                    .filter(|&v| v > 0)
+                    .unwrap_or((poly_idx + 1) as u64);
+                let is_closed = poly.closed
+                    || (poly.vertices.len() >= 4
+                        && poly.vertices[0].distance_3d(poly.vertices[poly.vertices.len() - 1])
+                            <= 1e-9);
+                let kind = if is_closed {
+                    InspectedElementKind::Polygon
+                } else {
+                    InspectedElementKind::Line
+                };
+                if hidden.contains(&ViewportElementRef {
+                    layer_id: bnd.id.clone(),
+                    kind,
+                    element_id: id,
+                }) {
+                    continue;
+                }
             }
             let ent = if bnd.use_entity_styles {
                 raw.polyline_styles
@@ -1981,6 +2204,9 @@ pub enum GroupDialogMode {
         domain: GroupDomain,
         old_name: String,
     },
+    CreateLayer {
+        group_name: String,
+    },
 }
 
 /// Modal state for creating or renaming a group in the Layer Tree.
@@ -2045,6 +2271,22 @@ pub enum BuildSurfaceCropMode {
     PickedInViewport,
 }
 
+/// Inclusion role for a manually picked crop polygon in the Build TIN dialog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CropPolygonRole {
+    #[default]
+    Inclusive,
+    Exclusive,
+}
+
+/// A manually picked crop polygon in the Build TIN dialog with its inclusion/exclusion role.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PickedCropPolygon {
+    pub layer_id: String,
+    pub feature_id: u32,
+    pub role: CropPolygonRole,
+}
+
 /// Modal state for baking a TIN surface (from a CAD layer or external file) into a `.hvxsfc` surface group.
 #[derive(Debug, Clone)]
 pub struct BuildTinDialogState {
@@ -2064,7 +2306,7 @@ pub struct BuildTinDialogState {
     pub crop_boundary_layer_id: Option<String>,
     /// `None` = all polygons in the selected boundary layer; `Some(fid)` = specific polygon feature.
     pub crop_feature_id: Option<u32>,
-    pub crop_picked_polygons: Vec<(String, u32)>,
+    pub crop_picked_polygons: Vec<PickedCropPolygon>,
     pub preview_enabled: bool,
     pub preview_wireframe: bool,
     pub error: Option<String>,
@@ -2096,7 +2338,7 @@ struct BuildTinPreviewKey {
     crop_mode: BuildSurfaceCropMode,
     crop_boundary_layer_id: Option<String>,
     crop_feature_id: Option<u32>,
-    crop_picked_polygons: Vec<(String, u32)>,
+    crop_picked_polygons: Vec<PickedCropPolygon>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2115,7 +2357,11 @@ impl BuildTinPreviewKey {
             crop_mode: self.crop_mode,
             crop_boundary_layer_id: self.crop_boundary_layer_id.clone(),
             crop_feature_id: self.crop_feature_id,
-            crop_picked_polygons: self.crop_picked_polygons.clone(),
+            crop_picked_polygons: self
+                .crop_picked_polygons
+                .iter()
+                .map(|p| (p.layer_id.clone(), p.feature_id))
+                .collect(),
         }
     }
 
@@ -2438,6 +2684,8 @@ pub struct AppState {
     pub show_pivot_axis: bool,
     /// Global master toggle for displaying DXF annotations (`TextKind::Annotation`) in the 3D viewport.
     pub show_annotations: bool,
+    /// Non-modal floating `Home › Graphics › Contour` dialog state.
+    pub contour_gen: contour_gen::ContourDialogState,
     /// Global toggle (`V` shortcut) to highlight vertices on all visible viewport elements.
     pub show_vertices: bool,
     pub is_orbiting: bool,
@@ -2453,8 +2701,10 @@ pub struct AppState {
     pub measure_end: Option<Vec3>,
     pub measure_result: Option<Measure3DResult>,
     pub analyse: AnalyseState,
+    pub draw: DrawState,
     pub edit: EditSessionState,
     pub element_inspect: ElementInspectState,
+    pub selection: SelectionState,
     pub feedback: FeedbackConsoleState,
     pub section: SectionUiState,
     pub batch_section: BatchSectionUiState,
@@ -2506,6 +2756,11 @@ pub struct AppState {
     pub ribbon_collapsed: bool,
     /// Draft name input inside the `Bookmarks` dropdown for saving the current camera view.
     pub bookmark_name_draft: String,
+    /// Open 3D CAD viewport tabs (`Home › New › CAD`), each with independent camera & layer visibility.
+    pub viewports: Vec<CadViewportState>,
+    /// Currently active CAD viewport tab ID (`None` when all CAD tabs are closed).
+    pub active_viewport_id: Option<CadViewportId>,
+    next_viewport_id: CadViewportId,
     next_layer_seq: u64,
     next_color_idx: usize,
 }
@@ -2546,7 +2801,7 @@ impl AppState {
             project_explorer_search: String::new(),
             selected_workspace_path: None,
             loaded_file_fingerprints: BTreeMap::new(),
-            camera,
+            camera: camera.clone(),
             surfaces: Vec::new(),
             boundaries: Vec::new(),
             cad_groups: Vec::new(),
@@ -2564,6 +2819,7 @@ impl AppState {
             pivot_world: None,
             show_pivot_axis: false,
             show_annotations: false,
+            contour_gen: contour_gen::ContourDialogState::default(),
             show_vertices: false,
             is_orbiting: false,
             zoom_window_start: None,
@@ -2575,8 +2831,10 @@ impl AppState {
             measure_end: None,
             measure_result: None,
             analyse: AnalyseState::default(),
+            draw: DrawState::default(),
             edit: EditSessionState::default(),
             element_inspect: ElementInspectState::default(),
+            selection: SelectionState::default(),
             feedback: FeedbackConsoleState::new(
                 "Ready — Import DXF, DGN, CSV, .dat, or Open project folder.".to_string(),
             ),
@@ -2624,6 +2882,13 @@ impl AppState {
             active_ribbon_tab: RibbonTab::Home,
             ribbon_collapsed: false,
             bookmark_name_draft: String::new(),
+            viewports: vec![CadViewportState::new(
+                DEFAULT_CAD_VIEWPORT_ID,
+                "CAD 1",
+                camera.clone(),
+            )],
+            active_viewport_id: Some(DEFAULT_CAD_VIEWPORT_ID),
+            next_viewport_id: DEFAULT_CAD_VIEWPORT_ID + 1,
             next_layer_seq: 1,
             next_color_idx: 0,
         }
@@ -4343,7 +4608,7 @@ impl AppState {
             return;
         }
 
-        let crop_polygons = match self.collect_dialog_crop_polygons(dialog) {
+        let (crop_polygons, exclude_polygons) = match self.collect_dialog_crop_polygons(dialog) {
             Ok(polys) => polys,
             Err(err) => {
                 self.build_tin_preview.generation =
@@ -4396,7 +4661,12 @@ impl AppState {
                 Some(b) => (b, None, None),
                 None => match source_payload {
                     Some(src) => {
-                        match build_base_tin_from_source(src, &surface_name, &crop_polygons) {
+                        let all_crop: Vec<havex_geom::BoundaryPolygon> = crop_polygons
+                            .iter()
+                            .chain(exclude_polygons.iter())
+                            .cloned()
+                            .collect();
+                        match build_base_tin_from_source(src, &surface_name, &all_crop) {
                             Ok(tin) => {
                                 let arc = Arc::new(tin);
                                 (Arc::clone(&arc), Some(arc), Some(crop_cache_key))
@@ -4426,6 +4696,7 @@ impl AppState {
                 trim_preserve,
                 trim_boundary_only,
                 &crop_polygons,
+                &exclude_polygons,
                 None,
             )
             .map_err(|e| match e {
@@ -4626,7 +4897,7 @@ impl AppState {
             return Err(AppError::InvalidParameter(msg));
         }
 
-        let crop_polygons = match self.collect_dialog_crop_polygons(&dialog) {
+        let (crop_polygons, exclude_polygons) = match self.collect_dialog_crop_polygons(&dialog) {
             Ok(polys) => polys,
             Err(err) => {
                 self.hide_build_tin_preview_layers();
@@ -4635,12 +4906,17 @@ impl AppState {
             }
         };
 
+        let all_crop: Vec<havex_geom::BoundaryPolygon> = crop_polygons
+            .iter()
+            .chain(exclude_polygons.iter())
+            .cloned()
+            .collect();
         let base_arc = if self.build_tin_preview.base_crop_key.as_ref() == Some(&crop_cache_key) {
             if let Some(b) = self.build_tin_preview.base_tin.clone() {
                 b
             } else {
                 let src = self.collect_dialog_source_payload(&dialog.source)?;
-                let tin = build_base_tin_from_source(src, &dialog.surface_name, &crop_polygons)
+                let tin = build_base_tin_from_source(src, &dialog.surface_name, &all_crop)
                     .map_err(AppError::InvalidParameter)?;
                 let arc = Arc::new(tin);
                 self.build_tin_preview.base_triangle_count = arc.triangles.len();
@@ -4650,7 +4926,7 @@ impl AppState {
             }
         } else {
             let src = self.collect_dialog_source_payload(&dialog.source)?;
-            let tin = build_base_tin_from_source(src, &dialog.surface_name, &crop_polygons)
+            let tin = build_base_tin_from_source(src, &dialog.surface_name, &all_crop)
                 .map_err(AppError::InvalidParameter)?;
             let arc = Arc::new(tin);
             self.build_tin_preview.base_triangle_count = arc.triangles.len();
@@ -4666,6 +4942,7 @@ impl AppState {
             dialog.trim_preserve_breaklines,
             dialog.trim_boundary_only,
             &crop_polygons,
+            &exclude_polygons,
             None,
         )
         .map_err(|e| {
@@ -4698,13 +4975,20 @@ impl AppState {
         Ok(())
     }
 
-    /// Collect the crop boundary polygons selected in `dialog` (hydrating CAD layers if needed).
+    /// Collect `(inclusive, exclusive)` crop boundary polygons selected in `dialog`
+    /// (hydrating CAD layers if needed).
     fn collect_dialog_crop_polygons(
         &mut self,
         dialog: &BuildTinDialogState,
-    ) -> Result<Vec<havex_geom::BoundaryPolygon>, AppError> {
+    ) -> Result<
+        (
+            Vec<havex_geom::BoundaryPolygon>,
+            Vec<havex_geom::BoundaryPolygon>,
+        ),
+        AppError,
+    > {
         if !dialog.crop_enabled {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), Vec::new()));
         }
         match dialog.crop_mode {
             BuildSurfaceCropMode::OwnPolygon => {
@@ -4727,7 +5011,7 @@ impl AppState {
                         bnd.name
                     )));
                 }
-                Ok(polys)
+                Ok((polys, Vec::new()))
             }
             BuildSurfaceCropMode::BoundaryLayer => {
                 let Some(bid) = dialog.crop_boundary_layer_id.as_deref() else {
@@ -4756,7 +5040,7 @@ impl AppState {
                         bnd.name
                     )));
                 }
-                Ok(polys)
+                Ok((polys, Vec::new()))
             }
             BuildSurfaceCropMode::PickedInViewport => {
                 if dialog.crop_picked_polygons.is_empty() {
@@ -4765,22 +5049,31 @@ impl AppState {
                             .to_string(),
                     ));
                 }
-                let mut polys = Vec::with_capacity(dialog.crop_picked_polygons.len());
-                for (bid, fid) in &dialog.crop_picked_polygons {
-                    self.hydrate_cad_layer(bid)?;
-                    if let Some(bnd) = self.boundaries.iter().find(|b| b.id == *bid) {
-                        if let Some(feat) = bnd.features.iter().find(|f| f.id == *fid) {
-                            polys.push(feat.polygon.clone());
+                let mut inclusive = Vec::new();
+                let mut exclusive = Vec::new();
+                for picked in &dialog.crop_picked_polygons {
+                    self.hydrate_cad_layer(&picked.layer_id)?;
+                    if let Some(bnd) = self.boundaries.iter().find(|b| b.id == picked.layer_id) {
+                        if let Some(feat) = bnd.features.iter().find(|f| f.id == picked.feature_id)
+                        {
+                            match picked.role {
+                                CropPolygonRole::Inclusive => {
+                                    inclusive.push(feat.polygon.clone());
+                                }
+                                CropPolygonRole::Exclusive => {
+                                    exclusive.push(feat.polygon.clone());
+                                }
+                            }
                         }
                     }
                 }
-                if polys.is_empty() {
+                if inclusive.is_empty() && exclusive.is_empty() {
                     return Err(AppError::InvalidParameter(
                         "picked crop polygons are no longer available in loaded CAD layers"
                             .to_string(),
                     ));
                 }
-                Ok(polys)
+                Ok((inclusive, exclusive))
             }
         }
     }
@@ -4825,7 +5118,7 @@ impl AppState {
             ));
         }
 
-        let crop_polygons = self.collect_dialog_crop_polygons(&dialog)?;
+        let (crop_polygons, exclude_polygons) = self.collect_dialog_crop_polygons(&dialog)?;
 
         let source_payload = match dialog.source {
             BuildSurfaceDialogSource::CadLayer {
@@ -4874,6 +5167,7 @@ impl AppState {
             trim_preserve_breaklines: dialog.trim_preserve_breaklines,
             trim_boundary_only: dialog.trim_boundary_only,
             crop_polygons,
+            exclude_polygons,
         };
 
         let label = format!("Build Surface '{surface_name}'");
@@ -5263,12 +5557,18 @@ impl AppState {
 
     /// Collect CAD groups (including empty groups) with their member indices in ascending name order.
     pub fn ordered_cad_groups(&self) -> Vec<(String, Vec<usize>)> {
+        if self.active_viewport_id.is_none() {
+            return Vec::new();
+        }
         let mut groups: Vec<(String, Vec<usize>)> = self
             .cad_groups
             .iter()
             .map(|g| (g.clone(), Vec::new()))
             .collect();
         for (idx, bnd) in self.boundaries.iter().enumerate() {
+            if !self.is_boundary_in_active_viewport(&bnd.id) {
+                continue;
+            }
             let gname = bnd.resolved_file_group();
             if let Some((_, indices)) = groups.iter_mut().find(|(g, _)| g == &gname) {
                 indices.push(idx);
@@ -5288,12 +5588,18 @@ impl AppState {
 
     /// Collect Surface groups (including empty groups) with their member indices in ascending name order.
     pub fn ordered_surface_groups(&self) -> Vec<(String, Vec<usize>)> {
+        if self.active_viewport_id.is_none() {
+            return Vec::new();
+        }
         let mut groups: Vec<(String, Vec<usize>)> = self
             .surface_groups
             .iter()
             .map(|g| (g.clone(), Vec::new()))
             .collect();
         for (idx, surf) in self.surfaces.iter().enumerate() {
+            if !self.is_surface_in_active_viewport(&surf.id) {
+                continue;
+            }
             let gname = surf.resolved_group_name();
             if let Some((_, indices)) = groups.iter_mut().find(|(g, _)| g == &gname) {
                 indices.push(idx);
@@ -5355,6 +5661,36 @@ impl AppState {
                 old_name: old_name.clone(),
             },
             input_name: old_name,
+            error: None,
+        });
+    }
+
+    /// Generate the next available default CAD layer name inside `group_name`.
+    pub fn next_default_cad_layer_name(&self, group_name: &str) -> String {
+        let existing: Vec<&str> = self
+            .boundaries
+            .iter()
+            .filter(|b| b.resolved_file_group().eq_ignore_ascii_case(group_name))
+            .map(|b| b.name.as_str())
+            .collect();
+        if !existing.iter().any(|n| n.eq_ignore_ascii_case("New Layer")) {
+            return "New Layer".to_string();
+        }
+        for n in 2..=9999 {
+            let candidate = format!("New Layer {n}");
+            if !existing.iter().any(|e| e.eq_ignore_ascii_case(&candidate)) {
+                return candidate;
+            }
+        }
+        "New Layer".to_string()
+    }
+
+    /// Open the modal dialog to create a new empty CAD layer inside `group_name`.
+    pub fn open_new_cad_layer_dialog(&mut self, group_name: String) {
+        let default_name = self.next_default_cad_layer_name(&group_name);
+        self.group_dialog = Some(GroupDialogState {
+            mode: GroupDialogMode::CreateLayer { group_name },
+            input_name: default_name,
             error: None,
         });
     }
@@ -5683,7 +6019,12 @@ impl AppState {
                 .remove_layer(&boundary_vertex_key(&bnd.id));
             return Ok(());
         }
-        let geom = build_cad_layer_lines(bnd, origin);
+        let geom = build_cad_layer_lines(
+            bnd,
+            origin,
+            &self.selection.hidden_elements,
+            &self.selection.visual_overrides,
+        );
         if geom.is_empty() {
             self.line_manager
                 .remove_overlay(&bnd.id, LineKind::Boundary);
@@ -5691,7 +6032,12 @@ impl AppState {
             self.line_manager
                 .upsert_overlay(bnd.id.clone(), LineKind::Boundary, geom, true);
         }
-        let pt_geom = build_cad_layer_points(bnd, origin);
+        let pt_geom = build_cad_layer_points(
+            bnd,
+            origin,
+            &self.selection.hidden_elements,
+            &self.selection.visual_overrides,
+        );
         if pt_geom.is_empty() {
             self.point_manager.remove_layer(&bnd.id);
         } else {
@@ -5700,7 +6046,7 @@ impl AppState {
         }
         let vkey = boundary_vertex_key(&bnd.id);
         if self.show_vertices && bnd.display_visible {
-            let vtx_geom = build_cad_layer_vertices(bnd, origin);
+            let vtx_geom = build_cad_layer_vertices(bnd, origin, &self.selection.hidden_elements);
             if vtx_geom.is_empty() {
                 self.vertex_manager.remove_layer(&vkey);
             } else {
@@ -5833,6 +6179,7 @@ impl AppState {
             }
         }
         self.display_order.retain(|id| id != &removed.id);
+        self.remove_surface_from_all_viewports(&removed.id);
         self.remove_tree_item_from_selection(&SelectedTreeItem::Surface(removed.id.clone()));
         if self.surfaces.is_empty() && self.boundaries.is_empty() {
             self.reset_empty_scene_state();
@@ -5870,6 +6217,8 @@ impl AppState {
                 .retain(|e| e.layer_id != removed.id);
             self.sync_viewport_selection_overlay();
         }
+        self.selection.prune_layer(&removed.id);
+        self.sync_hidden_ghost_overlay();
 
         match &mut self.interaction_mode {
             InteractionMode::PickVolumeBoundary { selected, .. }
@@ -5881,7 +6230,7 @@ impl AppState {
         if let Some(dialog) = self.build_tin_dialog.as_mut() {
             dialog
                 .crop_picked_polygons
-                .retain(|(bid, _)| bid != &removed.id);
+                .retain(|p| p.layer_id != removed.id);
         }
 
         // Clear volume boundary entries referencing the unloaded layer.
@@ -5899,6 +6248,7 @@ impl AppState {
             .retain(|e| e.boundary_layer_id != removed.id);
 
         self.display_order.retain(|id| id != &removed.id);
+        self.remove_boundary_from_all_viewports(&removed.id);
         self.remove_tree_item_from_selection(&SelectedTreeItem::CadLayer(removed.id.clone()));
         if self.surfaces.is_empty() && self.boundaries.is_empty() {
             self.reset_empty_scene_state();
@@ -5917,6 +6267,16 @@ impl AppState {
         self.boundaries.clear();
         self.cad_groups.clear();
         self.surface_groups.clear();
+        for vp in &mut self.viewports {
+            vp.surface_ids.clear();
+            vp.boundary_ids.clear();
+            vp.cad_groups.clear();
+            vp.surface_groups.clear();
+            vp.display_order.clear();
+            vp.selected_tree_item = None;
+            vp.selected_tree_items.clear();
+            vp.selection_anchor = None;
+        }
         self.edit.clear_all();
         self.clear_tree_selection();
         self.display_order.clear();
@@ -5926,6 +6286,7 @@ impl AppState {
         self.vertex_manager = PointLayerManager::new();
         self.element_inspect.selected_elements.clear();
         self.element_inspect.selected_dot_cache.clear();
+        self.selection.clear_session_data();
         self.reset_empty_scene_state();
         self.last_import_report = None;
         self.diagnostics.focused_point = None;
@@ -6597,7 +6958,12 @@ impl AppState {
                 .line_manager
                 .has_renderable_overlay(boundary_id, LineKind::Boundary)
             {
-                let geom = build_cad_layer_lines(&self.boundaries[idx], origin);
+                let geom = build_cad_layer_lines(
+                    &self.boundaries[idx],
+                    origin,
+                    &self.selection.hidden_elements,
+                    &self.selection.visual_overrides,
+                );
                 if !geom.is_empty() {
                     self.line_manager.upsert_overlay(
                         boundary_id.to_string(),
@@ -6612,7 +6978,12 @@ impl AppState {
             }
 
             if !self.point_manager.has_renderable_layer(boundary_id) {
-                let pt_geom = build_cad_layer_points(&self.boundaries[idx], origin);
+                let pt_geom = build_cad_layer_points(
+                    &self.boundaries[idx],
+                    origin,
+                    &self.selection.hidden_elements,
+                    &self.selection.visual_overrides,
+                );
                 if !pt_geom.is_empty() {
                     self.point_manager
                         .upsert_layer(boundary_id.to_string(), pt_geom, true);
@@ -6674,7 +7045,7 @@ impl AppState {
         }
         if !self.vertex_manager.has_renderable_layer(&key) {
             let origin = self.project_origin.unwrap_or([0.0, 0.0, 0.0]);
-            let geom = build_cad_layer_vertices(bnd, origin);
+            let geom = build_cad_layer_vertices(bnd, origin, &self.selection.hidden_elements);
             if !geom.is_empty() {
                 self.vertex_manager.upsert_layer(key, geom, true);
             }
@@ -6719,7 +7090,7 @@ impl AppState {
             let key = boundary_vertex_key(&bnd.id);
             if bnd.visible && bnd.display_visible && !self.vertex_manager.has_renderable_layer(&key)
             {
-                let geom = build_cad_layer_vertices(bnd, origin);
+                let geom = build_cad_layer_vertices(bnd, origin, &self.selection.hidden_elements);
                 if !geom.is_empty() {
                     self.vertex_manager.upsert_layer(key, geom, true);
                     changed = true;
@@ -7182,7 +7553,11 @@ impl AppState {
                 "load and show at least one CAD layer with closed polygons first".to_string(),
             ));
         }
-        let selected = dialog.crop_picked_polygons.clone();
+        let selected: Vec<(String, u32)> = dialog
+            .crop_picked_polygons
+            .iter()
+            .map(|p| (p.layer_id.clone(), p.feature_id))
+            .collect();
         let count = selected.len();
         self.interaction_mode = InteractionMode::PickSurfaceCropBoundary { selected };
         self.status_message = format!(
@@ -7265,7 +7640,22 @@ impl AppState {
 
         let count = selected.len();
         if let Some(dialog) = self.build_tin_dialog.as_mut() {
-            dialog.crop_picked_polygons = selected;
+            let prev_roles: Vec<PickedCropPolygon> = dialog.crop_picked_polygons.clone();
+            dialog.crop_picked_polygons = selected
+                .into_iter()
+                .map(|(layer_id, feature_id)| {
+                    let role = prev_roles
+                        .iter()
+                        .find(|p| p.layer_id == layer_id && p.feature_id == feature_id)
+                        .map(|p| p.role)
+                        .unwrap_or(CropPolygonRole::Inclusive);
+                    PickedCropPolygon {
+                        layer_id,
+                        feature_id,
+                        role,
+                    }
+                })
+                .collect();
             dialog.crop_enabled = true;
             dialog.crop_mode = BuildSurfaceCropMode::PickedInViewport;
             dialog.error = None;
@@ -7832,6 +8222,20 @@ impl AppState {
             self.status_message = "Select a surface or CAD layer in Layer Tree to fit.".to_string();
             return Ok(false);
         }
+        self.fit_camera_to_tree_items(&selection, aspect)
+    }
+
+    /// Fit camera tightly to the union AABB of one or more Layer Tree items
+    /// (surface, surface group, CAD layer, or CAD group).
+    pub fn fit_camera_to_tree_items(
+        &mut self,
+        items: &[SelectedTreeItem],
+        aspect: f64,
+    ) -> Result<bool, AppError> {
+        if items.is_empty() {
+            self.status_message = "No layer or surface selected to zoom to.".to_string();
+            return Ok(false);
+        }
 
         let mut union: Option<Aabb3> = None;
         let expand_union = |union: &mut Option<Aabb3>, a: Aabb3| {
@@ -7844,7 +8248,7 @@ impl AppState {
             });
         };
 
-        for item in &selection {
+        for item in items {
             match item {
                 SelectedTreeItem::Surface(id) => {
                     if let Some(bb) = self
@@ -7893,7 +8297,7 @@ impl AppState {
 
         if let Some(bounds) = union {
             self.camera.fit_to_bounds(bounds, aspect)?;
-            self.status_message = format!("Fitted view to {} selected item(s).", selection.len());
+            self.status_message = format!("Fitted view to {} selected item(s).", items.len());
             Ok(true)
         } else {
             self.status_message = "Selected item(s) have no geometry bounds to fit.".to_string();
@@ -8988,6 +9392,14 @@ impl AppState {
                 self.volume.overdig_tolerance_m = spec.tolerance_m.max(0.0);
                 self.volume.overdig_boundaries = bnd_cfg;
             }
+            FormSpecPayload::SelectionFilter(_)
+            | FormSpecPayload::SelectionSet(_)
+            | FormSpecPayload::Contour(_) => {
+                return Err(format!(
+                    "Specification '{}' ({}) is not a volume calculation form.",
+                    envelope.name, envelope.form
+                ));
+            }
         }
 
         self.volume.spec_missing_layer_warnings = warnings.clone();
@@ -9015,10 +9427,13 @@ impl AppState {
         let (slices, preset) = match &envelope.payload {
             FormSpecPayload::CutFill(s) => (&s.elevation_slices, s.populate_preset.as_ref()),
             FormSpecPayload::MultiSeamSr(s) => (&s.elevation_slices, s.populate_preset.as_ref()),
-            FormSpecPayload::Overdig(_) => {
+            FormSpecPayload::Overdig(_)
+            | FormSpecPayload::SelectionFilter(_)
+            | FormSpecPayload::SelectionSet(_)
+            | FormSpecPayload::Contour(_) => {
                 return Err(format!(
-                    "Specification '{}' (overdig) does not contain elevation benches.",
-                    envelope.name
+                    "Specification '{}' ({}) does not contain elevation benches.",
+                    envelope.name, envelope.form
                 ));
             }
         };
@@ -10327,10 +10742,11 @@ impl AppState {
         let now_unix = current_unix_timestamp();
         let start_cold = force_cold || index.surfaces.len() > HVXSFC_AUTO_COLD_SURFACE_THRESHOLD;
 
-        // Remove any stale surfaces already loaded from this exact `.hvxsfc` path
-        // so reopening refreshes cleanly without duplicates.
+        // Check if surfaces from this exact `.hvxsfc` path are already loaded in another CAD tab.
+        // If so (and not force_cold), attach them to the active CAD viewport without duplicating RAM
+        // or unloading them from the other tab.
         let key = normalize_path_key(&path);
-        let stale_ids: Vec<String> = self
+        let existing_ids: Vec<String> = self
             .surfaces
             .iter()
             .filter(|s| {
@@ -10343,8 +10759,32 @@ impl AppState {
             })
             .map(|s| s.id.clone())
             .collect();
-        for sid in stale_ids {
-            let _ = self.unload_surface(&sid);
+        if !force_cold
+            && !existing_ids.is_empty()
+            && existing_ids
+                .iter()
+                .all(|sid| !self.is_surface_in_active_viewport(sid))
+        {
+            for sid in &existing_ids {
+                let make_vis = !start_cold;
+                self.register_surface_in_active_viewport(sid, make_vis);
+                if let Some(surf) = self.surfaces.iter_mut().find(|s| s.id == *sid) {
+                    surf.visible = make_vis;
+                }
+                if make_vis {
+                    let _ = self.sync_surface_layer(sid);
+                }
+            }
+            self.sync_all_gpu_layer_visibility();
+            self.status_message = format!(
+                "Loaded {} surface(s) from '{group_name}' into active CAD viewport.",
+                existing_ids.len()
+            );
+            return Ok(existing_ids.len());
+        }
+        // Remove stale surfaces already loaded in this viewport (skip those still claimed by other tabs).
+        for sid in existing_ids {
+            let _ = self.unload_surface_from_active_viewport(&sid);
         }
 
         let source_origin = override_origin
@@ -10821,10 +11261,42 @@ impl AppState {
             .and_then(|s| s.bounds_aabb())
             .map_or(0.0, |aabb| aabb.max.z + 0.25);
 
-        // Remove any stale boundary entries already loaded from this exact `.hvxgrp` path
-        // so reopening refreshes cleanly without duplicates.
-        self.boundaries
-            .retain(|b| b.source_path.as_deref() != Some(path.as_path()));
+        // If layers from this exact `.hvxgrp` path are already loaded in another CAD tab,
+        // attach them to the active CAD viewport without duplicating RAM or wiping the other tab.
+        let existing_ids: Vec<String> = self
+            .boundaries
+            .iter()
+            .filter(|b| b.source_path.as_deref() == Some(path.as_path()))
+            .map(|b| b.id.clone())
+            .collect();
+        if !force_cold
+            && !existing_ids.is_empty()
+            && existing_ids
+                .iter()
+                .all(|bid| !self.is_boundary_in_active_viewport(bid))
+        {
+            for bid in &existing_ids {
+                let make_vis = !start_cold;
+                self.register_boundary_in_active_viewport(bid, make_vis);
+                if let Some(bnd) = self.boundaries.iter_mut().find(|b| b.id == *bid) {
+                    bnd.visible = make_vis;
+                }
+                if make_vis {
+                    let _ = self.sync_boundary_layer(bid);
+                }
+            }
+            self.sync_all_gpu_layer_visibility();
+            self.status_message = format!(
+                "Loaded {} CAD layer(s) from '{group_name}' into active CAD viewport.",
+                existing_ids.len()
+            );
+            return Ok(existing_ids.len());
+        }
+
+        // Remove stale boundary entries in the active viewport only (preserving other CAD tabs).
+        for bid in existing_ids {
+            let _ = self.unload_boundary_from_active_viewport(&bid);
+        }
 
         let mut loaded_count = 0usize;
         let mut first_id: Option<String> = None;
@@ -12279,6 +12751,31 @@ impl AppState {
                         inserted_vertex_count,
                         elapsed_ms,
                     );
+                }
+                JobResult::ContoursGenerated {
+                    output_group_name,
+                    output_layer_name,
+                    append,
+                    close_on_finish,
+                    raw,
+                    level_count,
+                    polyline_count,
+                    effective_interval,
+                    elapsed_ms,
+                } => {
+                    if let Err(err) = self.apply_generated_contours_result(
+                        output_group_name,
+                        output_layer_name,
+                        append,
+                        close_on_finish,
+                        raw,
+                        level_count,
+                        polyline_count,
+                        effective_interval,
+                        elapsed_ms,
+                    ) {
+                        self.last_error = Some(err.to_string());
+                    }
                 }
             },
             JobOutcome::Cancelled { job_id, stage } => {

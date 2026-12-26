@@ -83,6 +83,8 @@ fn make_cad_raw(layer_name: &str, base_z: f64) -> RawImportData {
         linetype_name: Some("Solid".to_string()),
         linetype: Some(LineTypePattern::Solid),
         linetype_scale: None,
+        fill_pattern: None,
+        annotation: None,
     }));
 
     // Polyline 1: open 2-vertex string (25,10)->(45,10)
@@ -342,7 +344,7 @@ fn copy_duplicate_and_circular_create_entities_in_active_layer_with_single_undo(
         },
     ];
 
-    // 1) Copy › Duplicate (count = 3, step = (5, 2, -1))
+    // 1) Copy â€º Duplicate (count = 3, step = (5, 2, -1))
     let created = state
         .edit_copy_duplicate_selected(Vec3::new(5.0, 2.0, -1.0), 3)
         .unwrap();
@@ -383,7 +385,7 @@ fn copy_duplicate_and_circular_create_entities_in_active_layer_with_single_undo(
     );
     assert_eq!(raw_for(&state, &layer_a).texts.len(), orig_a.texts.len());
 
-    // 2) Copy › Circular (N = 4 around UTM center, 360°, rotate_elements = true)
+    // 2) Copy â€º Circular (N = 4 around UTM center, 360Â°, rotate_elements = true)
     let center = Vec3::new(UTM_E, UTM_N, 100.0);
     let circ_ids = state
         .edit_copy_circular_selected(center, 4, 360.0, true)
@@ -393,7 +395,7 @@ fn copy_duplicate_and_circular_create_entities_in_active_layer_with_single_undo(
 
     let after_circ = raw_for(&state, &layer_a);
     verify_raw_import_invariants(after_circ).unwrap();
-    // Point 0 started at (UTM_E + 10, UTM_N, 105). Copies at 90°, 180°, 270°:
+    // Point 0 started at (UTM_E + 10, UTM_N, 105). Copies at 90Â°, 180Â°, 270Â°:
     assert_vec3_near(
         after_circ.points.points[1],
         Vec3::new(UTM_E, UTM_N + 10.0, 105.0),
@@ -409,7 +411,7 @@ fn copy_duplicate_and_circular_create_entities_in_active_layer_with_single_undo(
         Vec3::new(UTM_E, UTM_N - 10.0, 105.0),
         EPS,
     );
-    // Text rotation follows 90°, 180°, 270° from initial 15°
+    // Text rotation follows 90Â°, 180Â°, 270Â° from initial 15Â°
     assert!((after_circ.texts[1].rotation_deg - 105.0).abs() <= EPS);
     assert!((after_circ.texts[2].rotation_deg - 195.0).abs() <= EPS);
     assert!((after_circ.texts[3].rotation_deg - 285.0).abs() <= EPS);
@@ -430,17 +432,12 @@ fn rotate_and_scale_utm_preserve_z_and_update_text_attributes() {
     let orig_a = raw_for(&state, &layer_a).clone();
     select_all_entities_in_layer(&mut state, &layer_a);
 
-    // 1) Rotate via 2-pick angle mode (+90° CCW around (UTM_E, UTM_N, 100))
-    state.edit.tool_params.rotate_mode = RotateInputMode::TwoPickAngle;
+    // 1) Rotate via 2-pick angle mode (+90Â° CCW around (UTM_E, UTM_N, 100))
+    state.edit.tool_params.rotate_mode = RotateInputMode::AngleInput;
+    state.edit.tool_params.rotate_angle_deg = 90.0;
     state.activate_edit_tool(EditTool::Rotate).unwrap();
     let base = Vec3::new(UTM_E, UTM_N, 100.0);
-    assert!(!state.edit_tool_handle_picked_point(base).unwrap());
-    assert!(!state
-        .edit_tool_handle_picked_point(Vec3::new(UTM_E + 10.0, UTM_N, 100.0))
-        .unwrap());
-    assert!(state
-        .edit_tool_handle_picked_point(Vec3::new(UTM_E, UTM_N + 10.0, 100.0))
-        .unwrap());
+    assert!(state.edit_tool_handle_picked_point(base).unwrap());
 
     let rot = raw_for(&state, &layer_a);
     assert_vec3_near(
@@ -448,7 +445,7 @@ fn rotate_and_scale_utm_preserve_z_and_update_text_attributes() {
         Vec3::new(UTM_E, UTM_N + 10.0, 105.0), // Z unchanged!
         EPS,
     );
-    assert!((rot.texts[0].rotation_deg - 105.0).abs() <= EPS); // 15° + 90°
+    assert!((rot.texts[0].rotation_deg - 105.0).abs() <= EPS); // 15Â° + 90Â°
     assert!((rot.texts[0].position.z - 103.0).abs() <= EPS);
 
     // Single undo restores exact pre-rotate state
@@ -483,20 +480,27 @@ fn continue_extends_open_string_and_creates_new_string_or_point_without_selectio
     let (dir, mut state, layer_a, _) = setup_two_layer_edit_session("continue");
     let orig_a = raw_for(&state, &layer_a).clone();
 
-    // A) Continue with open polyline 0 selected -> appends from nearest end (End)
-    state.element_inspect.selected_elements = vec![ViewportElementRef {
-        layer_id: layer_a.clone(),
-        kind: InspectedElementKind::Line,
-        element_id: orig_a.entity_ids.polyline_ids[0],
-    }];
+    // A) Continue waits for click 1 to select nearest open string & end, then clicks add vertices.
     state.activate_edit_tool(EditTool::Continue).unwrap();
+    let end_p0 = orig_a.strings.polylines[0]
+        .vertices
+        .last()
+        .copied()
+        .unwrap();
+    // Click 1 near End of polyline 0 -> selects polyline 0 & End WITHOUT adding a vertex yet
+    state
+        .edit_tool_handle_picked_point(Vec3::new(end_p0.x + 1.0, end_p0.y, end_p0.z))
+        .unwrap();
+    assert!(state.edit.tool_workflow.picked_points.is_empty());
     let new_v1 = Vec3::new(UTM_E + 22.0, UTM_N + 15.0, 105.0);
     let new_v2 = Vec3::new(UTM_E + 25.0, UTM_N + 20.0, 106.0);
     let temp_v3 = Vec3::new(UTM_E + 99.0, UTM_N + 99.0, 199.0);
     state.edit_tool_handle_picked_point(new_v1).unwrap();
     state.edit_tool_handle_picked_point(new_v2).unwrap();
     state.edit_tool_handle_picked_point(temp_v3).unwrap();
-    state.edit_tool_pop_draft_point(); // Backspace removes temp_v3
+    // Ctrl+Z during Continue removes ONLY the last drafted point (temp_v3)
+    assert!(state.handle_edit_undo_shortcut());
+    assert_eq!(state.edit.tool_workflow.picked_points.len(), 2);
     state.edit_tool_confirm_selection().unwrap(); // Enter finishes Continue
 
     let ext = raw_for(&state, &layer_a);
@@ -512,44 +516,34 @@ fn continue_extends_open_string_and_creates_new_string_or_point_without_selectio
         3
     );
 
-    // B) Continue with NO selection + 1 point -> creates new Point in active layer
+    // B) Continue stays active (persistent): click 1 attaches to nearest open string, click 2 adds vertex
+    assert_eq!(state.edit.active_tool, EditTool::Continue);
     state.element_inspect.selected_elements.clear();
-    state.activate_edit_tool(EditTool::Continue).unwrap();
-    let pt_pos = Vec3::new(UTM_E + 50.0, UTM_N + 50.0, 111.5);
-    state.edit_tool_handle_picked_point(pt_pos).unwrap();
+    let near_end = Vec3::new(end_p0.x + 2.0, end_p0.y + 1.0, end_p0.z + 1.0);
+    state.edit_tool_handle_picked_point(end_p0).unwrap();
+    state.edit_tool_handle_picked_point(near_end).unwrap();
     state.edit_tool_confirm_selection().unwrap();
+    let after_nearest = raw_for(&state, &layer_a);
+    verify_raw_import_invariants(after_nearest).unwrap();
+    // Never creates new points or new polylines — only extends nearest open string.
     assert_eq!(
-        raw_for(&state, &layer_a).points.points.len(),
-        orig_a.points.points.len() + 1
+        after_nearest.points.points.len(),
+        orig_a.points.points.len()
     );
+    assert_eq!(
+        after_nearest.strings.polylines.len(),
+        orig_a.strings.polylines.len()
+    );
+    assert_eq!(after_nearest.strings.polylines[0].vertices.len(), 4);
     assert_vec3_near(
-        *raw_for(&state, &layer_a).points.points.last().unwrap(),
-        pt_pos,
+        after_nearest.strings.polylines[0].vertices[3],
+        near_end,
         EPS,
     );
-    assert_eq!(
-        raw_for(&state, &layer_a).points.layers.last().unwrap(),
-        "LAYER_A"
-    );
-
-    // C) Continue with NO selection + 2 points -> creates new String in active layer
-    state.activate_edit_tool(EditTool::Continue).unwrap();
-    let s0 = Vec3::new(UTM_E + 60.0, UTM_N + 60.0, 112.0);
-    let s1 = Vec3::new(UTM_E + 70.0, UTM_N + 60.0, 113.0);
-    state.edit_tool_handle_picked_point(s0).unwrap();
-    state.edit_tool_handle_picked_point(s1).unwrap();
-    state.edit_tool_confirm_selection().unwrap();
-    let after_new_str = raw_for(&state, &layer_a);
-    verify_raw_import_invariants(after_new_str).unwrap();
-    assert_eq!(
-        after_new_str.strings.polylines.len(),
-        orig_a.strings.polylines.len() + 1
-    );
-    let created_poly = after_new_str.strings.polylines.last().unwrap();
-    assert_eq!(created_poly.layer, "LAYER_A");
-    assert!(!created_poly.closed);
-    assert_vec3_near(created_poly.vertices[0], s0, EPS);
-    assert_vec3_near(created_poly.vertices[1], s1, EPS);
+    // Still in Continue mode until Esc!
+    assert_eq!(state.edit.active_tool, EditTool::Continue);
+    state.cancel_active_edit_tool();
+    assert_eq!(state.edit.active_tool, EditTool::None);
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -605,7 +599,7 @@ fn connect_break_and_subdivide_utm_single_undo_and_unsupported_type_warn() {
         orig_a.entity_ids.polyline_ids
     );
 
-    // 2) Break › At Point on open string 0 at midpoint (UTM_E + 10, UTM_N, 101)
+    // 2) Break â€º At Point on open string 0 at midpoint (UTM_E + 10, UTM_N, 101)
     state.element_inspect.selected_elements = vec![ViewportElementRef {
         layer_id: layer_a.clone(),
         kind: InspectedElementKind::Line,
@@ -638,7 +632,7 @@ fn connect_break_and_subdivide_utm_single_undo_and_unsupported_type_warn() {
         orig_a.strings.polylines.len()
     );
 
-    // 3) Break › Between Points on open string 0 between (UTM_E + 5, UTM_N) and (UTM_E + 15, UTM_N)
+    // 3) Break â€º Between Points on open string 0 between (UTM_E + 5, UTM_N) and (UTM_E + 15, UTM_N)
     state
         .edit_break_between_points_selected(
             Vec3::new(UTM_E + 5.0, UTM_N, 100.0),
@@ -762,7 +756,7 @@ fn closed_break_subdivide_segments_continue_start_and_circular_no_rotate() {
     let (dir, mut state, layer_a, _) = setup_two_layer_edit_session("edge_cases");
     let orig_a = raw_for(&state, &layer_a).clone();
 
-    // 1) Break › At Point on closed square (polyline 2) -> opens into 1 open string
+    // 1) Break â€º At Point on closed square (polyline 2) -> opens into 1 open string
     state.element_inspect.selected_elements = vec![ViewportElementRef {
         layer_id: layer_a.clone(),
         kind: InspectedElementKind::Polygon,
@@ -780,7 +774,7 @@ fn closed_break_subdivide_segments_continue_start_and_circular_no_rotate() {
     state.edit_undo().unwrap();
     assert!(raw_for(&state, &layer_a).strings.polylines[2].closed);
 
-    // 2) Subdivide › SegmentsPerEdge(3) on open polyline 1 (2 vertices -> 4 vertices)
+    // 2) Subdivide â€º SegmentsPerEdge(3) on open polyline 1 (2 vertices -> 4 vertices)
     state.element_inspect.selected_elements = vec![ViewportElementRef {
         layer_id: layer_a.clone(),
         kind: InspectedElementKind::Line,
@@ -803,14 +797,11 @@ fn closed_break_subdivide_segments_continue_start_and_circular_no_rotate() {
         2
     );
 
-    // 3) Continue from Start end (pick point near vertex[0] of polyline 0)
-    state.element_inspect.selected_elements = vec![ViewportElementRef {
-        layer_id: layer_a.clone(),
-        kind: InspectedElementKind::Line,
-        element_id: orig_a.entity_ids.polyline_ids[0],
-    }];
+    // 3) Continue from Start end (click 1 near vertex[0] selects Start, click 2 adds pre_v)
     state.activate_edit_tool(EditTool::Continue).unwrap();
+    let start_p0 = orig_a.strings.polylines[0].vertices[0];
     let pre_v = Vec3::new(UTM_E - 5.0, UTM_N, 99.0);
+    state.edit_tool_handle_picked_point(start_p0).unwrap();
     state.edit_tool_handle_picked_point(pre_v).unwrap();
     state.edit_tool_confirm_selection().unwrap();
     assert_vec3_near(
@@ -820,7 +811,7 @@ fn closed_break_subdivide_segments_continue_start_and_circular_no_rotate() {
     );
     state.edit_undo().unwrap();
 
-    // 4) Copy › Circular with rotate_elements = false preserves text rotation
+    // 4) Copy â€º Circular with rotate_elements = false preserves text rotation
     state.element_inspect.selected_elements = vec![ViewportElementRef {
         layer_id: layer_a.clone(),
         kind: InspectedElementKind::Text,
@@ -833,6 +824,178 @@ fn closed_break_subdivide_segments_continue_start_and_circular_no_rotate() {
     assert_eq!(after_c.texts.len(), orig_a.texts.len() + 2);
     assert!((after_c.texts[1].rotation_deg - 15.0).abs() <= EPS);
     assert!((after_c.texts[2].rotation_deg - 15.0).abs() <= EPS);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn vertex_group_draw_explode_and_elements_live_preview_workflows() {
+    use havex_app::state::{
+        DrapeTargetMode, DrawTool, ElementOutputMode, RotateInputMode, ScaleInputMode,
+    };
+    let (dir, mut state, layer_a, _) = setup_two_layer_edit_session("ux_refinements");
+    let orig_a = raw_for(&state, &layer_a).clone();
+
+    // 1. Multi-point Draw Vertex creates a shared vertex group; Break Explode clears group.
+    state.activate_draw_tool(DrawTool::Point).unwrap();
+    state
+        .record_draw_point(Vec3::new(UTM_E + 1.0, UTM_N + 1.0, 100.0))
+        .unwrap();
+    state
+        .record_draw_point(Vec3::new(UTM_E + 2.0, UTM_N + 1.0, 100.0))
+        .unwrap();
+    assert!(state.finalize_draw_entity().unwrap());
+    let after_grp = raw_for(&state, &layer_a);
+    assert_eq!(
+        after_grp.points.points.len(),
+        orig_a.points.points.len() + 2
+    );
+    let pid1 = after_grp.entity_ids.point_ids[orig_a.points.points.len()];
+    let pid2 = after_grp.entity_ids.point_ids[orig_a.points.points.len() + 1];
+    let g1 = after_grp
+        .entity_metadata(pid1)
+        .and_then(|m| m.group.clone());
+    let g2 = after_grp
+        .entity_metadata(pid2)
+        .and_then(|m| m.group.clone());
+    assert!(g1.is_some());
+    assert_eq!(g1, g2);
+
+    state.element_inspect.selected_elements = vec![
+        ViewportElementRef {
+            layer_id: layer_a.clone(),
+            kind: InspectedElementKind::Point,
+            element_id: pid1,
+        },
+        ViewportElementRef {
+            layer_id: layer_a.clone(),
+            kind: InspectedElementKind::Point,
+            element_id: pid2,
+        },
+    ];
+    let exploded = state.edit_explode_vertex_groups_selected().unwrap();
+    assert_eq!(exploded, 2);
+    assert!(raw_for(&state, &layer_a)
+        .entity_metadata(pid1)
+        .and_then(|m| m.group.as_deref())
+        .is_none());
+
+    // 2. Live previews for Rotate (3-pick 3D align) and Scale (3-pick XY-only).
+    state.element_inspect.selected_elements = vec![ViewportElementRef {
+        layer_id: layer_a.clone(),
+        kind: InspectedElementKind::Line,
+        element_id: orig_a.entity_ids.polyline_ids[0],
+    }];
+    // Verify selection dot cache distinguishes Start and End markers
+    state.sync_viewport_selection_overlay();
+    assert_eq!(
+        state
+            .element_inspect
+            .selected_dot_cache
+            .first()
+            .map(|d| d.1),
+        Some(havex_app::state::SelectionDotKind::Start)
+    );
+    assert_eq!(
+        state.element_inspect.selected_dot_cache.last().map(|d| d.1),
+        Some(havex_app::state::SelectionDotKind::End)
+    );
+
+    state.edit.tool_params.rotate_mode = RotateInputMode::TwoPickAngle;
+    state.activate_edit_tool(EditTool::Rotate).unwrap();
+    // Pick 2 points forming a horizontal hinge axis along +X through (UTM_E, UTM_N, 100)
+    assert!(!state
+        .edit_tool_handle_picked_point(Vec3::new(UTM_E, UTM_N, 100.0))
+        .unwrap());
+    assert!(!state
+        .edit_tool_handle_picked_point(Vec3::new(UTM_E + 10.0, UTM_N, 100.0))
+        .unwrap());
+    // Type 90° in dialog and check locked preview works even when cursor moves off viewport (hover=None)
+    state.edit.tool_params.rotate_angle_deg = 90.0;
+    state.edit.tool_workflow.live_hover_point = None;
+    let rot_prev = state.compute_edit_tool_live_preview();
+    assert_eq!(rot_prev.polylines.len(), 1);
+    assert!(rot_prev
+        .hud_label
+        .as_deref()
+        .unwrap_or("")
+        .contains("90.00"));
+    // Confirm (Enter/Apply) rotates around +X hinge by +90°: (dx, dy, dz) -> (dx, -dz, +dy)
+    state.edit_tool_confirm_selection().unwrap();
+    let orig_v2 = orig_a.strings.polylines[0].vertices[2];
+    let v2_dx = orig_v2.x - UTM_E;
+    let v2_dy = orig_v2.y - UTM_N;
+    let v2_dz = orig_v2.z - 100.0;
+    assert_vec3_near(
+        raw_for(&state, &layer_a).strings.polylines[0].vertices[2],
+        Vec3::new(UTM_E + v2_dx, UTM_N - v2_dz, 100.0 + v2_dy),
+        1e-6,
+    );
+    state.edit_undo().unwrap();
+
+    // Scale is XY-only even if scale_z was previously modified
+    state.edit.tool_params.scale_z = 3.5;
+    state.edit.tool_params.scale_mode = ScaleInputMode::TwoPickLine;
+    state.activate_edit_tool(EditTool::Scale).unwrap();
+    state
+        .edit_tool_handle_picked_point(Vec3::new(UTM_E, UTM_N, 100.0))
+        .unwrap();
+    state
+        .edit_tool_handle_picked_point(Vec3::new(UTM_E + 10.0, UTM_N, 100.0))
+        .unwrap();
+    state.edit.tool_workflow.live_hover_point = Some(Vec3::new(UTM_E + 20.0, UTM_N, 100.0));
+    let scale_prev = state.compute_edit_tool_live_preview();
+    assert_eq!(scale_prev.polylines.len(), 1);
+    assert!(scale_prev
+        .hud_label
+        .as_deref()
+        .unwrap_or("")
+        .contains("2.000"));
+    // Commit 3rd pick -> 2x scale in XY, Z preserved
+    assert!(state
+        .edit_tool_handle_picked_point(Vec3::new(UTM_E + 20.0, UTM_N, 100.0))
+        .unwrap());
+    let orig_v1 = orig_a.strings.polylines[0].vertices[1];
+    assert_vec3_near(
+        raw_for(&state, &layer_a).strings.polylines[0].vertices[1],
+        Vec3::new(
+            UTM_E + (orig_v1.x - UTM_E) * 2.0,
+            UTM_N + (orig_v1.y - UTM_N) * 2.0,
+            orig_v1.z,
+        ),
+        EPS,
+    );
+    state.edit_undo().unwrap();
+
+    // 3. Drape to Elevation + Create New & Project to RL with 45° angle + Create New.
+    let pl_count_before = raw_for(&state, &layer_a).strings.polylines.len();
+    state.edit.tool_params.drape_target_mode = DrapeTargetMode::Elevation;
+    state.edit.tool_params.drape_output_mode = ElementOutputMode::CreateNew;
+    state.edit_drape_to_elevation_selected(250.0).unwrap();
+    assert_eq!(
+        raw_for(&state, &layer_a).strings.polylines.len(),
+        pl_count_before + 1
+    );
+    assert!(
+        (raw_for(&state, &layer_a)
+            .strings
+            .polylines
+            .last()
+            .unwrap()
+            .vertices[0]
+            .z
+            - 250.0)
+            .abs()
+            <= EPS
+    );
+
+    state.edit.tool_params.project_output_mode = ElementOutputMode::CreateNew;
+    state.edit.tool_params.project_angle_deg = 45.0;
+    state.edit_project_to_rl_selected(110.0).unwrap();
+    assert_eq!(
+        raw_for(&state, &layer_a).strings.polylines.len(),
+        pl_count_before + 2
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }

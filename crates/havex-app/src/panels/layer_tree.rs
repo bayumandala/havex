@@ -12,6 +12,8 @@ use havex_render::ShadingMode;
 pub struct LayerTreeAction {
     pub evict_hidden: bool,
     pub zoom_to_polygon: Option<(String, u32)>,
+    /// Right-click a layer, surface, group, or multi-selection -> `Zoom to`.
+    pub zoom_to_items: Option<Vec<SelectedTreeItem>>,
     /// Right-click `CAD Layers` -> `Import Group` (opens `.dgn`-only file picker).
     pub import_cad_group_dgn: bool,
     /// Right-click `CAD Layers` -> `Refresh Groups` (re-scans `group/` for newly added `.hvxgrp`/`.dgn`).
@@ -302,27 +304,47 @@ fn paint_lamp_button(ui: &mut egui::Ui, is_on: bool) -> egui::Response {
 pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeAction {
     let mut action = LayerTreeAction::default();
 
+    if state.active_viewport_id.is_none() {
+        ui.vertical_centered(|ui| {
+            ui.add_space(18.0);
+            ui.weak("No CAD viewport open.");
+            ui.weak("Click Home › New › CAD to open a new 3D CAD viewport tab.");
+        });
+        return action;
+    }
+
     // Collect CAD and Surface groups (including empty groups) in deterministic insertion order.
     let file_groups = state.ordered_cad_groups();
     let surface_groups = state.ordered_surface_groups();
+    let active_cad_count = state.active_viewport_boundary_count();
+    let active_surf_count = state.active_viewport_surface_count();
 
     // Compact header bar (no duplicate Import/Fit buttons — those live in the Top Bar).
-    let has_data = !state.surfaces.is_empty()
-        || !state.boundaries.is_empty()
+    let has_data = active_surf_count > 0
+        || active_cad_count > 0
         || !state.cad_groups.is_empty()
         || !state.surface_groups.is_empty();
     let total_vram_mb = state.total_resident_vram_bytes() as f64 / (1024.0 * 1024.0);
     let layer_tree_font_size = crate::theme::SIZE_DATA;
 
     ui.horizontal_wrapped(|ui| {
+        if state.viewports.len() > 1 {
+            if let Some(vp_title) = state.active_cad_viewport_title() {
+                ui.label(
+                    RichText::new(format!("[{vp_title}]"))
+                        .font(crate::theme::font_mono(layer_tree_font_size))
+                        .color(Color32::from_rgb(130, 195, 255)),
+                );
+            }
+        }
         ui.label(
             crate::theme::text_mono(
                 format!(
                     "CAD: {} ({}) | Surf: {} ({}) | VRAM: {:.1} MB",
                     file_groups.len(),
-                    state.boundaries.len(),
+                    active_cad_count,
                     surface_groups.len(),
-                    state.surfaces.len(),
+                    active_surf_count,
                     total_vram_mb
                 ),
                 layer_tree_font_size,
@@ -341,10 +363,10 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
         }
         if ui
             .add_enabled(has_data, egui::Button::new("Unload").small())
-            .on_hover_text("Unload all CAD layers and surfaces")
+            .on_hover_text("Unload all CAD layers and surfaces from active CAD viewport")
             .clicked()
         {
-            state.unload_all();
+            state.unload_active_viewport();
         }
     });
     ui.separator();
@@ -363,7 +385,13 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
     let mut unload_file_groups: Vec<String> = Vec::new();
     let mut delete_file_groups: Vec<String> = Vec::new();
     let mut open_new_group: Option<GroupDomain> = None;
+    let mut open_new_cad_layer_in_group: Option<String> = None;
     let mut open_rename_group: Option<(GroupDomain, String)> = None;
+    let mut start_edit_layer_id: Option<String> = None;
+    let mut save_active_edit = false;
+    let mut save_and_close_edit = false;
+    let mut close_active_edit = false;
+    let mut manage_metadata_layer_id: Option<String> = None;
     let mut open_layer_transfer: Option<(GroupDomain, LayerTransferMode, String)> = None;
     let mut open_group_transfer: Option<(GroupDomain, LayerTransferMode, Vec<String>)> = None;
     let mut open_transfer_selection: Option<LayerTransferMode> = None;
@@ -377,6 +405,13 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
     let in_project_mode = state.is_project_mode();
     let is_native_project = in_project_mode && state.project_mode == ProjectMode::Native;
     let worker_busy = state.worker.is_busy();
+    let active_edit_layer_id = state.active_edit_layer_id().map(ToOwned::to_owned);
+    let active_edit_layer_name = state.active_edit_layer_name().map(ToOwned::to_owned);
+    let active_edit_group_name = state.active_edit_group_name();
+    let active_edit_dirty = active_edit_layer_id
+        .as_deref()
+        .is_some_and(|id| state.is_layer_edit_dirty(id));
+    const EDITING_ACCENT: Color32 = crate::theme::COLOR_WARNING;
 
     // Canonical display-order lists per homogeneous kind for Shift+Click range selection.
     let ordered_cad_group_items: Vec<SelectedTreeItem> = file_groups
@@ -444,7 +479,7 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
             let cad_header_resp = show_root_group_header(
                 ui,
                 "group_cad_layers",
-                format!("CAD Layers ({})", state.boundaries.len()),
+                format!("CAD Layers ({active_cad_count})"),
                 paint_cad_layers_icon,
                 |ui| {
                 if file_groups.is_empty() {
@@ -460,6 +495,8 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
                     let mut group_vis = any_visible;
                     let group_item = SelectedTreeItem::CadFile(group_name.clone());
                     let group_selected = state.is_tree_item_selected(&group_item);
+                    let group_has_active_edit =
+                        active_edit_group_name.as_deref() == Some(group_name.as_str());
 
                     ui.push_id(group_name, |ui| {
                         let header_id = ui.make_persistent_id((
@@ -496,15 +533,29 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
                                     }
                                 }
                             }
+                            let mut group_text = crate::theme::text_ui_medium(
+                                group_name.as_str(),
+                                crate::theme::SIZE_UI,
+                            );
+                            if group_has_active_edit {
+                                group_text = group_text.italics().strong().color(EDITING_ACCENT);
+                            }
+                            let group_hover = if group_has_active_edit {
+                                let edited_name =
+                                    active_edit_layer_name.as_deref().unwrap_or("layer");
+                                if active_edit_dirty {
+                                    format!(
+                                        "{group_name}\nEditing layer '{edited_name}' (unsaved changes)"
+                                    )
+                                } else {
+                                    format!("{group_name}\nEditing layer '{edited_name}'")
+                                }
+                            } else {
+                                group_name.clone()
+                            };
                             let lbl_resp = ui
-                                .selectable_label(
-                                    group_selected,
-                                    crate::theme::text_ui_medium(
-                                        group_name.as_str(),
-                                        crate::theme::SIZE_UI,
-                                    ),
-                                )
-                                .on_hover_text(group_name.as_str());
+                                .selectable_label(group_selected, group_text)
+                                .on_hover_text(&group_hover);
                             group_label_text_x =
                                 lbl_resp.rect.min.x + ui.spacing().button_padding.x;
                             if lbl_resp.clicked() {
@@ -579,11 +630,30 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
                                         &active_sel,
                                         compute_bulk_selection_flags(state, &active_sel),
                                         worker_busy,
+                                        &mut action.zoom_to_items,
                                         &mut open_transfer_selection,
                                         &mut bulk_delete_items,
                                         &mut bulk_unload_items,
                                     );
                                     return;
+                                }
+                                if ui.button("Zoom to").clicked() {
+                                    action.zoom_to_items = Some(vec![group_item.clone()]);
+                                    ui.close();
+                                }
+                                ui.separator();
+                                if ui
+                                    .add_enabled(
+                                        !worker_busy && !group_has_missing && !group_ro_external,
+                                        egui::Button::new("New Layer..."),
+                                    )
+                                    .on_disabled_hover_text(
+                                        "External Read-Only or missing CAD group cannot add new layers",
+                                    )
+                                    .clicked()
+                                {
+                                    open_new_cad_layer_in_group = Some(group_name.clone());
+                                    ui.close();
                                 }
                                 if ui.button("Import Layer...").clicked() {
                                     action.import_cad_layer_into_group = Some(group_name.clone());
@@ -708,6 +778,19 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
                             if let Some((ref ext_orig, ext_status)) = group_ext_info {
                                 paint_external_badge(ui, Some(ext_orig), ext_status);
                             }
+                            if group_has_active_edit {
+                                let badge_lbl = if active_edit_dirty {
+                                    "[Editing*]"
+                                } else {
+                                    "[Editing]"
+                                };
+                                ui.label(
+                                    crate::theme::text_mono(badge_lbl, crate::theme::SIZE_MICRO)
+                                        .italics()
+                                        .color(EDITING_ACCENT),
+                                )
+                                .on_hover_text(&group_hover);
+                            }
                             ui.label(
                                 crate::theme::text_mono(
                                     format!("{}L", member_indices.len()),
@@ -725,7 +808,7 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
                             );
                             ui.scope_builder(egui::UiBuilder::new().max_rect(body_rect), |ui| {
                                 if member_indices.is_empty() {
-                                    ui.weak("Empty group. Right-click group to Import Layer.");
+                                    ui.weak("Empty group. Right-click group to create New Layer or Import Layer.");
                                 }
                                 for &idx in member_indices {
                                     let Some(bnd) = state.boundaries.get_mut(idx) else {
@@ -760,8 +843,27 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
                                     } else {
                                         None
                                     };
+                                    let is_editing_this =
+                                        active_edit_layer_id.as_deref() == Some(bnd_id.as_str());
+                                    let is_this_dirty = is_editing_this && active_edit_dirty;
+                                    let other_edit_dirty = !is_editing_this && active_edit_dirty;
                                     let origin_clone = bnd.source_origin.clone();
                                     let status_copy = bnd.source_status;
+                                    let mut layer_text =
+                                        crate::theme::text_mono(&bnd.name, tree_font_size);
+                                    if is_editing_this {
+                                        layer_text =
+                                            layer_text.italics().strong().color(EDITING_ACCENT);
+                                    }
+                                    let layer_hover = if is_editing_this {
+                                        if is_this_dirty {
+                                            format!("{} (Editing — unsaved changes)", bnd.name)
+                                        } else {
+                                            format!("{} (Editing)", bnd.name)
+                                        }
+                                    } else {
+                                        bnd.name.clone()
+                                    };
 
                                     ui.push_id(&bnd_id, |ui| {
                                         ui.horizontal(|ui| {
@@ -773,14 +875,8 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
                                             }
                                             paint_color_swatch(ui, bnd.color);
                                             let lbl_resp = ui
-                                                .selectable_label(
-                                                    is_sel,
-                                                    crate::theme::text_mono(
-                                                        &bnd.name,
-                                                        tree_font_size,
-                                                    ),
-                                                )
-                                                .on_hover_text(&bnd.name);
+                                                .selectable_label(is_sel, layer_text)
+                                                .on_hover_text(&layer_hover);
                                             if lbl_resp.clicked() {
                                                 clicked_cad_row = true;
                                             }
@@ -794,11 +890,111 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
                                                         &initial_sel,
                                                         bulk_flags,
                                                         worker_busy,
+                                                        &mut action.zoom_to_items,
                                                         &mut open_transfer_selection,
                                                         &mut bulk_delete_items,
                                                         &mut bulk_unload_items,
                                                     );
                                                     return;
+                                                }
+                                                if ui.button("Zoom to").clicked() {
+                                                    action.zoom_to_items = Some(vec![
+                                                        SelectedTreeItem::CadLayer(bnd_id.clone()),
+                                                    ]);
+                                                    ui.close();
+                                                }
+                                                ui.separator();
+                                                if is_editing_this {
+                                                    let save_lbl = if is_this_dirty {
+                                                        "Save Edits *"
+                                                    } else {
+                                                        "Save Edits"
+                                                    };
+                                                    if ui
+                                                        .add_enabled(
+                                                            !worker_busy && is_this_dirty,
+                                                            egui::Button::new(save_lbl),
+                                                        )
+                                                        .on_hover_text(
+                                                            "Save changes to .hvxgrp without closing edit session",
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        save_active_edit = true;
+                                                        ui.close();
+                                                    }
+                                                    if ui
+                                                        .add_enabled(
+                                                            !worker_busy,
+                                                            egui::Button::new("Save & Close Edit"),
+                                                        )
+                                                        .on_hover_text(
+                                                            "Save pending changes (if any) and close edit session",
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        save_and_close_edit = true;
+                                                        ui.close();
+                                                    }
+                                                    if ui
+                                                        .add_enabled(
+                                                            !worker_busy,
+                                                            egui::Button::new("Close Edit"),
+                                                        )
+                                                        .on_hover_text(
+                                                            "End edit session (prompts Save/Discard/Cancel if unsaved changes exist)",
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        close_active_edit = true;
+                                                        ui.close();
+                                                    }
+                                                    if ui
+                                                        .add_enabled(
+                                                            !worker_busy,
+                                                            egui::Button::new("Manage Metadata..."),
+                                                        )
+                                                        .on_hover_text(
+                                                            "Add, update, or remove metadata across all elements in this active edit layer",
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        manage_metadata_layer_id =
+                                                            Some(bnd_id.clone());
+                                                        ui.close();
+                                                    }
+                                                    ui.separator();
+                                                } else {
+                                                    let can_start_edit = !worker_busy
+                                                        && is_hvxgrp_layer
+                                                        && !is_missing
+                                                        && is_writable
+                                                        && !other_edit_dirty;
+                                                    let start_disabled_reason = if other_edit_dirty {
+                                                        "Save or Discard active dirty edit layer first"
+                                                    } else if !is_hvxgrp_layer {
+                                                        "Only .hvxgrp CAD layers can be edited"
+                                                    } else if is_missing {
+                                                        "Source .hvxgrp file is missing on disk"
+                                                    } else if !is_writable {
+                                                        "External Read-Only layer cannot be edited in place"
+                                                    } else {
+                                                        "Wait for background job to finish"
+                                                    };
+                                                    if ui
+                                                        .add_enabled(
+                                                            can_start_edit,
+                                                            egui::Button::new("Start Edit"),
+                                                        )
+                                                        .on_disabled_hover_text(
+                                                            start_disabled_reason,
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        start_edit_layer_id = Some(bnd_id.clone());
+                                                        ui.close();
+                                                    }
+                                                    ui.separator();
                                                 }
                                                 if can_build {
                                                     let tin_lbl = if has_surface {
@@ -943,6 +1139,22 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
                                                     ui.close();
                                                 }
                                             });
+                                            if is_editing_this {
+                                                let badge_lbl = if is_this_dirty {
+                                                    "[Editing*]"
+                                                } else {
+                                                    "[Editing]"
+                                                };
+                                                ui.label(
+                                                    crate::theme::text_mono(
+                                                        badge_lbl,
+                                                        crate::theme::SIZE_MICRO,
+                                                    )
+                                                    .italics()
+                                                    .color(EDITING_ACCENT),
+                                                )
+                                                .on_hover_text(&layer_hover);
+                                            }
                                             paint_external_badge(
                                                 ui,
                                                 origin_clone.as_ref(),
@@ -996,7 +1208,7 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
             let surf_header_resp = show_root_group_header(
                 ui,
                 "group_surfaces",
-                format!("Surfaces ({})", state.surfaces.len()),
+                format!("Surfaces ({active_surf_count})"),
                 paint_surfaces_icon,
                 |ui| {
                     if surface_groups.is_empty() {
@@ -1083,12 +1295,18 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
                                             &active_sel,
                                             compute_bulk_selection_flags(state, &active_sel),
                                             worker_busy,
+                                            &mut action.zoom_to_items,
                                             &mut open_transfer_selection,
                                             &mut bulk_delete_items,
                                             &mut bulk_unload_items,
                                         );
                                         return;
                                     }
+                                    if ui.button("Zoom to").clicked() {
+                                        action.zoom_to_items = Some(vec![group_item.clone()]);
+                                        ui.close();
+                                    }
+                                    ui.separator();
                                     if ui.button("Rename Group...").clicked() {
                                         open_rename_group =
                                             Some((GroupDomain::Surface, group_name.clone()));
@@ -1230,12 +1448,20 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
                                                     &initial_sel,
                                                     bulk_flags,
                                                     worker_busy,
+                                                    &mut action.zoom_to_items,
                                                     &mut open_transfer_selection,
                                                     &mut bulk_delete_items,
                                                     &mut bulk_unload_items,
                                                 );
                                                 return;
                                             }
+                                            if ui.button("Zoom to").clicked() {
+                                                action.zoom_to_items = Some(vec![
+                                                    SelectedTreeItem::Surface(surf_id.clone()),
+                                                ]);
+                                                ui.close();
+                                            }
+                                            ui.separator();
                                             let can_move_single = !worker_busy
                                                 && !is_missing
                                                 && (!is_external || is_writable);
@@ -1556,6 +1782,16 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
                             anno_total
                         ));
                         ui.horizontal_wrapped(|ui| {
+                            let group_ro_ext = state.is_cad_group_read_only_external(group_name);
+                            if ui
+                                .add_enabled(
+                                    !worker_busy && !group_ro_ext,
+                                    egui::Button::new("New Layer...").small(),
+                                )
+                                .clicked()
+                            {
+                                open_new_cad_layer_in_group = Some(group_name.clone());
+                            }
                             if ui.small_button("Import Layer...").clicked() {
                                 action.import_cad_layer_into_group = Some(group_name.clone());
                             }
@@ -2338,13 +2574,13 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
     }
 
     for id in unload_surface_ids {
-        if let Err(err) = state.unload_surface(&id) {
+        if let Err(err) = state.unload_surface_from_active_viewport(&id) {
             state.last_error = Some(err.to_string());
         }
     }
 
     for id in unload_boundary_ids {
-        if let Err(err) = state.unload_boundary(&id) {
+        if let Err(err) = state.unload_boundary_from_active_viewport(&id) {
             state.last_error = Some(err.to_string());
         }
     }
@@ -2361,8 +2597,40 @@ pub fn show_layer_tree(ui: &mut egui::Ui, state: &mut AppState) -> LayerTreeActi
         state.open_new_group_dialog(domain);
     }
 
+    if let Some(group_name) = open_new_cad_layer_in_group {
+        state.open_new_cad_layer_dialog(group_name);
+    }
+
     if let Some((domain, old_name)) = open_rename_group {
         state.open_rename_group_dialog(domain, old_name);
+    }
+
+    if let Some(layer_id) = start_edit_layer_id {
+        if let Err(err) = state.start_edit_session_from_tree(&layer_id) {
+            state.last_error = Some(err.to_string());
+        }
+    }
+
+    if save_active_edit {
+        if let Err(err) = state.save_active_edit_layer() {
+            state.last_error = Some(err.to_string());
+        }
+    }
+
+    if save_and_close_edit {
+        if let Err(err) = state.save_and_close_edit_session() {
+            state.last_error = Some(err.to_string());
+        }
+    }
+
+    if close_active_edit {
+        state.request_stop_edit_session();
+    }
+
+    if let Some(layer_id) = manage_metadata_layer_id {
+        if let Err(err) = state.open_manage_metadata_dialog(&layer_id) {
+            state.last_error = Some(err.to_string());
+        }
     }
 
     if let Some((domain, mode, layer_id)) = open_layer_transfer {
@@ -2449,11 +2717,13 @@ fn compute_bulk_selection_flags(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn show_bulk_selection_context_menu(
     ui: &mut egui::Ui,
     selection: &[SelectedTreeItem],
     flags: BulkSelectionFlags,
     worker_busy: bool,
+    zoom_to_items: &mut Option<Vec<SelectedTreeItem>>,
     open_transfer_selection: &mut Option<LayerTransferMode>,
     bulk_delete_items: &mut Option<Vec<SelectedTreeItem>>,
     bulk_unload_items: &mut Option<Vec<SelectedTreeItem>>,
@@ -2464,6 +2734,12 @@ fn show_bulk_selection_context_menu(
     let count = selection.len();
     let kind = first.kind().plural_label();
     ui.strong(format!("{count} {kind} selected"));
+    ui.separator();
+
+    if ui.button("Zoom to").clicked() {
+        *zoom_to_items = Some(selection.to_vec());
+        ui.close();
+    }
     ui.separator();
 
     if ui

@@ -1649,6 +1649,7 @@ dependencies = [
  "havex-geom",
  "havex-io",
  "havex-render",
+ "png 0.17.16",
  "rayon",
  "rfd",
  "serde_json",

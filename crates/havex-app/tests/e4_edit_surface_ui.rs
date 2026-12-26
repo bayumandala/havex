@@ -319,7 +319,8 @@ fn drape_polyline_and_point_insert_edges_and_outside_warn() {
         ],
     );
 
-    // 1. Drape WITH insert_edge_intersections = true
+    // 1. Drape WITH insert_edge_intersections = true (density off = raw TIN edge crossings)
+    state.edit.tool_params.sampling_density_m = 0.0;
     let res = state.edit_drape_selected(&surf_id, true).unwrap();
     match res {
         EditSurfaceDispatch::AppliedSync {
@@ -488,6 +489,8 @@ fn project_to_surface_no_insert_outside_warn_and_single_undo() {
         ],
     );
 
+    state.edit.tool_params.sampling_density_m = 0.0;
+    state.edit.tool_params.project_insert_edge_intersections = false;
     let res = state.edit_project_to_surface_selected(&surf_id).unwrap();
     assert_eq!(
         res,
@@ -678,6 +681,7 @@ fn heavy_surface_dispatches_via_worker_and_single_undo() {
         ],
     );
 
+    state.edit.tool_params.sampling_density_m = 0.0;
     let dispatch = state.edit_drape_selected(&surf_id, true).unwrap();
     assert!(
         matches!(dispatch, EditSurfaceDispatch::DispatchedWorker { .. }),
@@ -728,6 +732,257 @@ fn heavy_surface_dispatches_via_worker_and_single_undo() {
         orig.strings.polylines[1].vertices
     );
     assert!(!state.edit_can_undo());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn project_dialog_then_persistent_two_click_loop_until_esc() {
+    let (dir, mut state, layer_id) = setup_e4_edit_session("project_loop");
+    let orig = raw_for(&state, &layer_id).clone();
+    let poly_id = orig.entity_ids.polyline_ids[0];
+    let pt_id = orig.entity_ids.point_ids[0];
+
+    // Activate ProjectToRl with NO pre-selection -> opens dialog (`project_dialog_confirmed == false`)
+    state.element_inspect.selected_elements.clear();
+    state.edit.tool_params.project_rl = 90.0;
+    state.edit.tool_params.project_angle_deg = 45.0;
+    state.edit.tool_params.project_output_mode = havex_app::state::ElementOutputMode::CreateNew;
+    state.activate_edit_tool(EditTool::ProjectToRl).unwrap();
+    assert_eq!(state.edit.tool_workflow.phase, EditToolPhase::PickPoints);
+    assert!(!state.edit.tool_workflow.project_dialog_confirmed);
+
+    // Confirm dialog -> enters persistent pick-element -> pick-direction loop
+    state.edit_tool_confirm_selection().unwrap();
+    assert!(state.edit.tool_workflow.project_dialog_confirmed);
+    assert!(state.edit.tool_workflow.project_target_entity.is_none());
+
+    // Element 1: set target polyline (simulating click 1) -> click 2 on +Y side projects at 45°
+    state.edit.tool_workflow.project_target_entity = Some(havex_app::state::SourceEntityRef {
+        layer_id: layer_id.clone(),
+        kind: havex_app::state::EditEntityKind::Polyline,
+        entity_id: poly_id,
+    });
+    let committed = state
+        .edit_tool_handle_picked_point(Vec3::new(UTM_E + 5.0, UTM_N + 50.0, 90.0))
+        .unwrap();
+    assert!(!committed, "Project must stay active in loop until Esc");
+    assert_eq!(state.edit.active_tool, EditTool::ProjectToRl);
+    assert!(state.edit.tool_workflow.project_target_entity.is_none());
+    assert_eq!(
+        raw_for(&state, &layer_id).strings.polylines.len(),
+        orig.strings.polylines.len() + 1
+    );
+
+    // Element 2: project a point in the same persistent session without re-opening dialog
+    state.edit.tool_workflow.project_target_entity = Some(havex_app::state::SourceEntityRef {
+        layer_id: layer_id.clone(),
+        kind: havex_app::state::EditEntityKind::Point,
+        entity_id: pt_id,
+    });
+    let _ = state
+        .edit_tool_handle_picked_point(Vec3::new(UTM_E, UTM_N, 90.0))
+        .unwrap();
+    assert_eq!(state.edit.active_tool, EditTool::ProjectToRl);
+    assert_eq!(
+        raw_for(&state, &layer_id).points.points.len(),
+        orig.points.points.len() + 1
+    );
+    assert!((raw_for(&state, &layer_id).points.points.last().unwrap().z - 90.0).abs() <= EPS);
+
+    // Esc exits Project loop cleanly
+    state.cancel_active_edit_tool();
+    assert_eq!(state.edit.active_tool, EditTool::None);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn project_angled_inward_and_outward_removes_self_intersections() {
+    // U-shaped closed polygon with a narrow notch (width 4 m) at Z = 100.
+    // Projecting inward by 10 m (45° to RL 90) or outward into the notch creates a bowtie
+    // that MUST be trimmed cleanly without any remaining non-adjacent XY self-intersections.
+    let poly = vec![
+        Vec3::new(UTM_E + 0.0, UTM_N + 0.0, 100.0),
+        Vec3::new(UTM_E + 60.0, UTM_N + 0.0, 100.0),
+        Vec3::new(UTM_E + 60.0, UTM_N + 40.0, 100.0),
+        Vec3::new(UTM_E + 32.0, UTM_N + 40.0, 100.0),
+        Vec3::new(UTM_E + 32.0, UTM_N + 28.0, 100.0),
+        Vec3::new(UTM_E + 28.0, UTM_N + 28.0, 100.0),
+        Vec3::new(UTM_E + 28.0, UTM_N + 40.0, 100.0),
+        Vec3::new(UTM_E + 0.0, UTM_N + 40.0, 100.0),
+    ];
+
+    // Outward angled projection into the narrow 4 m notch at 45° to RL 90 (horiz = 10 m)
+    let out_proj =
+        havex_geom::project_to_rl_angled(&poly, true, 90.0, 45.0, havex_geom::OffsetSide::Outward)
+            .unwrap();
+    assert!(out_proj.len() >= 4);
+    for &v in &out_proj {
+        assert!((v.z - 90.0).abs() <= EPS);
+    }
+    let out_si = havex_geom::edit_utilities::find_self_intersection_candidates(&Polyline3D {
+        vertices: out_proj.clone(),
+        closed: true,
+        layer: String::new(),
+        string_id: None,
+    });
+    assert!(
+        out_si.is_empty(),
+        "outward angled project must have zero self-intersections, got {}",
+        out_si.len()
+    );
+
+    // Inward angled projection on an open U-turn polyline with narrow gap
+    let open_u = vec![
+        Vec3::new(UTM_E + 0.0, UTM_N + 0.0, 100.0),
+        Vec3::new(UTM_E + 20.0, UTM_N + 0.0, 100.0),
+        Vec3::new(UTM_E + 20.0, UTM_N + 4.0, 100.0),
+        Vec3::new(UTM_E + 0.0, UTM_N + 4.0, 100.0),
+    ];
+    let in_proj =
+        havex_geom::project_to_rl_angled(&open_u, false, 90.0, 45.0, havex_geom::OffsetSide::Left)
+            .unwrap();
+    assert!(in_proj.len() >= 2);
+    let in_si = havex_geom::edit_utilities::find_self_intersection_candidates(&Polyline3D {
+        vertices: in_proj.clone(),
+        closed: false,
+        layer: String::new(),
+        string_id: None,
+    });
+    assert!(
+        in_si.is_empty(),
+        "open angled project must have zero self-intersections, got {}",
+        in_si.len()
+    );
+}
+
+#[test]
+fn project_by_height_dialog_and_persistent_loop_supports_positive_and_negative_dz() {
+    let (dir, mut state, layer_id) = setup_e4_edit_session("project_height");
+    let orig = raw_for(&state, &layer_id).clone();
+    let poly_id = orig.entity_ids.polyline_ids[0];
+    let orig_z0 = orig.strings.polylines[0].vertices[0].z;
+
+    state.activate_edit_tool(EditTool::ProjectByHeight).unwrap();
+    assert!(!state.edit.tool_workflow.project_dialog_confirmed);
+    state.edit.tool_params.project_height_delta_z = -10.0;
+    state.edit.tool_params.project_angle_deg = 45.0;
+    state.edit.tool_params.project_output_mode = havex_app::state::ElementOutputMode::CreateNew;
+
+    state.edit_tool_confirm_project_dialog(false).unwrap();
+    assert!(state.edit.tool_workflow.project_dialog_confirmed);
+
+    state.edit.tool_workflow.project_target_entity = Some(havex_app::state::SourceEntityRef {
+        layer_id: layer_id.clone(),
+        kind: havex_app::state::EditEntityKind::Polyline,
+        entity_id: poly_id,
+    });
+    let committed = state
+        .edit_tool_handle_picked_point(Vec3::new(UTM_E + 5.0, UTM_N + 50.0, orig_z0))
+        .unwrap();
+    assert!(!committed, "ProjectByHeight must stay active until Esc");
+    assert_eq!(state.edit.active_tool, EditTool::ProjectByHeight);
+    let created = raw_for(&state, &layer_id).strings.polylines.last().unwrap();
+    assert!((created.vertices[0].z - (orig_z0 - 10.0)).abs() <= 1e-6);
+
+    // Positive ΔZ = +10m in the same tool
+    state.edit.tool_params.project_height_delta_z = 10.0;
+    state.edit.tool_workflow.project_target_entity = Some(havex_app::state::SourceEntityRef {
+        layer_id: layer_id.clone(),
+        kind: havex_app::state::EditEntityKind::Polyline,
+        entity_id: poly_id,
+    });
+    let _ = state
+        .edit_tool_handle_picked_point(Vec3::new(UTM_E + 5.0, UTM_N + 50.0, orig_z0))
+        .unwrap();
+    let created_up = raw_for(&state, &layer_id).strings.polylines.last().unwrap();
+    assert!((created_up.vertices[0].z - (orig_z0 + 10.0)).abs() <= 1e-6);
+
+    state.cancel_active_edit_tool();
+    assert_eq!(state.edit.active_tool, EditTool::None);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sampling_density_applies_to_project_drape_and_offset_and_zero_disables() {
+    let (dir, mut state, layer_id) = setup_e4_edit_session("sampling_density_ui");
+    let tin = build_tilted_grid_tin(4, 4, 20.0, 20.0);
+    let surf_id = state.add_surface_tin("DENSITY_TIN", tin, None).unwrap();
+
+    // Default sampling density is 20.0 m.
+    assert!((state.edit.tool_params.sampling_density_m - 20.0).abs() <= 1e-9);
+
+    // Replace polyline 0 with a 2-vertex 100m straight line inside the TIN footprint (0..80m -> use 60m).
+    let poly_id = {
+        let raw = raw_for(&state, &layer_id);
+        raw.entity_ids.polyline_ids[0]
+    };
+    {
+        let bnd = state
+            .boundaries
+            .iter_mut()
+            .find(|b| b.id == layer_id)
+            .unwrap();
+        let raw = bnd.raw_data.as_mut().unwrap();
+        raw.strings.polylines[0].vertices = vec![
+            Vec3::new(UTM_E + 5.0, UTM_N + 20.0, 100.0),
+            Vec3::new(UTM_E + 65.0, UTM_N + 20.0, 100.0),
+        ];
+    }
+    select_entities(
+        &mut state,
+        vec![ViewportElementRef {
+            layer_id: layer_id.clone(),
+            kind: InspectedElementKind::Line,
+            element_id: poly_id,
+        }],
+    );
+
+    // 1. Project To RL with default 20m density: 60m line -> 4 vertices (0, 20, 40, 60).
+    state.edit_project_to_rl_selected(120.0).unwrap();
+    assert_eq!(
+        raw_for(&state, &layer_id).strings.polylines[0]
+            .vertices
+            .len(),
+        4
+    );
+    state.edit_undo().unwrap();
+    assert_eq!(
+        raw_for(&state, &layer_id).strings.polylines[0]
+            .vertices
+            .len(),
+        2
+    );
+
+    // 2. Project To RL with density = 0 (off): stays 2 vertices.
+    state.edit.tool_params.sampling_density_m = 0.0;
+    state.edit_project_to_rl_selected(120.0).unwrap();
+    assert_eq!(
+        raw_for(&state, &layer_id).strings.polylines[0]
+            .vertices
+            .len(),
+        2
+    );
+    state.edit_undo().unwrap();
+
+    // 3. Drape with 20m density: 60m line -> 4 vertices, all Z on tilted plane.
+    state.edit.tool_params.sampling_density_m = 20.0;
+    state.edit_drape_selected(&surf_id, true).unwrap();
+    let draped_verts = &raw_for(&state, &layer_id).strings.polylines[0].vertices;
+    assert_eq!(draped_verts.len(), 4);
+    for &v in draped_verts {
+        assert!((v.z - tilted_plane_z(v.x, v.y)).abs() <= EPS);
+    }
+    state.edit_undo().unwrap();
+
+    // 4. Offset with 20m density: 60m line -> created offset has 4 vertices.
+    let created = state
+        .edit_offset_selected(5.0, havex_geom::OffsetSide::Left, 0.0)
+        .unwrap();
+    assert_eq!(created, 1);
+    let offset_poly = raw_for(&state, &layer_id).strings.polylines.last().unwrap();
+    assert_eq!(offset_poly.vertices.len(), 4);
 
     let _ = fs::remove_dir_all(&dir);
 }

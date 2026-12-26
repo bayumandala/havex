@@ -180,7 +180,8 @@ fn offset_open_and_closed_strings_positive_and_negative_dz_undo_redo() {
     let open_id = orig.entity_ids.polyline_ids[0];
     let closed_id = orig.entity_ids.polyline_ids[1];
 
-    // 1. Offset open string Left by 5.0 m, Δz = +3.5 m
+    // 1. Offset open string Left by 5.0 m, Δz = +3.5 m (density off = exact raw offset vertices)
+    state.edit.tool_params.sampling_density_m = 0.0;
     select_entities(
         &mut state,
         vec![ViewportElementRef {
@@ -286,15 +287,11 @@ fn offset_open_and_closed_strings_positive_and_negative_dz_undo_redo() {
 }
 
 #[test]
-fn copy_parallel_fixes_dz_zero_and_commits_single_changeset() {
+fn copy_parallel_copies_along_xy_direction_preserving_elevation_in_single_changeset() {
     let (dir, mut state, layer_id) = setup_e5_edit_session("copy_parallel");
     let orig = raw_for(&state, &layer_id).clone();
 
-    // Set non-zero offset_delta_z to prove Copy › Parallel ignores it and forces Δz = 0.0
-    state.edit.tool_params.offset_delta_z = -12.5;
-    state.edit.tool_params.parallel_distance = 4.0;
-    state.edit.tool_params.parallel_side = OffsetSide::Right;
-
+    // Select Line (Z=100), Polygon (Z=120), Point (Z=95), and Text (Z=95)
     select_entities(
         &mut state,
         vec![
@@ -308,70 +305,6 @@ fn copy_parallel_fixes_dz_zero_and_commits_single_changeset() {
                 kind: InspectedElementKind::Polygon,
                 element_id: orig.entity_ids.polyline_ids[1],
             },
-        ],
-    );
-
-    let created = state
-        .edit_copy_parallel_selected(4.0, OffsetSide::Right)
-        .unwrap();
-    assert_eq!(created, 2);
-
-    let after = raw_for(&state, &layer_id).clone();
-    verify_raw_import_invariants(&after).unwrap();
-    assert_eq!(after.strings.polylines.len(), 4);
-
-    // Open string offset Right (-Y) by 4.0 m, Z stays exactly 100.0
-    let p_open = &after.strings.polylines[2];
-    assert_vec3_near(
-        p_open.vertices[0],
-        Vec3::new(UTM_E + 0.0, UTM_N - 4.0, 100.0),
-        EPS,
-    );
-    assert_vec3_near(
-        p_open.vertices[1],
-        Vec3::new(UTM_E + 40.0, UTM_N - 4.0, 100.0),
-        EPS,
-    );
-    // Closed string Z stays exactly 120.0
-    for &v in &after.strings.polylines[3].vertices {
-        assert!((v.z - 120.0).abs() <= EPS);
-    }
-
-    // Single undo removes BOTH created polylines in one step
-    let _ = state.edit_undo().unwrap();
-    assert_eq!(raw_for(&state, &layer_id).strings.polylines.len(), 2);
-    assert!(!state.edit_can_undo());
-
-    // Redo restores both
-    let _ = state.edit_redo().unwrap();
-    assert_eq!(raw_for(&state, &layer_id).strings.polylines.len(), 4);
-
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn interactive_lifecycle_select_confirm_cancel_and_non_polyline_warn() {
-    let (dir, mut state, layer_id) = setup_e5_edit_session("lifecycle");
-    let orig = raw_for(&state, &layer_id).clone();
-
-    // 1. Activate Offset with empty selection -> enters SelectElements phase
-    state.activate_edit_tool(EditTool::Offset).unwrap();
-    assert_eq!(state.interaction_mode, InteractionMode::EditTool);
-    assert_eq!(state.edit.active_tool, EditTool::Offset);
-    assert_eq!(
-        state.edit.tool_workflow.phase,
-        EditToolPhase::SelectElements
-    );
-
-    // 2. Select mixed entities (open polyline + point + text) and press Enter -> advances to PickPoints & warns
-    select_entities(
-        &mut state,
-        vec![
-            ViewportElementRef {
-                layer_id: layer_id.clone(),
-                kind: InspectedElementKind::Line,
-                element_id: orig.entity_ids.polyline_ids[0],
-            },
             ViewportElementRef {
                 layer_id: layer_id.clone(),
                 kind: InspectedElementKind::Point,
@@ -384,40 +317,177 @@ fn interactive_lifecycle_select_confirm_cancel_and_non_polyline_warn() {
             },
         ],
     );
-    state.edit_tool_confirm_selection().unwrap();
-    assert_eq!(state.edit.tool_workflow.phase, EditToolPhase::PickPoints);
-    assert!(
-        state
-            .feedback
-            .entries()
-            .iter()
-            .any(|e| e.level == FeedbackLevel::Warn && e.message.contains("ignored 2")),
-        "expected WARN in Feedback for ignored Point and Text elements"
-    );
 
-    // 3. Cancel via Esc -> leaves data untouched and returns to Navigate
+    // Direction from base -> dir_pt is 3-4-5 in XY with a large ΔZ (+500 m) that MUST be ignored.
+    let base = Vec3::new(UTM_E + 10.0, UTM_N + 20.0, 50.0);
+    let dir_pt = Vec3::new(UTM_E + 16.0, UTM_N + 28.0, 550.0); // ΔXY = (6, 8), unit = (0.6, 0.8)
+    let created = state
+        .edit_copy_parallel_selected(base, dir_pt, 5.0, 3)
+        .unwrap();
+    // 4 elements × 3 copies = 12 created entities
+    assert_eq!(created.len(), 12);
+
+    let after = raw_for(&state, &layer_id).clone();
+    verify_raw_import_invariants(&after).unwrap();
+    assert_eq!(after.strings.polylines.len(), 2 + 2 * 3);
+    assert_eq!(after.points.points.len(), 1 + 3);
+    assert_eq!(after.texts.len(), 1 + 3);
+
+    // Step vector = (0.6 * 5, 0.8 * 5, 0) = (3.0, 4.0, 0.0)
+    // Open line copy #1..#3: Z stays 100.0
+    for k in 1..=3 {
+        let p_open = &after.strings.polylines[1 + k];
+        assert_vec3_near(
+            p_open.vertices[0],
+            Vec3::new(UTM_E + 3.0 * k as f64, UTM_N + 4.0 * k as f64, 100.0),
+            EPS,
+        );
+        assert_vec3_near(
+            p_open.vertices[1],
+            Vec3::new(UTM_E + 40.0 + 3.0 * k as f64, UTM_N + 4.0 * k as f64, 100.0),
+            EPS,
+        );
+    }
+    // Closed polygon copies: Z stays 120.0
+    for k in 1..=3 {
+        let poly = &after.strings.polylines[4 + k];
+        for &v in &poly.vertices {
+            assert!((v.z - 120.0).abs() <= EPS);
+        }
+    }
+    // Point & Text copies: Z preserved exactly
+    let orig_pt = orig.points.points[0];
+    let orig_tx = orig.texts[0].position;
+    for k in 1..=3 {
+        assert_vec3_near(
+            after.points.points[k],
+            Vec3::new(
+                orig_pt.x + 3.0 * k as f64,
+                orig_pt.y + 4.0 * k as f64,
+                orig_pt.z,
+            ),
+            EPS,
+        );
+        assert_vec3_near(
+            after.texts[k].position,
+            Vec3::new(
+                orig_tx.x + 3.0 * k as f64,
+                orig_tx.y + 4.0 * k as f64,
+                orig_tx.z,
+            ),
+            EPS,
+        );
+    }
+
+    // Coincident XY base & direction point must fail even if Z differs
+    let err = state.edit_copy_parallel_selected(
+        Vec3::new(UTM_E, UTM_N, 10.0),
+        Vec3::new(UTM_E, UTM_N, 99.0),
+        5.0,
+        2,
+    );
+    assert!(err.is_err());
+
+    // Single undo removes ALL 12 created entities in one step
+    let _ = state.edit_undo().unwrap();
+    let undone = raw_for(&state, &layer_id);
+    assert_eq!(undone.strings.polylines.len(), 2);
+    assert_eq!(undone.points.points.len(), 1);
+    assert_eq!(undone.texts.len(), 1);
+    assert!(!state.edit_can_undo());
+
+    // Redo restores all 12
+    let _ = state.edit_redo().unwrap();
+    let redone = raw_for(&state, &layer_id);
+    assert_eq!(redone.strings.polylines.len(), 8);
+    assert_eq!(redone.points.points.len(), 4);
+    assert_eq!(redone.texts.len(), 4);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn interactive_lifecycle_select_confirm_cancel_and_copy_parallel_two_pick_flow() {
+    let (dir, mut state, layer_id) = setup_e5_edit_session("lifecycle");
+    let orig = raw_for(&state, &layer_id).clone();
+
+    // 1. Activate Offset -> immediately opens Distance dialog (`PickPoints`, unconfirmed)
+    state.activate_edit_tool(EditTool::Offset).unwrap();
+    assert_eq!(state.interaction_mode, InteractionMode::EditTool);
+    assert_eq!(state.edit.active_tool, EditTool::Offset);
+    assert_eq!(state.edit.tool_workflow.phase, EditToolPhase::PickPoints);
+    assert!(!state.edit.tool_workflow.offset_dialog_confirmed);
+
+    // Confirm Offset dialog -> enters persistent pick-element -> pick-side loop
+    state.edit_tool_confirm_selection().unwrap();
+    assert!(state.edit.tool_workflow.offset_dialog_confirmed);
+
+    // 2. Cancel via Esc -> leaves data untouched and returns to Navigate
     state.cancel_active_edit_tool();
     assert_eq!(state.edit.active_tool, EditTool::None);
     assert_eq!(state.interaction_mode, InteractionMode::Navigate);
     assert_eq!(raw_for(&state, &layer_id).strings.polylines.len(), 2);
     assert!(!state.edit_can_undo());
 
-    // 4. Activate CopyParallel with existing selection -> goes directly to PickPoints, Enter commits
-    state.edit.tool_params.parallel_distance = 3.0;
-    state.edit.tool_params.parallel_side = OffsetSide::Left;
-    state.edit.tool_params.offset_delta_z = 99.0; // must NOT affect CopyParallel
+    // 3. Activate CopyParallel with selection -> Pick base (1/2) -> Pick direction (2/2) ->
+    //    set distance & count -> live preview works even with hover=None -> confirm commits
+    select_entities(
+        &mut state,
+        vec![ViewportElementRef {
+            layer_id: layer_id.clone(),
+            kind: InspectedElementKind::Line,
+            element_id: orig.entity_ids.polyline_ids[0],
+        }],
+    );
     state.activate_edit_tool(EditTool::CopyParallel).unwrap();
     assert_eq!(state.edit.tool_workflow.phase, EditToolPhase::PickPoints);
 
+    // Confirming before picking 2 points must fail
+    assert!(state.edit_tool_confirm_selection().is_err());
+
+    // Pick 1: base point
+    let committed1 = state
+        .edit_tool_handle_picked_point(Vec3::new(UTM_E, UTM_N, 100.0))
+        .unwrap();
+    assert!(!committed1);
+    assert_eq!(state.edit.tool_workflow.picked_points.len(), 1);
+
+    // Pick 2: direction point (+Y), does NOT auto-commit (waits for distance & count)
+    let committed2 = state
+        .edit_tool_handle_picked_point(Vec3::new(UTM_E, UTM_N + 10.0, 250.0))
+        .unwrap();
+    assert!(!committed2);
+    assert_eq!(state.edit.tool_workflow.picked_points.len(), 2);
+
+    // Enter distance & count and check live preview with live_hover_point = None
+    state.edit.tool_params.parallel_distance = 3.0;
+    state.edit.tool_params.parallel_count = 2;
+    state.edit.tool_workflow.live_hover_point = None;
+    let preview = state.compute_edit_tool_live_preview();
+    assert_eq!(preview.polylines.len(), 2);
+
+    // Backspace pops direction point, then re-pick direction (+Y)
+    state.edit_tool_pop_draft_point();
+    assert_eq!(state.edit.tool_workflow.picked_points.len(), 1);
+    let _ = state
+        .edit_tool_handle_picked_point(Vec3::new(UTM_E, UTM_N + 10.0, 250.0))
+        .unwrap();
+
+    // Confirm -> commits 2 copies at +3.0 m and +6.0 m in +Y with Z=100.0 preserved
     state.edit_tool_confirm_selection().unwrap();
     assert_eq!(state.edit.active_tool, EditTool::None);
     assert_eq!(state.interaction_mode, InteractionMode::Navigate);
 
     let after = raw_for(&state, &layer_id);
-    assert_eq!(after.strings.polylines.len(), 3);
+    assert_eq!(after.strings.polylines.len(), 4);
     assert_vec3_near(
         after.strings.polylines[2].vertices[0],
         Vec3::new(UTM_E + 0.0, UTM_N + 3.0, 100.0),
+        EPS,
+    );
+    assert_vec3_near(
+        after.strings.polylines[3].vertices[0],
+        Vec3::new(UTM_E + 0.0, UTM_N + 6.0, 100.0),
         EPS,
     );
 

@@ -1975,7 +1975,135 @@ impl AppState {
         Ok(result_ids)
     }
 
-    fn resolve_writable_cad_group_hvxgrp(&self, target_group: &str) -> Option<PathBuf> {
+    /// Create a new empty CAD layer inside `group_name`.
+    /// Persists into the group's `.hvxgrp` container when backed by a writable project container.
+    pub fn create_empty_cad_layer(
+        &mut self,
+        group_name: &str,
+        layer_name: &str,
+    ) -> Result<String, AppError> {
+        let trimmed_group = group_name.trim();
+        if trimmed_group.is_empty() {
+            return Err(AppError::InvalidParameter(
+                "group name cannot be empty".to_string(),
+            ));
+        }
+        let trimmed_layer = layer_name.trim();
+        if trimmed_layer.is_empty() {
+            return Err(AppError::InvalidParameter(
+                "layer name cannot be empty".to_string(),
+            ));
+        }
+        if trimmed_layer.chars().any(char::is_control) {
+            return Err(AppError::InvalidParameter(format!(
+                "layer name '{trimmed_layer}' contains invalid control characters"
+            )));
+        }
+
+        let resolved_group = self
+            .ordered_cad_groups()
+            .into_iter()
+            .find(|(g, _)| g.eq_ignore_ascii_case(trimmed_group))
+            .map(|(g, _)| g)
+            .ok_or_else(|| AppError::LayerNotFound(trimmed_group.to_string()))?;
+
+        if self.is_cad_group_read_only_external(&resolved_group) {
+            return Err(AppError::InvalidParameter(format!(
+                "Cannot create layer in External Read-Only CAD group '{resolved_group}'."
+            )));
+        }
+        if self.boundaries.iter().any(|b| {
+            b.resolved_file_group()
+                .eq_ignore_ascii_case(&resolved_group)
+                && b.name.eq_ignore_ascii_case(trimmed_layer)
+        }) {
+            return Err(AppError::InvalidParameter(format!(
+                "Layer '{trimmed_layer}' already exists in CAD group '{resolved_group}'."
+            )));
+        }
+
+        let mut raw = RawImportData::default();
+        raw.ensure_entity_ids();
+
+        let (id, final_name) =
+            if let Some(target_path) = self.resolve_writable_cad_group_hvxgrp(&resolved_group) {
+                if let Some(parent) = target_path.parent() {
+                    std::fs::create_dir_all(parent).map_err(IoError::Io)?;
+                }
+                let safe_opts = self.safe_write_opts_for(&target_path);
+                let input = HvxGrpLayerInput {
+                    name: trimmed_layer.to_string(),
+                    data: raw.clone(),
+                    source_file: None,
+                    source_sha256: None,
+                };
+                let (new_index, final_names, fp) = upsert_layers_into_hvxgrp(
+                    &target_path,
+                    &[input],
+                    LayerConflictPolicy::AutoRename,
+                    &safe_opts,
+                )
+                .map_err(|err| self.handle_mutation_io_error(err))?;
+                let final_name = final_names
+                    .into_iter()
+                    .next()
+                    .unwrap_or_else(|| trimmed_layer.to_string());
+                let new_entry = find_hvxgrp_entry(&new_index, &final_name)
+                    .cloned()
+                    .ok_or_else(|| {
+                        IoError::InvalidHvxGrp(format!(
+                            "created layer '{final_name}' missing from '{}'",
+                            target_path.display()
+                        ))
+                    })?;
+
+                self.refresh_hvxgrp_cold_indices(&target_path, &new_index);
+                self.loaded_file_fingerprints
+                    .insert(target_path.clone(), fp);
+
+                let id = self.add_cad_layer(
+                    resolved_group.clone(),
+                    final_name.clone(),
+                    raw,
+                    Vec::new(),
+                    Some(target_path.clone()),
+                    None,
+                )?;
+                if let Some(bnd) = self.boundaries.iter_mut().find(|b| b.id == id) {
+                    bnd.hvxgrp_cold_source = Some(HvxGrpColdSource {
+                        path: target_path,
+                        index: new_index,
+                        entry: new_entry,
+                    });
+                    bnd.visible = true;
+                }
+                self.refresh_workspace_entries_sync();
+                (id, final_name)
+            } else {
+                let final_name = trimmed_layer.to_string();
+                let id = self.add_cad_layer(
+                    resolved_group.clone(),
+                    final_name.clone(),
+                    raw,
+                    Vec::new(),
+                    None,
+                    None,
+                )?;
+                if let Some(bnd) = self.boundaries.iter_mut().find(|b| b.id == id) {
+                    bnd.visible = true;
+                }
+                (id, final_name)
+            };
+
+        self.select_single_tree_item(SelectedTreeItem::CadLayer(id.clone()));
+        self.status_message =
+            format!("Created empty CAD layer '{final_name}' in '{resolved_group}'.");
+        self.last_error = None;
+        self.mark_project_dirty();
+        Ok(id)
+    }
+
+    pub(crate) fn resolve_writable_cad_group_hvxgrp(&self, target_group: &str) -> Option<PathBuf> {
         if let Some(existing) = self.boundaries.iter().find_map(|b| {
             if b.resolved_file_group().eq_ignore_ascii_case(target_group)
                 && (!b.is_external() || b.is_writable())

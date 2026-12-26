@@ -1,7 +1,9 @@
 pub mod analyse;
 pub mod batch_section;
+pub mod contour_dialog;
 pub mod cross_section;
 pub mod diagnostics;
+pub mod draw_dialog;
 pub mod edit_dialogs;
 pub mod element_inspect;
 pub mod export_havvr;
@@ -10,6 +12,7 @@ pub mod layer_tree;
 pub mod project_explorer;
 pub mod project_settings;
 pub mod ribbon;
+pub mod selection_dialogs;
 pub mod spec_dialog;
 pub mod viewport3d;
 pub mod volume_dialog;

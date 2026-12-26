@@ -6,23 +6,26 @@
 //! 3D viewport stays responsive at 60 FPS and jobs can be cancelled cleanly without panic or deadlock.
 
 use havex_domain::{
-    AssetOrigin, CustomOverlaySpec, ExportConventions, ExternalLinkStatus, GeoRefCalibration,
-    LayerAuditRecipe, MultiSeamSrReport, OverdigReport, OverlayDashStyle, PlanReviewSummaryReport,
-    ProjectMode, SanitizeConfig, SanitizeRecipe, UnitSettings, VolumeReport,
+    AnnotationPlacement, AssetOrigin, ContourLineStyleSpec, CustomOverlaySpec, ElementAnnotation,
+    ExportConventions, ExternalLinkStatus, GeoRefCalibration, LayerAuditRecipe, MultiSeamSrReport,
+    OverdigReport, OverlayDashStyle, PlanReviewSummaryReport, ProjectMode, SanitizeConfig,
+    SanitizeRecipe, UnitSettings, VolumeReport,
 };
 use havex_geom::{
-    boundary_polygons_overlap_2d, build_cdt, clip_tin_to_boundaries, compute_multi_seam_sr,
-    compute_multi_seam_sr_by_elevation, compute_overdig_underdig, compute_plan_review,
-    compute_tin_volume, compute_tin_volume_by_elevation, compute_tin_volume_overlaps,
-    drape_polyline, extract_contours, filter_max_edge_length_scoped, generate_batch_section_lines,
+    boundary_polygons_overlap_2d, build_cdt, clip_tin_to_inclusive_exclusive,
+    compute_multi_seam_sr, compute_multi_seam_sr_by_elevation, compute_overdig_underdig,
+    compute_plan_review, compute_tin_volume, compute_tin_volume_by_elevation,
+    compute_tin_volume_overlaps, drape_polyline_with_density, extract_contours,
+    extract_contours_advanced, filter_max_edge_length_scoped, generate_batch_section_lines,
     measure_surface_area_in_polygon, measure_surface_profile, project_to_surface,
-    slice_multi_seam_section, slice_surface_with_bvh, BatchSectionConfig, BatchSectionItem,
-    BoundaryFeature, BoundaryPolygon, ContourOptions, EdgeLengthMode, EdgeTrimScope,
-    ElevationSlice, FlatBvh, MultiSeamGeomResult, MultiSeamSectionResult, OverdigGeomResult,
-    PlanReviewGeomResult, PlanReviewMode, PlanReviewOptions, SeamGeomResult, SeamInput,
-    SeamSectionProfile, SeamSectionSpec, SectionPolyline, SurfaceAreaInPolygonMetrics,
-    SurfaceProfileMetrics, SurfaceSectionProfile, TextAnnotation, TinMesh, TinVolumeOverlapSummary,
-    TinVolumeResult, Vec3, SR_MIN_COAL_TON,
+    project_to_surface_with_density, slice_multi_seam_section, slice_surface_with_bvh,
+    AdvancedContourOptions, BatchSectionConfig, BatchSectionItem, BoundaryFeature, BoundaryPolygon,
+    ContourMode, ContourOptions, EdgeLengthMode, EdgeTrimScope, ElevationSlice, FlatBvh,
+    MultiSeamGeomResult, MultiSeamSectionResult, OffsetSide, OverdigGeomResult,
+    PlanReviewGeomResult, PlanReviewMode, PlanReviewOptions, Polyline3D, SamplingDensityOptions,
+    SeamGeomResult, SeamInput, SeamSectionProfile, SeamSectionSpec, SectionPolyline,
+    SurfaceAreaInPolygonMetrics, SurfaceProfileMetrics, SurfaceSectionProfile, TextAnnotation,
+    TinMesh, TinVolumeOverlapSummary, TinVolumeResult, Vec3, SR_MIN_COAL_TON,
 };
 use havex_io::{
     adopt_dgn_as_hvxgrp, adopt_external_asset, apply_gps_zip_suffix, compute_file_fingerprint,
@@ -36,12 +39,13 @@ use havex_io::{
     write_multi_seam_sr_csv_with_options, write_overdig_report_csv_with_options,
     write_section_csv_with_options, write_section_dxf, write_tin_dxf_3dface_with_breaklines,
     write_volume_report_csv_with_options, AdoptTargetFolder, AsciiFormatConfig, BoundaryHoleMode,
-    ContourDxfMode, DgnReadOptions, DiagnosticReport, DxfReadOptions, ExtraSectionSurfaceInput,
-    FileFingerprint, Havvr2dExportInput, Havvr2dLayerSpec, Havvr3dExportInput, Havvr3dSurfaceInput,
-    HavvrPackageExportResult, HvxGrpIndex, HvxSfcIndex, HvxSfcSurfaceEntry, HvxSfcSurfaceInput,
-    IoError, PlanReviewExportInput, PlanReviewExportResult, ProjectBundle, ProjectFsEntry,
-    ProjectOpenKind, RawImportData, RestoreOutcome, SafeWriteOptions, SectionDxfOptions,
-    SurfaceConflictPolicy, DEFAULT_MAX_BACKUPS,
+    CadEntityStyle, ContourDxfMode, DgnReadOptions, DiagnosticReport, DxfReadOptions,
+    ExtraSectionSurfaceInput, FileFingerprint, Havvr2dExportInput, Havvr2dLayerSpec,
+    Havvr3dExportInput, Havvr3dSurfaceInput, HavvrPackageExportResult, HvxGrpIndex, HvxSfcIndex,
+    HvxSfcSurfaceEntry, HvxSfcSurfaceInput, IoError, LineTypePattern, PlanReviewExportInput,
+    PlanReviewExportResult, ProjectBundle, ProjectFsEntry, ProjectOpenKind, RawImportData,
+    RestoreOutcome, SafeWriteOptions, SectionDxfOptions, SurfaceConflictPolicy,
+    DEFAULT_MAX_BACKUPS,
 };
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -71,20 +75,32 @@ pub enum ExternalTargetRef {
 }
 
 /// Surface elevation operation kind dispatched for heavy TIN surfaces in E4 edit tools.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum EditSurfaceOpKind {
-    Drape { insert_edge_intersections: bool },
-    ProjectToSurface,
+    Drape {
+        insert_edge_intersections: bool,
+        create_new: bool,
+        sampling_density_m: f64,
+    },
+    ProjectToSurface {
+        angle_deg: f64,
+        side: OffsetSide,
+        create_new: bool,
+        insert_edge_intersections: bool,
+        sampling_density_m: f64,
+    },
 }
 
 /// Entity geometry input sent to the background worker for E4 Drape / Project › To Surface.
 #[derive(Debug, Clone)]
 pub enum EditSurfaceEntityInput {
     Point {
+        source_layer_id: String,
         entity_id: u64,
         position: Vec3,
     },
     Polyline {
+        source_layer_id: String,
         entity_id: u64,
         vertices: Vec<Vec3>,
         closed: bool,
@@ -94,8 +110,16 @@ pub enum EditSurfaceEntityInput {
 /// Entity geometry output returned by the background worker for E4 Drape / Project › To Surface.
 #[derive(Debug, Clone)]
 pub enum EditSurfaceEntityOutput {
-    Point { entity_id: u64, position: Vec3 },
-    Polyline { entity_id: u64, vertices: Vec<Vec3> },
+    Point {
+        source_layer_id: String,
+        entity_id: u64,
+        position: Vec3,
+    },
+    Polyline {
+        source_layer_id: String,
+        entity_id: u64,
+        vertices: Vec<Vec3>,
+    },
 }
 
 /// Progress update emitted from a background worker to the UI thread.
@@ -763,6 +787,50 @@ pub enum JobRequest {
         bvh: Arc<FlatBvh>,
         entities: Vec<EditSurfaceEntityInput>,
     },
+    /// Generate contour CAD lines from a Surface TIN or CAD layer(s) (`Home › Graphics › Contour`).
+    GenerateContours {
+        source: Box<ContourJobSource>,
+        options: AdvancedContourOptions,
+        style: ContourJobStyleConfig,
+        output_group_name: String,
+        output_layer_name: String,
+        append: bool,
+        close_on_finish: bool,
+    },
+}
+
+/// Source geometry input for [`JobRequest::GenerateContours`].
+#[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
+pub enum ContourJobSource {
+    Surface {
+        name: String,
+        tin: Arc<TinMesh>,
+    },
+    CadLayers {
+        layer_names: Vec<String>,
+        raw: RawImportData,
+        trim_max_edge_enabled: bool,
+        trim_max_edge_length_m: f64,
+        trim_edge_3d: bool,
+        trim_preserve_breaklines: bool,
+        trim_boundary_only: bool,
+    },
+}
+
+/// Visual styling and element-annotation configuration for [`JobRequest::GenerateContours`].
+#[derive(Debug, Clone)]
+pub struct ContourJobStyleConfig {
+    pub major_style: ContourLineStyleSpec,
+    pub minor_style: ContourLineStyleSpec,
+    pub value_style: ContourLineStyleSpec,
+    pub use_colour_palette: bool,
+    pub annotate_contours: bool,
+    pub annotation_placement: AnnotationPlacement,
+    pub annotation_offset: f32,
+    pub annotation_spacing_m: f64,
+    pub annotation_font_size: f32,
+    pub annotation_orient_along_line: bool,
 }
 
 impl JobRequest {
@@ -812,6 +880,7 @@ pub struct BakeSurfaceOptions {
     pub trim_preserve_breaklines: bool,
     pub trim_boundary_only: bool,
     pub crop_polygons: Vec<BoundaryPolygon>,
+    pub exclude_polygons: Vec<BoundaryPolygon>,
 }
 
 /// Successful payload returned by a background job.
@@ -1000,6 +1069,17 @@ pub enum JobResult {
         outputs: Vec<EditSurfaceEntityOutput>,
         outside_vertex_count: usize,
         inserted_vertex_count: usize,
+        elapsed_ms: f64,
+    },
+    ContoursGenerated {
+        output_group_name: String,
+        output_layer_name: String,
+        append: bool,
+        close_on_finish: bool,
+        raw: RawImportData,
+        level_count: usize,
+        polyline_count: usize,
+        effective_interval: Option<f64>,
         elapsed_ms: f64,
     },
 }
@@ -3446,7 +3526,7 @@ fn execute_job(
         } => {
             let op_label = match op {
                 EditSurfaceOpKind::Drape { .. } => "Drape",
-                EditSurfaceOpKind::ProjectToSurface => "Project To Surface",
+                EditSurfaceOpKind::ProjectToSurface { .. } => "Project To Surface",
             };
             let total = entities.len().max(1);
             let mut outputs = Vec::with_capacity(entities.len());
@@ -3473,6 +3553,7 @@ fn execute_job(
 
                 match entity {
                     EditSurfaceEntityInput::Point {
+                        source_layer_id,
                         entity_id,
                         position,
                     } => {
@@ -3488,11 +3569,13 @@ fn execute_job(
                         outside_vertex_count += res.outside_vertex_count;
                         let new_pos = res.vertices.first().copied().unwrap_or(position);
                         outputs.push(EditSurfaceEntityOutput::Point {
+                            source_layer_id,
                             entity_id,
                             position: new_pos,
                         });
                     }
                     EditSurfaceEntityInput::Polyline {
+                        source_layer_id,
                         entity_id,
                         vertices,
                         closed,
@@ -3500,16 +3583,33 @@ fn execute_job(
                         let res = match op {
                             EditSurfaceOpKind::Drape {
                                 insert_edge_intersections,
-                            } => drape_polyline(
+                                sampling_density_m,
+                                ..
+                            } => drape_polyline_with_density(
                                 &vertices,
                                 closed,
                                 &tin,
                                 &bvh,
                                 insert_edge_intersections,
+                                SamplingDensityOptions::with_spacing(sampling_density_m),
                             ),
-                            EditSurfaceOpKind::ProjectToSurface => {
-                                project_to_surface(&vertices, &tin, &bvh)
-                            }
+                            EditSurfaceOpKind::ProjectToSurface {
+                                angle_deg,
+                                side,
+                                insert_edge_intersections,
+                                sampling_density_m,
+                                ..
+                            } => project_to_surface_with_density(
+                                &vertices,
+                                closed,
+                                &tin,
+                                &bvh,
+                                angle_deg,
+                                side,
+                                None,
+                                insert_edge_intersections,
+                                SamplingDensityOptions::with_spacing(sampling_density_m),
+                            ),
                         };
                         let res = match res {
                             Ok(r) => r,
@@ -3523,6 +3623,7 @@ fn execute_job(
                         outside_vertex_count += res.outside_vertex_count;
                         inserted_vertex_count += res.inserted_vertex_count;
                         outputs.push(EditSurfaceEntityOutput::Polyline {
+                            source_layer_id,
                             entity_id,
                             vertices: res.vertices,
                         });
@@ -3546,6 +3647,242 @@ fn execute_job(
                     outputs,
                     outside_vertex_count,
                     inserted_vertex_count,
+                    elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+                }),
+            }
+        }
+        JobRequest::GenerateContours {
+            source,
+            options,
+            style,
+            output_group_name,
+            output_layer_name,
+            append,
+            close_on_finish,
+        } => {
+            if cancel.load(Ordering::Relaxed) {
+                return JobOutcome::Cancelled {
+                    job_id,
+                    stage: "Contour".to_string(),
+                };
+            }
+            let tin_owned: Option<TinMesh>;
+            let tin_ref: &TinMesh = match source.as_ref() {
+                ContourJobSource::Surface { name, tin } => {
+                    send_progress(
+                        progress_tx,
+                        job_id,
+                        0.2,
+                        "Contour",
+                        format!("Extracting contours from surface '{name}'..."),
+                    );
+                    tin.as_ref()
+                }
+                ContourJobSource::CadLayers {
+                    layer_names,
+                    raw,
+                    trim_max_edge_enabled,
+                    trim_max_edge_length_m,
+                    trim_edge_3d,
+                    trim_preserve_breaklines,
+                    trim_boundary_only,
+                } => {
+                    send_progress(
+                        progress_tx,
+                        job_id,
+                        0.1,
+                        "Triangulate",
+                        format!(
+                            "Building temporary TIN from {} CAD layer(s)...",
+                            layer_names.len()
+                        ),
+                    );
+                    let mut report = DiagnosticReport::new("contour-source-layers");
+                    let sanitized =
+                        match sanitize_raw_data(raw, &SanitizeConfig::default(), &mut report) {
+                            Ok(s) => s,
+                            Err(e) => {
+                                return JobOutcome::Failed {
+                                    job_id,
+                                    error: format!("Failed to sanitize source layer(s): {e}"),
+                                };
+                            }
+                        };
+                    if cancel.load(Ordering::Relaxed) {
+                        return JobOutcome::Cancelled {
+                            job_id,
+                            stage: "Triangulate".to_string(),
+                        };
+                    }
+                    let mut mesh =
+                        if !sanitized.mesh.triangles.is_empty() && sanitized.vertices.is_empty() {
+                            match TinMesh::from_raw_mesh(&sanitized.mesh, 1e-3, 1e-10) {
+                                Ok(m) => m,
+                                Err(e) => {
+                                    return JobOutcome::Failed {
+                                        job_id,
+                                        error: format!("Failed to build TIN from 3DFACE mesh: {e}"),
+                                    };
+                                }
+                            }
+                        } else {
+                            match build_cdt(&sanitized.vertices, &sanitized.breaklines, 1e-6) {
+                                Ok(m) => m,
+                                Err(e) => {
+                                    return JobOutcome::Failed {
+                                        job_id,
+                                        error: format!("Failed to build temporary TIN: {e}"),
+                                    };
+                                }
+                            }
+                        };
+                    if *trim_max_edge_enabled
+                        && trim_max_edge_length_m.is_finite()
+                        && *trim_max_edge_length_m > 0.0
+                    {
+                        let edge_mode = if *trim_edge_3d {
+                            EdgeLengthMode::Slope3D
+                        } else {
+                            EdgeLengthMode::Plan2D
+                        };
+                        let scope = if *trim_boundary_only {
+                            EdgeTrimScope::BoundaryPeel
+                        } else {
+                            EdgeTrimScope::AllTriangles
+                        };
+                        if let Ok(trimmed) = filter_max_edge_length_scoped(
+                            &mesh,
+                            *trim_max_edge_length_m,
+                            edge_mode,
+                            *trim_preserve_breaklines,
+                            scope,
+                        ) {
+                            mesh = trimmed;
+                        }
+                    }
+                    tin_owned = Some(mesh);
+                    match tin_owned.as_ref() {
+                        Some(m) => m,
+                        None => {
+                            return JobOutcome::Failed {
+                                job_id,
+                                error: "Temporary TIN was not created".to_string(),
+                            };
+                        }
+                    }
+                }
+            };
+
+            if cancel.load(Ordering::Relaxed) {
+                return JobOutcome::Cancelled {
+                    job_id,
+                    stage: "Contour".to_string(),
+                };
+            }
+            send_progress(
+                progress_tx,
+                job_id,
+                0.55,
+                "Contour",
+                "Extracting & clipping contour isolines...",
+            );
+            let extracted = match extract_contours_advanced(tin_ref, &options) {
+                Ok(r) => r,
+                Err(e) => {
+                    return JobOutcome::Failed {
+                        job_id,
+                        error: format!("Contour extraction failed: {e}"),
+                    };
+                }
+            };
+            if cancel.load(Ordering::Relaxed) {
+                return JobOutcome::Cancelled {
+                    job_id,
+                    stage: "Contour".to_string(),
+                };
+            }
+
+            let is_levels_mode = matches!(options.mode, ContourMode::Levels(_));
+            let z_lo = extracted
+                .levels
+                .first()
+                .copied()
+                .unwrap_or(tin_ref.aabb.min.z);
+            let z_hi = extracted
+                .levels
+                .last()
+                .copied()
+                .unwrap_or(tin_ref.aabb.max.z);
+            let z_span = (z_hi - z_lo).max(1e-9);
+
+            let mut out_raw = RawImportData::default();
+            for item in &extracted.polylines {
+                let poly = &item.polyline;
+                let base_spec = if is_levels_mode {
+                    &style.value_style
+                } else if poly.is_major {
+                    &style.major_style
+                } else {
+                    &style.minor_style
+                };
+
+                let color = if style.use_colour_palette {
+                    let t = ((poly.elevation - z_lo) / z_span).clamp(0.0, 1.0) as f32;
+                    contour_palette_color(t)
+                } else {
+                    base_spec.color
+                };
+                let linetype = LineTypePattern::from_dxf_ltype(&base_spec.linetype_name, None);
+                let annotation = if style.annotate_contours && (poly.is_major || is_levels_mode) {
+                    let text = item
+                        .label
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned)
+                        .unwrap_or_else(|| format_contour_elevation_label(poly.elevation));
+                    Some(ElementAnnotation {
+                        text,
+                        placement: style.annotation_placement,
+                        offset: style.annotation_offset,
+                        spacing_m: style.annotation_spacing_m.max(0.0),
+                        font_size: style.annotation_font_size.clamp(6.0, 48.0),
+                        orient_along_line: style.annotation_orient_along_line,
+                    })
+                } else {
+                    None
+                };
+
+                out_raw.strings.polylines.push(Polyline3D {
+                    vertices: poly.points.clone(),
+                    closed: poly.is_closed,
+                    layer: output_layer_name.clone(),
+                    string_id: None,
+                });
+                out_raw.polyline_styles.push(Some(CadEntityStyle {
+                    color: Some(color),
+                    lineweight_mm: Some(base_spec.lineweight_mm),
+                    linetype_name: Some(base_spec.linetype_name.clone()),
+                    linetype: Some(linetype),
+                    linetype_scale: None,
+                    fill_pattern: None,
+                    annotation,
+                }));
+            }
+
+            let level_count = extracted.levels.len();
+            let polyline_count = out_raw.strings.polylines.len();
+            JobOutcome::Completed {
+                job_id,
+                result: Box::new(JobResult::ContoursGenerated {
+                    output_group_name,
+                    output_layer_name,
+                    append,
+                    close_on_finish,
+                    raw: out_raw,
+                    level_count,
+                    polyline_count,
+                    effective_interval: extracted.effective_interval,
                     elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
                 }),
             }
@@ -3661,6 +3998,7 @@ pub(crate) fn apply_trim_and_crop_to_tin(
     trim_preserve_breaklines: bool,
     trim_boundary_only: bool,
     crop_polygons: &[BoundaryPolygon],
+    exclude_polygons: &[BoundaryPolygon],
     progress_ctx: Option<(&AtomicBool, &mpsc::Sender<JobProgress>, u64)>,
 ) -> Result<TinMesh, BakeSurfaceError> {
     let check_cancel = |stage: &str| -> Result<(), BakeSurfaceError> {
@@ -3698,13 +4036,14 @@ pub(crate) fn apply_trim_and_crop_to_tin(
         owned = Some(trimmed);
     }
 
-    if !crop_polygons.is_empty() {
+    if !crop_polygons.is_empty() || !exclude_polygons.is_empty() {
         check_cancel("Crop Boundary")?;
         report_prog(0.70, "Cropping TIN", "Clipping TIN to boundary polygons...");
         let src = owned.as_ref().unwrap_or(base_tin);
         let pre_bvh = FlatBvh::build(src);
-        let cropped = clip_tin_to_boundaries(src, &pre_bvh, crop_polygons, 1e-10)
-            .map_err(|e| BakeSurfaceError::Failed(e.to_string()))?;
+        let cropped =
+            clip_tin_to_inclusive_exclusive(src, &pre_bvh, crop_polygons, exclude_polygons, 1e-10)
+                .map_err(|e| BakeSurfaceError::Failed(e.to_string()))?;
         owned = Some(cropped);
     }
 
@@ -3773,9 +4112,15 @@ pub(crate) fn bake_surface_payload(
 
     check_cancel("Triangulate")?;
     report_prog(0.35, "Triangulating", "Constructing TIN mesh...");
+    let all_crop_boundaries: Vec<BoundaryPolygon> = options
+        .crop_polygons
+        .iter()
+        .chain(options.exclude_polygons.iter())
+        .cloned()
+        .collect();
     let base_tin = build_tin_from_raw_for_crop(
         &raw,
-        &options.crop_polygons,
+        &all_crop_boundaries,
         &sanitize_cfg,
         &mut report,
         &options.surface_name,
@@ -3789,6 +4134,7 @@ pub(crate) fn bake_surface_payload(
         options.trim_preserve_breaklines,
         options.trim_boundary_only,
         &options.crop_polygons,
+        &options.exclude_polygons,
         progress_ctx,
     )?;
 
@@ -3909,5 +4255,41 @@ pub(crate) fn load_raw_file_layer(
         ),
         "dat" => read_ascii_file(path, &AsciiFormatConfig::dat_survey()),
         _ => read_ascii_file(path, &AsciiFormatConfig::csv_xyz()),
+    }
+}
+
+fn contour_palette_color(t: f32) -> [f32; 4] {
+    // 5-stop hypsometric ramp: deep blue -> cyan -> green -> yellow -> red-orange
+    let stops: [(f32, [f32; 3]); 5] = [
+        (0.00, [0.16, 0.42, 0.90]),
+        (0.25, [0.12, 0.78, 0.85]),
+        (0.50, [0.22, 0.82, 0.36]),
+        (0.75, [0.96, 0.82, 0.18]),
+        (1.00, [0.92, 0.28, 0.18]),
+    ];
+    let t = t.clamp(0.0, 1.0);
+    for w in stops.windows(2) {
+        let (t0, c0) = w[0];
+        let (t1, c1) = w[1];
+        if t <= t1 {
+            let u = ((t - t0) / (t1 - t0).max(1e-6)).clamp(0.0, 1.0);
+            return [
+                c0[0] + (c1[0] - c0[0]) * u,
+                c0[1] + (c1[1] - c0[1]) * u,
+                c0[2] + (c1[2] - c0[2]) * u,
+                1.0,
+            ];
+        }
+    }
+    [0.92, 0.28, 0.18, 1.0]
+}
+
+fn format_contour_elevation_label(z: f64) -> String {
+    let s = format!("{z:.3}");
+    let trimmed = s.trim_end_matches('0').trim_end_matches('.');
+    if trimmed == "-0" || trimmed.is_empty() {
+        "0".to_string()
+    } else {
+        trimmed.to_string()
     }
 }

@@ -16,7 +16,11 @@ use super::edit::{
     verify_raw_import_invariants, EditChangeSet, EditCommandStack, EditEntityKind, EntityChange,
     EntitySnapshot,
 };
+use super::edit_points::{DraftingConstraintsState, PointsToolState};
+use super::edit_polygons::PolygonsToolState;
+use super::edit_segments::SegmentsToolState;
 use super::edit_tools::{EditToolParams, EditToolWorkflowState};
+use super::edit_utilities::UtilitiesToolState;
 use super::element_inspect::InspectedElementKind;
 use super::{
     boundary_vertex_key, build_cad_layer_lines, build_cad_layer_points, build_cad_layer_vertices,
@@ -35,6 +39,7 @@ pub enum EditTool {
     EditPoints,
     Properties,
     Move,
+    Copy,
     CopyDuplicate,
     CopyCircular,
     CopyParallel,
@@ -44,12 +49,56 @@ pub enum EditTool {
     Connect,
     BreakAtPoint,
     BreakBetweenPoints,
+    BreakExplodeVertexGroup,
     Subdivide,
     Extend,
+    ExtendElement,
     Drape,
     ProjectToRl,
+    ProjectByHeight,
     ProjectToSurface,
     Offset,
+    ConvertToPolygons,
+    ConvertToLines,
+    ConvertToPoints,
+    PointsMove,
+    PointsMoveAll,
+    PointsInsert,
+    PointsInsertAll,
+    PointsEditZ,
+    PointsUpdateSelectVertices,
+    PointsDelete,
+    PointsDeleteRange,
+    PointsDeleteByNumber,
+    PointsReverse,
+    PointsReorder,
+    PointsFilter,
+    SegmentsDelete,
+    SegmentsMove,
+    SegmentsMoveCentre,
+    SegmentsMoveFixed,
+    SegmentsIntersectTrim,
+    SegmentsGrade,
+    SegmentsUniformGrade,
+    SegmentsRotate,
+    PolygonsSplit,
+    PolygonsBounding,
+    PolygonsIntersect,
+    PolygonsExclude,
+    PolygonsMerge,
+    UtilitiesRepairDuplicates,
+    UtilitiesRepairSelfIntersections,
+    UtilitiesRepairEmbayed,
+    UtilitiesRepairSpikes,
+    UtilitiesSmoothString,
+    UtilitiesSmoothApproximation,
+    UtilitiesSmoothBezier,
+    UtilitiesClipToPolygon,
+    UtilitiesClipSelectionSet,
+    UtilitiesClipFenceElements,
+    UtilitiesSetToBoundary,
+    UtilitiesTrimToBoundary,
+    UtilitiesExtendToBoundary,
 }
 
 impl EditTool {
@@ -59,6 +108,7 @@ impl EditTool {
         matches!(
             self,
             Self::Move
+                | Self::Copy
                 | Self::CopyDuplicate
                 | Self::CopyCircular
                 | Self::Rotate
@@ -67,6 +117,7 @@ impl EditTool {
                 | Self::Connect
                 | Self::BreakAtPoint
                 | Self::BreakBetweenPoints
+                | Self::BreakExplodeVertexGroup
                 | Self::Subdivide
         )
     }
@@ -76,7 +127,12 @@ impl EditTool {
     pub fn is_e4_tool(self) -> bool {
         matches!(
             self,
-            Self::Extend | Self::Drape | Self::ProjectToRl | Self::ProjectToSurface
+            Self::Extend
+                | Self::ExtendElement
+                | Self::Drape
+                | Self::ProjectToRl
+                | Self::ProjectByHeight
+                | Self::ProjectToSurface
         )
     }
 
@@ -86,10 +142,89 @@ impl EditTool {
         matches!(self, Self::Offset | Self::CopyParallel)
     }
 
-    /// Returns `true` for interactive E3/E4/E5 edit tools managed by `EditToolWorkflowState`.
+    /// Returns `true` for CAD element type conversion tools (`To Polygons`, `To Lines`, `To Points`).
+    #[inline]
+    pub fn is_convert_tool(self) -> bool {
+        matches!(
+            self,
+            Self::ConvertToPolygons | Self::ConvertToLines | Self::ConvertToPoints
+        )
+    }
+
+    /// Returns `true` for interactive edit tools managed by `EditToolWorkflowState`.
     #[inline]
     pub fn is_interactive_tool(self) -> bool {
-        self.is_e3_tool() || self.is_e4_tool() || self.is_e5_tool()
+        self.is_e3_tool() || self.is_e4_tool() || self.is_e5_tool() || self.is_convert_tool()
+    }
+
+    /// Returns `true` for Ribbon `Edit › Points` vertex editing tools (Slice P2+).
+    #[inline]
+    pub fn is_points_tool(self) -> bool {
+        matches!(
+            self,
+            Self::PointsMove
+                | Self::PointsMoveAll
+                | Self::PointsInsert
+                | Self::PointsInsertAll
+                | Self::PointsEditZ
+                | Self::PointsUpdateSelectVertices
+                | Self::PointsDelete
+                | Self::PointsDeleteRange
+                | Self::PointsDeleteByNumber
+                | Self::PointsReverse
+                | Self::PointsReorder
+                | Self::PointsFilter
+        )
+    }
+
+    /// Returns `true` for Ribbon `Edit › Segments` segment editing tools (Slice S2+).
+    #[inline]
+    pub fn is_segments_tool(self) -> bool {
+        matches!(
+            self,
+            Self::SegmentsDelete
+                | Self::SegmentsMove
+                | Self::SegmentsMoveCentre
+                | Self::SegmentsMoveFixed
+                | Self::SegmentsIntersectTrim
+                | Self::SegmentsGrade
+                | Self::SegmentsUniformGrade
+                | Self::SegmentsRotate
+        )
+    }
+
+    /// Returns `true` for Ribbon `Edit › Polygons` polygon editing tools.
+    #[inline]
+    pub fn is_polygons_tool(self) -> bool {
+        matches!(
+            self,
+            Self::PolygonsSplit
+                | Self::PolygonsBounding
+                | Self::PolygonsIntersect
+                | Self::PolygonsExclude
+                | Self::PolygonsMerge
+        )
+    }
+
+    /// Returns `true` for Ribbon `Edit › Utilities` tools (Slices U2–U4).
+    #[inline]
+    pub fn is_utilities_tool(self) -> bool {
+        matches!(
+            self,
+            Self::UtilitiesRepairDuplicates
+                | Self::UtilitiesRepairSelfIntersections
+                | Self::UtilitiesRepairEmbayed
+                | Self::UtilitiesRepairSpikes
+                | Self::UtilitiesSmoothString
+                | Self::UtilitiesSmoothApproximation
+                | Self::UtilitiesSmoothBezier
+                | Self::UtilitiesClipToPolygon
+                | Self::UtilitiesClipSelectionSet
+                | Self::UtilitiesClipFenceElements
+                | Self::UtilitiesSetToBoundary
+                | Self::UtilitiesTrimToBoundary
+                | Self::UtilitiesExtendToBoundary
+        )
     }
 }
 
@@ -232,6 +367,7 @@ pub enum PendingDirtyAction {
     OpenProject(PathBuf),
     NewOrCloseProject,
     CloseApp,
+    RemoveLayer(String),
 }
 
 /// Confirmation modal shown when dirty edit layers exist on Stop Edit, Project switch/close, or App close.
@@ -256,14 +392,28 @@ pub struct EditConflictModal {
 pub struct EditSessionState {
     /// Currently active edit session target layer ID (at most one Hot `.hvxgrp` layer).
     pub active_layer_id: Option<String>,
+    /// CAD viewport tab ID that owns the active edit session (protects other CAD tabs from edits).
+    pub owner_viewport_id: Option<super::CadViewportId>,
     /// Selected layer ID in the Ribbon `Edit › Session` dropdown before clicking `Start Edit`.
     pub selected_target_layer_id: Option<String>,
     /// Per-layer undo/redo stacks surviving Save Edits, Save Project, and Stop Edit (`DEC-020`).
     pub stacks: HashMap<String, EditCommandStack>,
-    /// Currently active edit tool (E2 or E3).
+    /// Currently active edit tool (E2, E3, E4, E5, or Convert).
     pub active_tool: EditTool,
+    /// Last chosen Convert sub-tool for the `Edit › Convert` split button (defaults to `ConvertToPolygons`).
+    pub last_convert_tool: EditTool,
     /// State for `Edit › Edit Points`.
     pub edit_points: EditPointsState,
+    /// Global Drafting Constraints (`Ctrl+D`, `Ctrl+A`, `Ctrl+F`) active during point placement/movement.
+    pub drafting_constraints: DraftingConstraintsState,
+    /// Transient workflow state for Ribbon `Edit › Points` Slice P2 tools.
+    pub points_tool: PointsToolState,
+    /// Transient workflow state for Ribbon `Edit › Segments` Slice S2+ tools.
+    pub segments_tool: SegmentsToolState,
+    /// Persistent preferences & transient pick state for Ribbon `Edit › Polygons` tools.
+    pub polygons_tool: PolygonsToolState,
+    /// Transient workflow & parameter state for Ribbon `Edit › Utilities` Slices U2–U4 tools.
+    pub utilities_tool: UtilitiesToolState,
     /// Session-persistent default parameters for E3 tools.
     pub tool_params: EditToolParams,
     /// Transient workflow state for the active E3 tool.
@@ -285,8 +435,14 @@ impl EditSessionState {
         self.stacks.remove(layer_id);
         if self.active_layer_id.as_deref() == Some(layer_id) {
             self.active_layer_id = None;
+            self.owner_viewport_id = None;
             self.active_tool = EditTool::None;
             self.edit_points = EditPointsState::default();
+            self.drafting_constraints.reset();
+            self.points_tool.reset_workflow();
+            self.segments_tool.reset_workflow();
+            self.polygons_tool.reset_workflow();
+            self.utilities_tool.reset_workflow();
             self.tool_workflow.reset();
             self.properties_window_open = false;
             self.properties_draft = None;
@@ -305,10 +461,16 @@ impl EditSessionState {
 
     pub fn clear_all(&mut self) {
         self.active_layer_id = None;
+        self.owner_viewport_id = None;
         self.selected_target_layer_id = None;
         self.stacks.clear();
         self.active_tool = EditTool::None;
         self.edit_points = EditPointsState::default();
+        self.drafting_constraints.reset();
+        self.points_tool.reset_workflow();
+        self.segments_tool.reset_workflow();
+        self.polygons_tool.reset_workflow();
+        self.utilities_tool.reset_workflow();
         self.tool_workflow.reset();
         self.properties_window_open = false;
         self.properties_draft = None;
@@ -397,6 +559,15 @@ impl AppState {
             .iter()
             .find(|b| b.id == id)
             .map(|b| b.name.as_str())
+    }
+
+    /// Returns the CAD group name containing the currently active edit layer, if any.
+    pub fn active_edit_group_name(&self) -> Option<String> {
+        let id = self.edit.active_layer_id.as_deref()?;
+        self.boundaries
+            .iter()
+            .find(|b| b.id == id)
+            .map(|b| b.resolved_file_group())
     }
 
     /// Returns `true` if `layer_id` has unsaved edits in its command stack (`cursor != saved_index`).
@@ -577,6 +748,9 @@ impl AppState {
             if raw.point_colors.len() < raw.points.points.len() {
                 raw.point_colors.resize(raw.points.points.len(), None);
             }
+            if raw.point_markers.len() < raw.points.points.len() {
+                raw.point_markers.resize(raw.points.points.len(), None);
+            }
             if raw.polyline_styles.len() < raw.strings.polylines.len() {
                 raw.polyline_styles
                     .resize(raw.strings.polylines.len(), None);
@@ -591,10 +765,16 @@ impl AppState {
 
         let layer_name = self.boundaries[bnd_idx].name.clone();
         self.edit.active_layer_id = Some(layer_id.to_string());
+        self.edit.owner_viewport_id = self.active_viewport_id;
         self.edit.selected_target_layer_id = Some(layer_id.to_string());
         self.edit.stacks.entry(layer_id.to_string()).or_default();
         self.edit.active_tool = EditTool::None;
         self.edit.edit_points = EditPointsState::default();
+        self.edit.drafting_constraints.reset();
+        self.edit.points_tool.reset_workflow();
+        self.edit.segments_tool.reset_workflow();
+        self.edit.polygons_tool.reset_workflow();
+        self.edit.utilities_tool.reset_workflow();
         self.edit.tool_workflow.reset();
         self.edit.properties_window_open = false;
         self.edit.properties_draft = None;
@@ -607,8 +787,14 @@ impl AppState {
     fn stop_edit_session_internal(&mut self) {
         self.edit_points_cancel_drag();
         self.edit.active_layer_id = None;
+        self.edit.owner_viewport_id = None;
         self.edit.active_tool = EditTool::None;
         self.edit.edit_points = EditPointsState::default();
+        self.edit.drafting_constraints.reset();
+        self.edit.points_tool.reset_workflow();
+        self.edit.segments_tool.reset_workflow();
+        self.edit.polygons_tool.reset_workflow();
+        self.edit.utilities_tool.reset_workflow();
         self.edit.tool_workflow.reset();
         self.edit.properties_window_open = false;
         self.edit.properties_draft = None;
@@ -646,6 +832,46 @@ impl AppState {
         self.status_message = format!("Edit session stopped for '{name}'.");
         self.last_error = None;
         Ok(())
+    }
+
+    /// Start an edit session from the Layer Tree context menu.
+    /// Automatically hydrates and makes a writable `.hvxgrp` layer visible before starting.
+    pub fn start_edit_session_from_tree(&mut self, layer_id: &str) -> Result<(), AppError> {
+        if self.edit.active_layer_id.as_deref() == Some(layer_id) {
+            return Ok(());
+        }
+        if let Some(prev_id) = self.edit.active_layer_id.as_deref() {
+            if self.is_layer_edit_dirty(prev_id) {
+                return self.start_edit_session(layer_id);
+            }
+        }
+        let bnd_idx = self
+            .boundaries
+            .iter()
+            .position(|b| b.id == layer_id)
+            .ok_or_else(|| AppError::LayerNotFound(layer_id.to_string()))?;
+        let bnd = &self.boundaries[bnd_idx];
+        if bnd.hvxgrp_cold_source.is_none() || bnd.is_missing() || !bnd.is_writable() {
+            return self.start_edit_session(layer_id);
+        }
+        let needs_sync = !bnd.visible || bnd.raw_data.is_none();
+        if needs_sync {
+            self.boundaries[bnd_idx].visible = true;
+            self.sync_boundary_layer(layer_id)?;
+        }
+        self.start_edit_session(layer_id)
+    }
+
+    /// Save any dirty edits on the active edit layer, then close the edit session.
+    /// If saving fails (e.g. external modification conflict), the session remains open so no edits are lost.
+    pub fn save_and_close_edit_session(&mut self) -> Result<(), AppError> {
+        let Some(layer_id) = self.edit.active_layer_id.clone() else {
+            return Ok(());
+        };
+        if self.is_layer_edit_dirty(&layer_id) {
+            self.save_edit_layer(&layer_id)?;
+        }
+        self.stop_edit_session()
     }
 
     /// Request stopping the active edit session: opens the `Save / Discard / Cancel` modal if dirty,
@@ -754,6 +980,10 @@ impl AppState {
         self.edit.dirty_confirm_modal = None;
     }
 
+    pub(super) fn stop_edit_session_clean_for_remove(&mut self) {
+        self.stop_edit_session_internal();
+    }
+
     fn execute_pending_dirty_action(&mut self, action: PendingDirtyAction) {
         match action {
             PendingDirtyAction::StopEdit => {
@@ -769,6 +999,14 @@ impl AppState {
             PendingDirtyAction::CloseApp => {
                 self.edit.allow_app_close = true;
             }
+            PendingDirtyAction::RemoveLayer(layer_id) => {
+                if self.edit.active_layer_id.as_deref() == Some(layer_id.as_str()) {
+                    self.stop_edit_session_internal();
+                }
+                if let Err(err) = self.unload_boundary(&layer_id) {
+                    self.last_error = Some(err.to_string());
+                }
+            }
         }
     }
 
@@ -778,6 +1016,11 @@ impl AppState {
 
     /// Undo the latest changeset on the active edit layer.
     pub fn edit_undo(&mut self) -> Result<String, AppError> {
+        if let Some(owner) = self.active_edit_foreign_viewport_title() {
+            return Err(AppError::InvalidParameter(format!(
+                "Edit session is active in '{owner}'. Switch to '{owner}' to undo."
+            )));
+        }
         self.edit_points_cancel_drag();
         let Some(layer_id) = self.edit.active_layer_id.clone() else {
             return Err(AppError::InvalidParameter(
@@ -811,6 +1054,11 @@ impl AppState {
 
     /// Redo the next changeset on the active edit layer.
     pub fn edit_redo(&mut self) -> Result<String, AppError> {
+        if let Some(owner) = self.active_edit_foreign_viewport_title() {
+            return Err(AppError::InvalidParameter(format!(
+                "Edit session is active in '{owner}'. Switch to '{owner}' to redo."
+            )));
+        }
         self.edit_points_cancel_drag();
         let Some(layer_id) = self.edit.active_layer_id.clone() else {
             return Err(AppError::InvalidParameter(
@@ -843,9 +1091,21 @@ impl AppState {
     }
 
     /// Dispatch `Ctrl+Z`: active ONLY inside an edit session (`DEC-018`). Returns `false` outside edit mode.
+    /// During `Continue` or `ExtendElement` (extend polygon) with drafted points, removes only the last
+    /// drafted vertex without undoing the previous committed `EditChangeSet`.
     pub fn handle_edit_undo_shortcut(&mut self) -> bool {
         if !self.is_edit_session_active() {
             return false;
+        }
+        if self.interaction_mode == InteractionMode::EditTool
+            && matches!(
+                self.edit.active_tool,
+                EditTool::Continue | EditTool::ExtendElement
+            )
+            && !self.edit.tool_workflow.picked_points.is_empty()
+        {
+            self.edit_tool_pop_draft_point();
+            return true;
         }
         if !self.edit_can_undo() {
             return true;
@@ -895,6 +1155,10 @@ impl AppState {
         if !self.is_edit_session_active() {
             return false;
         }
+        if self.edit.drafting_constraints.cancel_input() {
+            self.status_message = "Drafting constraint input cancelled.".to_string();
+            return true;
+        }
         if self.edit.edit_points.dragging.is_some() {
             self.edit_points_cancel_drag();
             self.status_message = "Vertex drag cancelled.".to_string();
@@ -902,6 +1166,22 @@ impl AppState {
         }
         if self.edit.edit_points.delete_entity_confirm.is_some() {
             self.edit_points_cancel_delete_entity();
+            return true;
+        }
+        if self.edit.active_tool.is_points_tool() {
+            self.cancel_points_tool();
+            return true;
+        }
+        if self.edit.active_tool.is_segments_tool() {
+            self.cancel_segments_tool();
+            return true;
+        }
+        if self.edit.active_tool.is_polygons_tool() {
+            self.cancel_polygons_tool();
+            return true;
+        }
+        if self.edit.active_tool.is_utilities_tool() {
+            self.cancel_utilities_tool();
             return true;
         }
         if self.edit.active_tool.is_interactive_tool() {
@@ -1156,7 +1436,12 @@ impl AppState {
         let origin = self.project_origin.unwrap_or([0.0, 0.0, 0.0]);
         let bnd = &self.boundaries[bnd_idx];
         if bnd.visible {
-            let line_geom = build_cad_layer_lines(bnd, origin);
+            let line_geom = build_cad_layer_lines(
+                bnd,
+                origin,
+                &self.selection.hidden_elements,
+                &self.selection.visual_overrides,
+            );
             if line_geom.is_empty() {
                 self.line_manager
                     .remove_overlay(layer_id, LineKind::Boundary);
@@ -1169,7 +1454,12 @@ impl AppState {
                 );
             }
 
-            let pt_geom = build_cad_layer_points(bnd, origin);
+            let pt_geom = build_cad_layer_points(
+                bnd,
+                origin,
+                &self.selection.hidden_elements,
+                &self.selection.visual_overrides,
+            );
             if pt_geom.is_empty() {
                 self.point_manager.remove_layer(layer_id);
             } else {
@@ -1179,7 +1469,8 @@ impl AppState {
 
             let vkey = boundary_vertex_key(layer_id);
             if self.show_vertices && bnd.display_visible {
-                let vtx_geom = build_cad_layer_vertices(bnd, origin);
+                let vtx_geom =
+                    build_cad_layer_vertices(bnd, origin, &self.selection.hidden_elements);
                 if vtx_geom.is_empty() {
                     self.vertex_manager.remove_layer(&vkey);
                 } else {
@@ -1277,6 +1568,54 @@ impl AppState {
                 FeedbackLevel::Warn,
                 format!(
                     "Ignored {ignored_other_layers} selected element(s) outside active edit layer '{active_name}'."
+                ),
+            );
+        }
+
+        Ok(eligible)
+    }
+
+    /// Collects selected CAD entities from any currently visible, loaded CAD layer
+    /// (including non-edit read-only source layers). Requires an active edit session.
+    pub(super) fn collect_visible_layer_selected_entities(
+        &mut self,
+    ) -> Result<Vec<super::SourceEntityRef>, AppError> {
+        if self.edit.active_layer_id.is_none() {
+            return Err(AppError::InvalidParameter(
+                "No active edit session.".to_string(),
+            ));
+        }
+
+        let mut seen = HashSet::new();
+        let mut eligible = Vec::new();
+        let mut ignored_unavailable = 0usize;
+
+        for sel in &self.element_inspect.selected_elements {
+            let is_visible_loaded = self
+                .boundaries
+                .iter()
+                .find(|b| b.id == sel.layer_id)
+                .is_some_and(|b| b.is_displayed() && b.raw_data.is_some());
+            if !is_visible_loaded {
+                ignored_unavailable += 1;
+                continue;
+            }
+            if let Some(kind) = inspected_to_edit_kind(sel.kind) {
+                if seen.insert((sel.layer_id.clone(), kind, sel.element_id)) {
+                    eligible.push(super::SourceEntityRef {
+                        layer_id: sel.layer_id.clone(),
+                        kind,
+                        entity_id: sel.element_id,
+                    });
+                }
+            }
+        }
+
+        if ignored_unavailable > 0 {
+            self.feedback.push(
+                FeedbackLevel::Warn,
+                format!(
+                    "Ignored {ignored_unavailable} selected element(s) on hidden or unloaded layer(s)."
                 ),
             );
         }
@@ -1388,6 +1727,11 @@ impl AppState {
             .into_iter()
             .find(|(kind, _)| matches!(kind, EditEntityKind::Polyline | EditEntityKind::Point));
 
+        self.edit.points_tool.reset_workflow();
+        self.edit.segments_tool.reset_workflow();
+        self.edit.polygons_tool.reset_workflow();
+        self.edit.utilities_tool.reset_workflow();
+        self.edit.tool_workflow.reset();
         self.edit.active_tool = EditTool::EditPoints;
         self.edit.edit_points.sub_mode = EditPointsSubMode::MoveVertex;
         self.edit.edit_points.active_entity = picked;
@@ -2014,7 +2358,7 @@ impl AppState {
         }
 
         let mut best: Option<(EditEntityKind, u64, usize, f64)> = None;
-        for (kind, eid) in candidates {
+        for &(kind, eid) in &candidates {
             let Some((_, snap)) = EntitySnapshot::capture_from_raw(raw, kind, eid) else {
                 continue;
             };
@@ -2044,7 +2388,57 @@ impl AppState {
                 EntitySnapshot::Text { .. } => {}
             }
         }
-        best.map(|(k, id, vi, _)| (k, id, vi))
+        if let Some((k, id, vi, _)) = best {
+            return Some((k, id, vi));
+        }
+
+        // Fallback: clicking a candidate polyline segment resolves to its nearest endpoint vertex.
+        let mut best_seg: Option<(u64, usize, f64)> = None;
+        for &(kind, eid) in &candidates {
+            if kind != EditEntityKind::Polyline {
+                continue;
+            }
+            let Some((_, EntitySnapshot::Polyline { polyline, .. })) =
+                EntitySnapshot::capture_from_raw(raw, EditEntityKind::Polyline, eid)
+            else {
+                continue;
+            };
+            let n = polyline.vertices.len();
+            if n < 2 {
+                continue;
+            }
+            let seg_count = if polyline.closed { n } else { n - 1 };
+            for seg_idx in 0..seg_count {
+                let a = polyline.vertices[seg_idx];
+                let b = polyline.vertices[(seg_idx + 1) % n];
+                let Some((ax, ay)) =
+                    project_world_to_screen(&self.camera, vp, a, viewport_w, viewport_h)
+                else {
+                    continue;
+                };
+                let Some((bx, by)) =
+                    project_world_to_screen(&self.camera, vp, b, viewport_w, viewport_h)
+                else {
+                    continue;
+                };
+                let dx = bx - ax;
+                let dy = by - ay;
+                let len_sq = dx * dx + dy * dy;
+                let t = if len_sq > 1e-12 {
+                    (((screen_x - ax) * dx + (screen_y - ay) * dy) / len_sq).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let px = ax + dx * t;
+                let py = ay + dy * t;
+                let dist = (screen_x - px).hypot(screen_y - py);
+                if dist <= EDIT_SEGMENT_PICK_RADIUS_PX && best_seg.is_none_or(|b| dist < b.2) {
+                    let v_idx = if t <= 0.5 { seg_idx } else { (seg_idx + 1) % n };
+                    best_seg = Some((eid, v_idx, dist));
+                }
+            }
+        }
+        best_seg.map(|(eid, vi, _)| (EditEntityKind::Polyline, eid, vi))
     }
 
     /// Pick the nearest segment of the active `Edit Points` polyline in screen space, returning
@@ -2154,7 +2548,9 @@ impl AppState {
                 continue;
             };
             match snap {
-                EntitySnapshot::Polyline { polyline, style } => {
+                EntitySnapshot::Polyline {
+                    polyline, style, ..
+                } => {
                     if !has_polyline {
                         closed_value = polyline.closed;
                         string_id_value = polyline.string_id.unwrap_or_default();
@@ -2177,7 +2573,7 @@ impl AppState {
                     }
                     has_point = true;
                 }
-                EntitySnapshot::Text { annotation } => {
+                EntitySnapshot::Text { annotation, .. } => {
                     if !has_text {
                         text_value = annotation.text;
                         text_height_value = annotation.height;
@@ -2188,6 +2584,11 @@ impl AppState {
             }
         }
 
+        self.edit.points_tool.reset_workflow();
+        self.edit.segments_tool.reset_workflow();
+        self.edit.polygons_tool.reset_workflow();
+        self.edit.utilities_tool.reset_workflow();
+        self.edit.tool_workflow.reset();
         self.edit.active_tool = EditTool::Properties;
         self.edit.properties_window_open = true;
         self.edit.properties_draft = Some(EditPropertiesDraft {
@@ -2271,7 +2672,9 @@ impl AppState {
             };
             let mut after = before.clone();
             match &mut after {
-                EntitySnapshot::Polyline { polyline, style } => {
+                EntitySnapshot::Polyline {
+                    polyline, style, ..
+                } => {
                     if let Some(closed) = patch.closed {
                         polyline.closed = closed;
                     }
@@ -2297,7 +2700,7 @@ impl AppState {
                         *color = col;
                     }
                 }
-                EntitySnapshot::Text { annotation } => {
+                EntitySnapshot::Text { annotation, .. } => {
                     if let Some(ref txt) = patch.text {
                         annotation.text = txt.clone();
                     }

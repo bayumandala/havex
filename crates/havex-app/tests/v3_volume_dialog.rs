@@ -168,7 +168,7 @@ fn ribbon_volume_sr_opens_floating_setup_dialog_and_renders_all_tabs() {
     assert_eq!(action.focus_panel, Some(PanelTab::VolumeSr));
 
     // Render the floating dialog across all modes and sub-tabs without panic.
-    let mut dock_state = DockState::new(vec![PanelTab::Viewport3D]);
+    let mut dock_state = DockState::new(vec![PanelTab::Viewport3D(1)]);
     state.volume.spec_missing_layer_warnings = vec!["Missing surface 'old_topo'".to_string()];
     state.volume.elevation_breakdown_enabled = true;
     state.volume.elevation_slices = vec![
@@ -251,7 +251,7 @@ fn volume_setup_dialog_apply_keeps_open_and_ok_closes_while_dispatching() {
 
     let ctx = egui::Context::default();
     let screen = Rect::from_min_size(Pos2::ZERO, EguiVec2::new(1280.0, 720.0));
-    let mut dock_state = DockState::new(vec![PanelTab::Viewport3D]);
+    let mut dock_state = DockState::new(vec![PanelTab::Viewport3D(1)]);
 
     // Warmup frames so egui::Window sizes itself, then locate "Apply" button.
     let mut apply_pos = None;
