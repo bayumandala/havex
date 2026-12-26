@@ -610,3 +610,48 @@ Menambah tab Ribbon **Edit** untuk edit titik, string/polyline, dan teks pada **
 
 #### Kriteria Lolos
 - Quality Gate penuh + test analitik offset persegi, L, string tertutup, UTM (jarak tegak lurus = d, tanpa loop, Δz tepat) + test app.
+
+---
+
+## Ribbon `Edit › Points` — Vertex Editing CAD `.hvxgrp` (P1–P4) (`DONE`)
+
+Menambah grup **`Points`** lengkap pada `RibbonTab::Edit` (7 perintah, 12 sub-opsi) untuk pengeditan vertex polyline/polygon pada **satu layer `.hvxgrp` aktif** per edit session (`DEC-020`), lengkap dengan Global Drafting Constraints (`Ctrl+D`/`Ctrl+A`/`Ctrl+F`), Interactive Path Picking, dan Minimum Vertex Guard (`< 2` open / `< 3` closed). Spesifikasi detail berada di `docs/specs/edit-points.md`.
+
+- **P1 (`havex-geom`, `DONE`):** `edit_points.rs` murni `f64` di `LocalFrame` (Drafting Constraints, Edit Z, Update Select ΔZ, Insert, Coincidence finders, Delete + guard, Path resolver, Move, Reverse, Reorder closed & open wrap-around, Filter 7 metode + preview indices) + `p1_edit_points.rs`.
+- **P2 (`havex-app`, `DONE`):** Global Drafting Constraints HUD & guide proyeksi, grup `Points` di `RibbonTab::Edit`, serta `Move`, `Move All`, `Insert`, `Insert All` (`Q` ganti segmen, snap `S`/`E` & fallback `Z = 0.0`) + `p2_edit_points_move_insert.rs`.
+- **P3 (`havex-app`, `DONE`):** Interactive Path Picking (open & closed busur pendek/panjang, klik Start 2x = 1 vertex), `Edit Z` (`Absolute`/`Relative`), `Update Select Vertices` (`Relative ΔZ`), `Delete`, `Delete Range`, dan `Delete By Number` (anotasi 1-based) + `p3_edit_points_z_delete.rs`.
+- **P4 (`havex-app`, `docs/`, `DONE`):** `Reverse` (seleksi atau klik elemen), `Reorder` (closed & open wrap-around, preview arah & urutan baru, penolakan `<= 2` vertex), dan `Filter` (tool window **`Filter Vertices`** 7 metode + live preview count & highlight marker merah, penjagaan endpoint open string, Minimum Vertex Guard) + `p4_edit_points_order_filter.rs`.
+
+---
+
+## Ribbon `Edit › Segments` — Segment Editing CAD `.hvxgrp` (S1–S4) (`DONE`)
+
+Menambah grup **`Segments`** lengkap pada `RibbonTab::Edit` (`Session | Elements | Points | Segments | Snap`, 5 perintah + 1 checkbox) untuk pengeditan segmen polyline/polygon pada **satu layer `.hvxgrp` aktif** per edit session (`DEC-020`), masing-masing menghasilkan 1 `EditChangeSet` atomik. Spesifikasi detail berada di `docs/specs/edit-segments.md`.
+
+- **S1 (`havex-geom`, `DONE`):** `edit_segments.rs` murni `f64` di `LocalFrame` (`delete_polyline_segment`, `move_polyline_segment` Free/Centre/Fixed + fallback, `compute_segment_intersection_xy` + `intersect_and_trim_two_polylines` & `intersect_and_trim_same_polyline` + connect, `GradeUnit` `%`/`1:n`/`Deg` + `apply_grade_to_segment_range` + `apply_uniform_grade_to_segment_range`, `rotate_polyline_segment`) + `s1_edit_segments.rs`.
+- **S2 (`havex-app`, `DONE`):** Grup `Segments` di `RibbonTab::Edit`, workflow & UI **`Delete`** (closed polygon → 1 open string, open string segmen tengah → split 2 open strings), **`Move` / `Move Centre` / `Move Fixed`** (+ Global Drafting Constraints `Ctrl+D`/`A`/`F` & snap `S`/`E`), serta **`Rotate`** 3 langkah (klik segmen → klik pivot / `Enter` midpoint → putar + HUD + input sudut) + `s2_edit_segments_delete_move_rotate.rs`.
+- **S3 (`havex-app`, `DONE`):** Workflow & UI **`Intersect & Trim`** + checkbox **`Connect Intersected Segments`** (2 elemen berbeda & 2 segmen 1 elemen, ekstensi virtual, `Space Bar` toggle `Z1`/`Z2` + HUD, merge 2→1 open string dalam 1 `EditChangeSet`, penolakan segmen sejajar dengan `WARN`) + `s3_edit_segments_intersect_trim.rs`.
+- **S4 (`havex-app`, `docs/`, `DONE`):** Workflow & UI **`Grade`** (Interactive Path Picking marker hijau→merah, tool window **`Grade Segments`** dengan `New Grade Value` & satuan `%`, `1:n`, `Deg (°)`, vertex luar rentang tetap pada Z asli) dan **`Uniform Grade`** (interpolasi Z linear mengikuti jarak horizontal kumulatif langsung saat klik end segmen, open string & closed polygon) + `s4_edit_segments_grade.rs`.
+
+---
+
+## Ribbon `Edit › Utilities` — Element Utilities CAD `.hvxgrp` (U1–U4) (`DONE`)
+
+Menambah grup **`Utilities`** lengkap pada `RibbonTab::Edit` (`Session | Elements | Points | Segments | Utilities | Convert | Snap`, 4 perintah / 13 sub-opsi) untuk utilitas perbaikan, penghalusan, pemotongan poligon, dan pemangkasan/perpanjangan terhadap boundary pada **satu layer `.hvxgrp` aktif** per edit session (`DEC-020`), dengan boundary referensi lintas layer *visible* bersifat *read-only* dan masing-masing aksi menghasilkan 1 `EditChangeSet` atomik. Spesifikasi detail berada di `docs/specs/edit-utilities.md`.
+
+- **U1 (`havex-geom`, `DONE`):** `edit_utilities.rs` murni `f64` di `LocalFrame` (Repair Data: duplicate points, 2D self-intersection closed/open, spikes, embayed auto + index tracking & collapse guard + manual; Smooth String: default Chaikin, uniform B-spline approximation, cubic Bezier cap `<= 4093`; Clip to Polygon: open string, closed polygon dengan hole & partisi *interior hole*, point; Set to Boundary: `SetAuto`/`TrimOnly`/`ExtendOnly`, `UseOriginalZ`/`UseBoundaryZ`, guard `<= 1000` perpotongan) + `u1_edit_utilities.rs`.
+- **U2 (`havex-app`, `DONE`):** Grup `Utilities` di `RibbonTab::Edit` (mempertahankan `Elements › Extend`), `UtilitiesToolState`, tool windows & overlay merah untuk **Repair Data** (`Remove Duplicate Points`, `Remove Self-Intersections` + `Space` cycle, `Remove Embayed Sections` Auto/Manual + `Space`, `Remove Spikes` + Minimum Vertex Guard) + `u2_edit_utilities_repair.rs`.
+- **U3 (`havex-app`, `DONE`):** Workflow & UI **Smooth String** (`Smooth String` + `Ctrl+O`, `Smooth Approximation`, `Smooth Line Bezier` cap `4093` + `Output Control Points`, `Update Existing`/`Create New`) dan **Clip to Polygon** (`Clip to Polygon`, `Clip Selection Set`, `Clip Fence Elements` dengan `Delete Outside`/`Delete Inside`/`Keep Both` pada open/closed/point, boundary lintas layer *read-only*, boundary layer aktif tetap utuh) + `u3_edit_utilities_smooth_clip.rs`.
+- **U4 (`havex-app`, `docs/`, `DONE`):** Workflow & UI **Set to Boundary** (`Set to Boundary`, `Trim to Boundary`, `Extend to Boundary` mode `Interactive` & `All`, `Use original Z Values` vs `Use the Boundary Line Z Values`, marker lingkaran besar `v[0]`, boundary lintas layer *read-only*, `Q` ganti boundary / `Esc` keluar, guard `> 1000` perpotongan `WARN`) + `u4_edit_utilities_set_boundary.rs`.
+
+
+---
+
+## Ribbon `Home › Selection` — Seleksi, Filter, Fence, Visibilitas & Metadata CAD (SEL1–SEL4) (`DONE`)
+
+Menambah grup **`Selection`** lengkap pada `RibbonTab::Home` (sebelah kanan `View`, sebelum `Graphics`) berisi 6 perintah utama (`Select Similar`, `Filter`, `Lasso ▾`, `Find Elements ▾`, `Hide ▾`, `Show ▾`), Dialog Box Launcher `Lasso Settings`, serta aksi layer **`Manage Metadata`**. Operasi baca & visibilitas bersifat non-destruktif per sesi, sedangkan seluruh mutasi metadata wajib berada dalam Edit Session pada 1 layer `.hvxgrp` aktif (`DEC-020`, 1 `EditChangeSet` per aksi). Spesifikasi detail berada di `docs/specs/home-selection.md`.
+
+- **SEL1 (`havex-geom`, `havex-io`, `havex-domain`, `DONE`):** Engine seleksi murni `f64` di `LocalFrame` (`havex-geom/src/selection.rs`: `FenceMatchMode`, `filter_lasso_points_2d`, `point_matches_fence_2d`, `polyline_matches_fence_2d`, `point_matches_polygon_world_xy`, `polyline_matches_polygon_world_xy`, `wildcard_match_ci`); `EntityMetadata` (`name`, `group`, `custom`) sparse per `entity_id` di `RawImportData` & `.hvxgrp` v2 backward-compatible; `SelectionFilterSpec` & `SelectionSetSpec` `.hvxspec` (`specs/selection/`) + `sel1_selection_geom.rs` & `sel1_metadata_and_spec.rs`.
+- **SEL2 (`havex-app`, `DONE`):** Grup `Selection` di `RibbonTab::Home` + `Lasso Settings`; `Lasso Selection`, `Polygon Fence`, `Polygon Element Fence` (world XY `f64`), `Clear Selection`, toggle global `Inside`/`Crossing`, `Revert to Last Selection`; `hidden_elements` per sesi, `Hide`, `Hide Layer`, `Remove Layer` (guard dirty Edit Session), `Show` (isolate), `Pick Visible` (ghost overlay abu-abu), `All Visible` + `sel2_lasso_and_visibility.rs`.
+- **SEL3 (`havex-app`, `DONE`):** Dialog `Select Similar` (`Like Object/Colour/Line/Weight/Marker/Group` + `Selection Promotion` Layer/Group/All); floating non-modal `Filter` lengkap (counter, kriteria `+`/`-`, 16 aksi toolbar termasuk `Pick Element for Filter`, `Save/Load Filter` & `Save/Load Selection` `.hvxspec`, `Selection Colours On/Off`, `Selection Set Attributes` Visual Overrides per sesi, `Hide/Show/Restore`) + `sel3_similar_and_filter.rs`.
+- **SEL4 (`havex-app`, `docs/`, `DONE`):** Integrasi `EntityMetadata` ke `EntitySnapshot` & `EditCommandStack` (Undo/Redo bit-exact `DEC-020`); `Find Elements ▾` (`Find by Name`/`Group`/`Metadata` read-only kapan saja + dialog `Find Elements by Metadata` & log Feedback Console); edit metadata khusus Edit Session (`Add Name Value`, `Add Group Value`, `Add Metadata`, `Manage Metadata` di context menu `Layer Tree` & `Project Explorer` dengan proteksi `Name`/`Group`, serta tampilan & edit langsung di tab `Attributes` pada `Element Details`) + `sel4_metadata_and_find.rs`.
